@@ -132,6 +132,29 @@ def seed(repo, kind, data=b"abc"):
         assert job_id is not None
         job = sql(repo, "SELECT * FROM jobs WHERE job_id=:id", id=job_id)[0]
         return session, job
+    elif kind == "SCRUB":
+        session = confirmed(repo, data)
+        repo.complete_upload(session["upload_id"])
+        finalizer = Worker(repo)
+        try:
+            job = repo.claim_jobs(
+                finalizer.owner, 1, kinds=("FINALIZE",), target=session["file_id"]
+            )
+            assert len(job) == 1
+            assert finalizer.execute(job[0])["state"] == "COMPLETED"
+        finally:
+            finalizer.close()
+        alloc = sql(
+            repo,
+            "SELECT a.allocation_id FROM allocations a JOIN manifest_parts m USING (chunk_id) "
+            "JOIN files f USING (version_id) WHERE f.file_id=:file "
+            "ORDER BY a.allocation_id LIMIT 1",
+            file=session["file_id"],
+        )[0]
+        job_id = repo.enqueue_scrub(alloc["allocation_id"])
+        assert job_id is not None
+        job = sql(repo, "SELECT * FROM jobs WHERE job_id=:id", id=job_id)[0]
+        return session, job
     else:
         session = confirmed(repo, data)
         if kind == "CLEANUP":
@@ -182,6 +205,10 @@ def test_each_kind_progresses_while_an_older_flood_holds_its_io_lane(cluster, tm
         def copy(self, source, dest, work):
             self.boundary(work)
             return super().copy(source, dest, work)
+
+        def scrub(self, d, work):
+            self.boundary(work)
+            return super().scrub(d, work)
 
     worker = ObservedWorker(repo, storage=Flood(), config=WorkerConfig(poll_seconds=0.01))
     with running(worker, release):

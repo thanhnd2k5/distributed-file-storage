@@ -240,37 +240,74 @@ Trong `Worker.repair`:
    - `Worker.poll_health(node_id=...)` tự động gọi `Worker.rejoin_node` khi node
      `DOWN` phản hồi `reachable`, đồng thời hỗ trợ gọi trực tiếp theo `node_id`.
 
+## F4 — scrub có ngân sách, observation missing/corrupt và repair handoff
+
+1. **Wire contract & Database schema giữ nguyên:**
+   - Dùng `GetChunk` hiện hữu của `StorageService` kèm xác thực hash/size/header/footer
+     để kiểm tra toàn vẹn chunk; fallback sang `InspectAllocation` và `HealthCheck` khi
+     gặp `FAILED_PRECONDITION`.
+   - Dùng trực tiếp `allocations.observed_at`, `allocations.observation_generation`,
+     `allocations.replica_health` và bảng `jobs(kind='SCRUB')` (với `dedup_key=str(allocation_id)`),
+     không thêm migration mới.
+2. **Ngân sách 2 tầng & trần 5 KINDS:**
+   - `WorkerConfig` bổ sung `scrub_bytes_per_second` (mặc định `16 MiB/s`),
+     `scrub_scan_seconds` (`1.0s`), `scrub_interval_seconds` (`3600.0s`).
+   - `Work.consume()` áp dụng ngân sách 2 tầng: giữ nhịp theo `secondary_budget`
+     (`scrub_budget`) trước khi nạp vào `read_budget` chung, giúp scrub giữ đúng tốc độ
+     mà không dồn nợ trước toàn bộ chunk vào `read_budget` làm nghẽn `FINALIZE`/`REPAIR`.
+   - `KINDS = ("CLEANUP", "RECONCILE", "FINALIZE", "REPAIR", "SCRUB")`, trần
+     `jobs_per_kind <= 24 // 5 = 4`.
+3. **Observation Fencing & Repair Handoff:**
+   - `record_scrub_observation` fence kết quả scrub cũ bằng cách kiểm tra cả job lease
+     (`fencing_token`) và `allocations.(generation, incarnation, observation_generation)`
+     cùng trạng thái `AVAILABLE`/`STORED` và node `ACTIVE`/`SUSPECTED`. Tăng
+     `observation_generation = GREATEST(observation_generation+1, node.health_generation)`.
+   - Khi phát hiện `CORRUPT` hoặc `MISSING`, `Repository` cập nhật `replica_health` tương
+     ứng, giữ nguyên trạng thái `STORED` và giữ nguyên `charged_bytes` trên node, sau
+     đó kích hoạt `_enqueue_repair_in_tx` nếu còn nguồn hợp lệ.
+   - Khi node quay lại `ACTIVE`, `_requeue_dead_jobs` tự động wake cả job `REPAIR` và
+     `SCRUB` ở trạng thái `DEAD`.
+   - Lỗi mạng tạm thời (`UNAVAILABLE`, `DEADLINE_EXCEEDED`) chỉ đưa `SCRUB` vào retry backoff,
+     tuyệt đối không đánh dấu `CORRUPT`/`MISSING` hay làm hỏng file/session.
+
 ## Evidence hiện tại
 
 Targeted Windows/Python 3.12 (`.venv`):
 
-- `pytest -q tests/test_v2_f1.py tests/test_v2_e3.py` đạt **25 passed (0.12s)**
-  trên F1/E3 thuần (`test_v2_f1.py` đạt **3 passed (0.10s)** sau chỉnh sửa F3).
+- `pytest -q tests/test_v2_e3.py tests/test_v2_f4.py tests/test_v2_f1.py` đạt **57 passed (1.68s)**
+  trên F1/E3/F4 unit checks (bao phủ cấu hình scrub, `ReadBudget` 2 tầng, `StorageClient.scrub` error
+  mapping và trần 5 KINDS).
 - `ruff check` và `ruff format --check` đạt trên toàn bộ file Python thay đổi
-  (`repository.py`, `storage_client.py`, `worker.py`, `storage/v2/service.py`,
-  `test_v2_f2_integration.py`, `test_v2_f3_integration.py`).
+  (`repository.py`, `storage_client.py`, `worker.py`, `test_v2_e3.py`, `test_v2_e3_integration.py`,
+  `test_v2_f4.py`, `test_v2_f4_integration.py`).
 
 Focused integration trên Docker Linux/Python 3.12/PostgreSQL 16 + StorageService
 gRPC/SQLite thật (container `dfs-v2-tests-postgres-1` healthy, image
 `dfs-python-tests:dev` build lại từ source hiện tại):
 
-- **Gate F3 + F1 + Ledger + Metadata schema (`16` bảng):**
+- **Gate F4 (scrub có ngân sách, observation missing/corrupt, repair handoff, stale fencing, crash/drain):**
   ```powershell
-  docker compose -f deploy/compose.v2-metadata-tests.yml run --rm --no-deps tests python -m pytest -q -x tests/test_v2_f3_integration.py tests/test_v2_f1_integration.py tests/test_v2_ledger.py tests/test_v2_metadata.py
+  docker compose -f deploy/compose.v2-metadata-tests.yml run --rm --no-deps tests pytest -v tests/test_v2_f4_integration.py
   ```
-  Đạt **73 passed (13.25s)**, bao phủ restart cùng volume (phân trang `page_size=1`,
-  wake `DEAD` repair), mất/hỏng chunk giữ nguyên `charged_bytes` và tự repair RF,
-  cô lập orphan / `old_epoch` / `resurrected_released` / file vô chủ trong
-  `quarantine/` về `QUARANTINED`, volume/incarnation mới bị cách ly tới khi admin
-  `provision_node` + `activate_node`, tombstone `DELETED` không có `ChunkSpec` +
-  giữ charge tới khi `CLEANUP` ACK, và fencing late inventory page.
-- **Gate F2 (discovery, intent, execution, recovery, cleanup, crash/cancel) & E3/C2:**
-  ```powershell
-  docker compose -f deploy/compose.v2-metadata-tests.yml run --rm --no-deps tests python -m pytest -q -x tests/test_v2_f2_integration.py tests/test_v2_f2_discovery.py tests/test_v2_f2_intent.py tests/test_v2_e3_integration.py tests/test_v2_c2.py::test_bounded_loop_cleanup_progress_and_shutdown tests/test_v2_c2.py::test_worker_entrypoint_sigterm_cancels_real_grpc_and_can_restart
-  ```
-  Đạt **34 passed (43.30s)** (đã cập nhật 2 test crash/cancel của F2 gọi `n0.stop()`
-  để mô phỏng đúng node `DOWN` khi rejoin tự động bật).
+  Đạt **4 passed (9.13s)**:
+  - `test_silent_bit_rot_detected_and_repaired_with_fallback_source`: phát hiện bit-rot thật trên đĩa,
+    đặt Storage SQLite và PG `replica_health = 'CORRUPT'`, giữ nguyên `charged_bytes`, repair fallback
+    sang replica lành lặn trên node thứ ba, đọc lại bytes hợp lệ; và khi hỏng toàn bộ nguồn thì giữ file
+    `AVAILABLE` với 0 job repair rỗng.
+  - `test_missing_vs_transient_network_errors`: phân biệt xóa allocation thật (`MISSING` -> repair) vs lỗi
+    mạng tạm thời (`UNAVAILABLE` giữ `VERIFIED`, retry -> `DEAD` không fail file/session, node hồi phục thì wake lại).
+  - `test_bounded_scrub_budget_observed_at_and_finalize_fairness`: kiểm soát tốc độ đọc chunk lớn (>256 KiB)
+    dưới `scrub_bytes_per_second`, lưu `observed_at` qua các lần khởi động worker, và không làm nghẽn `FINALIZE` song song.
+  - `test_stale_observation_fencing_and_crash_and_shutdown_drain`: fence lease token bị reclaim, fence
+    `observation_generation` khi node rejoin, fence khi file bị xóa giữa chừng, worker SIGKILL tại
+    `before_scrub_commit` được worker khác hoàn tất sau expiry, và `worker.close()` drain gRPC GetChunk sạch.
+- **Hồi quy tích hợp trực tiếp (F1, F2, F3, E3, C2):**
+  - `test_v2_e3_integration.py`: **13 passed (19.78s)** (bao gồm kiểm thử flood round-robin với 5 KINDS kèm `SCRUB`).
+  - `test_v2_f1_integration.py`: **6 passed (1.48s)** (health polling, ticket fencing, hysteresis).
+  - `test_v2_f2_integration.py`: **13 passed (24.93s)** (repair discovery, multi-block streaming, crash boundaries).
+  - `test_v2_f3_integration.py`: **12 passed (8.94s)** (same/new volume rejoin, inventory reconciliation, quarantine).
+  - `test_v2_c2.py` (worker loop & SIGTERM): **2 passed (5.61s)**.
 
-F1, F2 và F3 hoàn tất baseline. Giới hạn đã kiểm: fixture dùng nhiều process cùng
+F1, F2, F3 và F4 hoàn tất baseline. Giới hạn đã kiểm: fixture dùng nhiều process cùng
 host trên Docker Linux, chưa chứng minh failover nhiều host vật lý; chưa chạy
-full backend suite, cluster smoke, F4 scrub, F5 hay frontend/C5 checks.
+full backend suite, cluster smoke, F5 hay frontend/C5 checks.

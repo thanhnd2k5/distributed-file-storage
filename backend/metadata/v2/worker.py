@@ -21,7 +21,7 @@ from metadata.v2.repository import DomainError, JobLease, Repository, positive
 from metadata.v2.storage_client import RepairSourceError, StorageClient
 
 log = logging.getLogger(__name__)
-KINDS = ("CLEANUP", "RECONCILE", "FINALIZE", "REPAIR")
+KINDS = ("CLEANUP", "RECONCILE", "FINALIZE", "REPAIR", "SCRUB")
 DEFINITIVE_DEST_STATUS = frozenset(
     {
         grpc.StatusCode.FAILED_PRECONDITION,
@@ -59,8 +59,11 @@ class WorkerConfig:
     job_seconds: float = 3600
     shutdown_seconds: float = 30
     read_bytes_per_second: int = 64 * 1024**2
+    scrub_bytes_per_second: int = 16 * 1024**2
     jobs_per_kind: int = 2
     repair_scan_seconds: float = 1.0
+    scrub_scan_seconds: float = 1.0
+    scrub_interval_seconds: float = 3600.0
 
     def __post_init__(self):
         positive(self.slots, 8)
@@ -68,6 +71,7 @@ class WorkerConfig:
         positive(self.page_size, 8)
         positive(self.max_attempts, 100)
         positive(self.read_bytes_per_second)
+        positive(self.scrub_bytes_per_second)
         positive(self.jobs_per_kind, 24 // len(KINDS))
         for value in (
             self.poll_seconds,
@@ -75,6 +79,8 @@ class WorkerConfig:
             self.job_seconds,
             self.shutdown_seconds,
             self.repair_scan_seconds,
+            self.scrub_scan_seconds,
+            self.scrub_interval_seconds,
         ):
             if (
                 isinstance(value, bool)
@@ -108,13 +114,22 @@ class ReadBudget:
 
 class Work:
     def __init__(
-        self, repo, lease, config, stopping, *, read_budget=None, shutdown_deadline=lambda: None
+        self,
+        repo,
+        lease,
+        config,
+        stopping,
+        *,
+        read_budget=None,
+        secondary_budget=None,
+        shutdown_deadline=lambda: None,
     ):
         self.repo, self.lease, self.config, self.stopping = repo, lease, config, stopping
         self.cancelled, self.done, self.lock = Event(), Event(), Lock()
         self.calls = set()
         self.started = time.monotonic()
         self.read_budget = read_budget or ReadBudget(config.read_bytes_per_second)
+        self.secondary_budget = secondary_budget
         self.shutdown_deadline = shutdown_deadline
         self.heartbeat = Thread(target=self._heartbeat, name="v2-lease", daemon=True)
 
@@ -155,12 +170,17 @@ class Work:
         with self.lock:
             self.calls.discard(call)
 
-    def consume(self, size):
-        self.check()
-        due = self.read_budget.reserve(size)
+    def _wait_budget(self, budget, size):
+        due = budget.reserve(size)
         while (delay := due - time.monotonic()) > 0:
             self.cancelled.wait(min(delay, 0.1))
             self.check()
+
+    def consume(self, size):
+        self.check()
+        if self.secondary_budget is not None:
+            self._wait_budget(self.secondary_budget, size)
+        self._wait_budget(self.read_budget, size)
 
     def __enter__(self):
         self.check()
@@ -194,7 +214,11 @@ class Worker:
         self.claim_cursor = self.dispatch_cursor = 0
         self.repair_cursor = None
         self.next_repair_scan = 0.0
+        self.next_scrub_scan = 0.0
         self.read_budget = ReadBudget(self.config.read_bytes_per_second)
+        self.scrub_budget = ReadBudget(
+            min(self.config.scrub_bytes_per_second, self.config.read_bytes_per_second)
+        )
         self.shutdown_due = None
         self.consumer_slot = Lock()
         self.consumer_done = Event()
@@ -231,6 +255,7 @@ class Worker:
                 self.config,
                 self.stopping,
                 read_budget=self.read_budget,
+                secondary_budget=self.scrub_budget if job["kind"] == "SCRUB" else None,
                 shutdown_deadline=lambda: self.shutdown_due,
             ) as work:
                 # Prime on claim: paused continuations renew their lease and keep
@@ -240,7 +265,7 @@ class Worker:
                 self.hook("claimed")
                 snapshot = self.repo.worker_snapshot(job, lease)
                 session = snapshot["session"]
-                if job["kind"] == "REPAIR":
+                if job["kind"] in ("REPAIR", "SCRUB"):
                     file = snapshot["file"]
                     if file["state"] != "AVAILABLE" or (
                         job["payload"].get("file_id"),
@@ -268,6 +293,8 @@ class Worker:
                     return (yield from self.finalize(session, lease, work))
                 if job["kind"] == "REPAIR":
                     return (yield from self.repair(snapshot, lease, work))
+                if job["kind"] == "SCRUB":
+                    return (yield from self.scrub(snapshot, lease, work))
                 raise DomainError("UNSUPPORTED_JOB")
         except (DomainError, grpc.RpcError, grpc.FutureCancelledError, SQLAlchemyError) as exc:
             if self.stopping.is_set():
@@ -609,6 +636,40 @@ class Worker:
         if self.repair_cursor is None:
             self.next_repair_scan = time.monotonic() + self.config.repair_scan_seconds
 
+    def scrub(self, snapshot, lease, work):
+        allocation_id = snapshot["allocation"]["allocation_id"]
+        target = self.repo.authorize_scrub(allocation_id, lease)
+        if target is None:
+            return None
+        self.hook("scrub_authorized")
+        result = self.storage.scrub(target, work)
+        self.hook("scrub_read")
+        yield
+        work.check()
+        if result.outcome == "SCOPE_MISMATCH":
+            raise DomainError("NODE_SCOPE_MISMATCH")
+        self.hook("before_scrub_commit")
+        recorded = self.repo.record_scrub_observation(target, result.outcome, lease)
+        self.hook("scrub_committed")
+        return recorded
+
+    def _scan_scrubs(self):
+        if self.stopping.is_set() or time.monotonic() < self.next_scrub_scan:
+            return
+        if self.repo.active_scrub_count() < self.config.page_size:
+            candidates = self.repo.scrub_scan_page(
+                limit=self.config.page_size,
+                scrub_interval_seconds=self.config.scrub_interval_seconds,
+            )
+            for item in candidates:
+                if self.stopping.is_set():
+                    return
+                self.repo.enqueue_scrub(
+                    item["allocation_id"],
+                    min_age_seconds=self.config.scrub_interval_seconds,
+                )
+        self.next_scrub_scan = time.monotonic() + self.config.scrub_scan_seconds
+
     def tick(self):
         for future in list(self.futures):
             if future.done():
@@ -625,6 +686,7 @@ class Worker:
         self.repo.expire_sessions(self.config.page_size)
         self.repo.sweep_claims(self.config.page_size)
         self._scan_repairs()
+        self._scan_scrubs()
         # Per-kind claims prevent an older, continuously replenished backlog
         # from hiding the other kinds. Both claims and continuations are bounded.
         for offset in range(len(KINDS)):

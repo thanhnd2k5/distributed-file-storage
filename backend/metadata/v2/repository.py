@@ -6,6 +6,7 @@ only after methods return (commit), and submit verified wire evidence separately
 
 import hashlib
 import json
+import math
 import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -30,6 +31,17 @@ def positive(value, maximum=2**63 - 1, *, zero=False):
     if type(value) is not int or not (0 if zero else 1) <= value <= maximum:
         raise ValueError("Integer outside configured range")
     return value
+
+
+def positive_seconds(value):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError("Duration must be finite and positive")
+    return float(value)
 
 
 def checksum(value):
@@ -848,32 +860,50 @@ class Repository:
                 node=node_id,
             )
             self._requeue_dead_repairs(db)
+            self._requeue_dead_scrubs(db, node_id=node_id)
 
     @staticmethod
-    def _requeue_dead_repairs(db):
+    def _requeue_dead_jobs(db, kind, *, node_id=None):
+        node_filter = (
+            "AND EXISTS (SELECT 1 FROM allocations a "
+            "WHERE a.allocation_id=j.target_id AND a.node_id=:node_id)"
+            if node_id is not None
+            else ""
+        )
         execute(
             db,
-            """WITH candidates AS (
+            f"""WITH candidates AS (
                 SELECT job_id, row_number() OVER (
                     PARTITION BY dedup_key ORDER BY created_at DESC, job_id DESC
                 ) AS rn
                 FROM jobs
-                WHERE kind='REPAIR' AND state='DEAD'
+                WHERE kind=:kind AND state='DEAD'
             ),
             picked AS (
                 SELECT j.job_id FROM jobs j JOIN candidates c USING (job_id)
                 WHERE c.rn=1 AND j.state='DEAD'
                   AND NOT EXISTS (
                       SELECT 1 FROM jobs active
-                      WHERE active.kind='REPAIR' AND active.dedup_key=j.dedup_key
+                      WHERE active.kind=:kind AND active.dedup_key=j.dedup_key
                         AND active.state IN ('READY','RUNNING','RETRY')
                   )
+                  {node_filter}
                 ORDER BY j.job_id FOR UPDATE OF j SKIP LOCKED
             )
             UPDATE jobs j SET state='RETRY',attempts=0,run_after=clock_timestamp(),
                 lease_owner=NULL,lease_expires_at=NULL
             FROM picked p WHERE j.job_id=p.job_id""",
+            kind=kind,
+            node_id=node_id,
         )
+
+    @staticmethod
+    def _requeue_dead_repairs(db):
+        Repository._requeue_dead_jobs(db, "REPAIR")
+
+    @staticmethod
+    def _requeue_dead_scrubs(db, *, node_id):
+        Repository._requeue_dead_jobs(db, "SCRUB", node_id=node_id)
 
     def claim_health_poll(self, *, node_id=None):
         """Claim one due node (or explicit node_id). Lock node before the poll row."""
@@ -988,6 +1018,7 @@ class Repository:
             )
             if state == "ACTIVE" and ticket["health_state"] != "ACTIVE":
                 self._requeue_dead_repairs(db)
+                self._requeue_dead_scrubs(db, node_id=ticket["node_id"])
             return True
 
     @staticmethod
@@ -1215,6 +1246,7 @@ class Repository:
             node=ticket["node_id"],
         )
         self._requeue_dead_repairs(db)
+        self._requeue_dead_scrubs(db, node_id=ticket["node_id"])
         return "ACTIVE"
 
     def reconcile_rejoin_page(
@@ -1343,6 +1375,7 @@ class Repository:
             )
             if budget > row["allocatable_bytes"]:
                 self._requeue_dead_repairs(db)
+                self._requeue_dead_scrubs(db, node_id=node_id)
             return True
 
     def _lock_session(self, db, upload_id):
@@ -1750,43 +1783,323 @@ class Repository:
                 else None,
             )
 
+    def _enqueue_repair_in_tx(self, db, file_id, version_id, chunk_id):
+        policy = (
+            execute(
+                db,
+                """SELECT s.replication_factor,s.min_distinct_domains
+                FROM upload_sessions s JOIN manifest_parts m ON m.version_id=:version
+                WHERE s.file_id=:file AND m.chunk_id=:chunk""",
+                version=version_id,
+                file=file_id,
+                chunk=chunk_id,
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if policy is None:
+            return None
+        counts = self._replica_counts(db, chunk_id)
+        if not counts["nodes"] or self._meets_replica_policy(counts, policy):
+            return None
+        if execute(
+            db,
+            "SELECT 1 FROM jobs WHERE kind='REPAIR' AND dedup_key=:key AND state='DEAD' LIMIT 1",
+            key=str(chunk_id),
+        ).first():
+            return None
+        return self.enqueue(
+            db,
+            "REPAIR",
+            chunk_id,
+            payload=dict(file_id=str(file_id), version_id=str(version_id)),
+        )
+
     def enqueue_repair(self, file_id, version_id, chunk_id):
         """Recheck a discovery result against the file and current replica policy."""
         with self.transaction() as db:
             file = self._file(db, file_id, lock=True)
             if file["state"] != "AVAILABLE" or file["version_id"] != version_id:
                 return None
-            policy = (
-                execute(
-                    db,
-                    """SELECT s.replication_factor,s.min_distinct_domains
-                FROM upload_sessions s JOIN manifest_parts m ON m.version_id=:version
-                WHERE s.file_id=:file AND m.chunk_id=:chunk""",
-                    version=version_id,
-                    file=file_id,
-                    chunk=chunk_id,
-                )
-                .mappings()
-                .one_or_none()
-            )
-            if policy is None:
-                return None
-            counts = self._replica_counts(db, chunk_id)
-            if not counts["nodes"] or self._meets_replica_policy(counts, policy):
-                return None
-            if execute(
+            return self._enqueue_repair_in_tx(db, file_id, version_id, chunk_id)
+
+    def active_scrub_count(self):
+        with self.transaction() as db:
+            return execute(
                 db,
-                "SELECT 1 FROM jobs WHERE kind='REPAIR' AND dedup_key=:key "
-                "AND state='DEAD' LIMIT 1",
-                key=str(chunk_id),
-            ).first():
+                "SELECT count(*) FROM jobs "
+                "WHERE kind='SCRUB' AND state IN ('READY','RUNNING','RETRY')",
+            ).scalar_one()
+
+    def scrub_scan_page(self, *, limit=8, scrub_interval_seconds=3600.0):
+        """Return bounded due VERIFIED allocations ordered oldest observation first."""
+        positive(limit, 8)
+        interval = positive_seconds(scrub_interval_seconds)
+        with self.transaction() as db:
+            return [
+                dict(row)
+                for row in execute(
+                    db,
+                    """SELECT a.allocation_id,a.chunk_id,f.file_id,f.version_id
+                    FROM allocations a
+                    JOIN upload_parts p USING (chunk_id)
+                    JOIN manifest_parts m USING (chunk_id)
+                    JOIN files f ON f.version_id=m.version_id
+                    JOIN storage_nodes n
+                      ON n.node_id=a.node_id AND n.active_incarnation=a.incarnation
+                    JOIN node_incarnations i
+                      ON i.node_id=a.node_id AND i.incarnation=a.incarnation
+                    WHERE a.state='STORED'
+                      AND a.replica_health='VERIFIED'
+                      AND a.recovery_epoch=:epoch
+                      AND i.recovery_epoch=:epoch
+                      AND n.enabled
+                      AND n.health_state='ACTIVE'
+                      AND i.state='ACTIVE'
+                      AND f.state='AVAILABLE'
+                      AND (
+                          a.observed_at IS NULL
+                          OR a.observed_at <= clock_timestamp() - make_interval(secs => :interval)
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM jobs j
+                          WHERE j.kind='SCRUB'
+                            AND j.dedup_key=a.allocation_id::text
+                            AND (
+                                j.state IN ('READY','RUNNING','RETRY')
+                                OR (
+                                    j.state='DEAD'
+                                    AND j.run_after > clock_timestamp()
+                                        - make_interval(secs => :interval)
+                                )
+                            )
+                      )
+                    ORDER BY a.observed_at ASC NULLS FIRST,a.allocation_id ASC
+                    LIMIT :limit""",
+                    epoch=self.epoch,
+                    interval=interval,
+                    limit=limit,
+                ).mappings()
+            ]
+
+    def _lock_allocation_context(self, db, allocation_id):
+        meta = (
+            execute(
+                db,
+                """SELECT p.upload_id,p.part_index
+                FROM allocations a
+                JOIN upload_parts p USING (chunk_id)
+                WHERE a.allocation_id=:aid""",
+                aid=allocation_id,
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if meta is None:
+            return None
+        session = self._lock_session(db, meta["upload_id"])
+        file = self._file(db, session["file_id"])
+        part = self._lock_part(db, meta["upload_id"], meta["part_index"])
+        node = (
+            execute(
+                db,
+                """SELECT n.node_id,n.host,n.port,n.enabled,n.health_state,
+                          n.active_incarnation,n.health_generation,
+                          i.state AS incarnation_state,i.recovery_epoch AS inc_epoch
+                FROM allocations a
+                JOIN storage_nodes n ON n.node_id=a.node_id
+                JOIN node_incarnations i ON i.node_id=a.node_id AND i.incarnation=a.incarnation
+                WHERE a.allocation_id=:aid
+                FOR SHARE OF n,i""",
+                aid=allocation_id,
+            )
+            .mappings()
+            .one_or_none()
+        )
+        allocation = (
+            execute(
+                db,
+                "SELECT * FROM allocations WHERE allocation_id=:aid FOR UPDATE",
+                aid=allocation_id,
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if node is None or allocation is None:
+            return None
+        manifest = execute(
+            db,
+            "SELECT version_id FROM manifest_parts WHERE chunk_id=:chunk",
+            chunk=part["chunk_id"],
+        ).one_or_none()
+        return dict(
+            file=file,
+            session=session,
+            part=part,
+            node=dict(node),
+            allocation=dict(allocation),
+            manifest_version=manifest.version_id if manifest is not None else None,
+        )
+
+    def _scrub_eligible(self, ctx):
+        """In-flight scrub may finish on SUSPECTED; scan/enqueue still require ACTIVE."""
+        file, node, alloc = ctx["file"], ctx["node"], ctx["allocation"]
+        return (
+            file["state"] == "AVAILABLE"
+            and ctx["manifest_version"] == file["version_id"]
+            and alloc["state"] == "STORED"
+            and alloc["replica_health"] == "VERIFIED"
+            and alloc["recovery_epoch"] == self.epoch
+            and node["enabled"]
+            and node["active_incarnation"] == alloc["incarnation"]
+            and node["incarnation_state"] == "ACTIVE"
+            and node["inc_epoch"] == self.epoch
+            and node["health_state"] in ("ACTIVE", "SUSPECTED")
+        )
+
+    def enqueue_scrub(self, allocation_id, *, min_age_seconds=None):
+        """Enqueue one deduplicated SCRUB job for a currently verified allocation."""
+        interval = positive_seconds(min_age_seconds) if min_age_seconds is not None else None
+        with self.transaction() as db:
+            ctx = self._lock_allocation_context(db, allocation_id)
+            if ctx is None or not self._scrub_eligible(ctx):
                 return None
+            if ctx["node"]["health_state"] != "ACTIVE":
+                return None
+            if interval is not None:
+                due = execute(
+                    db,
+                    """SELECT observed_at IS NULL
+                              OR observed_at <= clock_timestamp() - make_interval(secs => :interval)
+                    FROM allocations WHERE allocation_id=:aid""",
+                    aid=allocation_id,
+                    interval=interval,
+                ).scalar_one()
+                if not due:
+                    return None
+                dead = execute(
+                    db,
+                    """SELECT 1 FROM jobs
+                    WHERE kind='SCRUB' AND dedup_key=:key AND state='DEAD'
+                      AND run_after > clock_timestamp() - make_interval(secs => :interval)
+                    LIMIT 1""",
+                    key=str(allocation_id),
+                    interval=interval,
+                ).first()
+                if dead:
+                    return None
             return self.enqueue(
                 db,
-                "REPAIR",
-                chunk_id,
-                payload=dict(file_id=str(file_id), version_id=str(version_id)),
+                "SCRUB",
+                allocation_id,
+                payload=dict(
+                    file_id=str(ctx["file"]["file_id"]),
+                    version_id=str(ctx["file"]["version_id"]),
+                    chunk_id=str(ctx["part"]["chunk_id"]),
+                ),
             )
+
+    def authorize_scrub(self, allocation_id, lease: JobLease):
+        """Capture fenced baseline identity/observation_generation before scrub RPC."""
+        with self.transaction() as db:
+            ctx = self._lock_allocation_context(db, allocation_id)
+            if ctx is None:
+                self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+                return None
+            job = self._validate_job(db, lease, "SCRUB", allocation_id)
+            payload = job["payload"]
+            expected = (
+                str(ctx["file"]["file_id"]),
+                str(ctx["file"]["version_id"]),
+                str(ctx["part"]["chunk_id"]),
+            )
+            if (
+                not self._scrub_eligible(ctx)
+                or (
+                    payload.get("file_id"),
+                    payload.get("version_id"),
+                    payload.get("chunk_id"),
+                )
+                != expected
+            ):
+                self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+                return None
+            return dict(
+                ctx["allocation"],
+                namespace_id=self.namespace_id,
+                host=ctx["node"]["host"],
+                port=ctx["node"]["port"],
+                chunk_id=ctx["part"]["chunk_id"],
+                size_bytes=ctx["part"]["size_bytes"],
+                checksum_sha256=ctx["part"]["checksum_sha256"],
+                file_id=ctx["file"]["file_id"],
+                version_id=ctx["file"]["version_id"],
+            )
+
+    def record_scrub_observation(self, target, outcome, lease: JobLease):
+        """Apply a fenced scrub result; reject stale results without overwriting newer state."""
+        if outcome not in ("VERIFIED", "CORRUPT", "MISSING"):
+            raise ValueError("Unsupported scrub observation outcome")
+        allocation_id = target["allocation_id"]
+        with self.transaction() as db:
+            ctx = self._lock_allocation_context(db, allocation_id)
+            if ctx is None:
+                self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+                return dict(recorded=False, outcome="STALE", repair_job_id=None)
+            self._validate_job(db, lease, "SCRUB", allocation_id)
+            alloc = ctx["allocation"]
+            fresh = (
+                self._scrub_eligible(ctx)
+                and ctx["file"]["version_id"] == target["version_id"]
+                and (
+                    alloc["generation"],
+                    alloc["incarnation"],
+                    alloc["observation_generation"],
+                )
+                == (
+                    target["generation"],
+                    target["incarnation"],
+                    target["observation_generation"],
+                )
+            )
+            if not fresh:
+                # A durable failure was observed but a newer observation fence won.
+                # Clear observed_at while the replica is still advertised VERIFIED so
+                # scrub_scan_page can pick it up immediately instead of waiting the
+                # full scrub_interval after this job finishes DONE.
+                if (
+                    outcome in ("CORRUPT", "MISSING")
+                    and alloc["state"] == "STORED"
+                    and alloc["replica_health"] == "VERIFIED"
+                ):
+                    execute(
+                        db,
+                        "UPDATE allocations SET observed_at=NULL WHERE allocation_id=:aid",
+                        aid=allocation_id,
+                    )
+                self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+                return dict(recorded=False, outcome="STALE", repair_job_id=None)
+            execute(
+                db,
+                """UPDATE allocations
+                SET replica_health=:health,
+                    observation_generation=GREATEST(
+                        observation_generation+1,
+                        (SELECT health_generation FROM storage_nodes
+                         WHERE node_id=allocations.node_id)
+                    ),
+                    observed_at=clock_timestamp()
+                WHERE allocation_id=:aid""",
+                health=outcome,
+                aid=allocation_id,
+            )
+            repair_job_id = None
+            if outcome in ("CORRUPT", "MISSING"):
+                repair_job_id = self._enqueue_repair_in_tx(
+                    db, target["file_id"], target["version_id"], target["chunk_id"]
+                )
+            self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+            return dict(recorded=True, outcome=outcome, repair_job_id=repair_job_id)
 
     def _lock_repair_part(self, db, chunk_id, version_id):
         row = execute(
@@ -3308,7 +3621,9 @@ class Repository:
                 else:
                     file = self._file(db, session["file_id"])
                     result = dict(session=session, file=file, part=part)
-            elif job["kind"] == "CLEANUP" and "allocation_id" in job["payload"]:
+            elif job["kind"] == "SCRUB" or (
+                job["kind"] == "CLEANUP" and "allocation_id" in job["payload"]
+            ):
                 row = (
                     execute(
                         db,
@@ -3322,13 +3637,17 @@ class Repository:
                     .mappings()
                     .one()
                 )
-                if job["payload"].get("allocation_id") != str(job["target_id"]):
+                if job["kind"] == "CLEANUP" and job["payload"].get("allocation_id") != str(
+                    job["target_id"]
+                ):
                     raise DomainError("STALE_JOB")
                 session = self.session(db, row["upload_id"])
                 result = dict(
                     session=session,
                     allocation=dict(row, namespace_id=self.namespace_id),
                 )
+                if job["kind"] == "SCRUB":
+                    result["file"] = self._file(db, session["file_id"])
             else:
                 session = dict(
                     execute(
@@ -3447,7 +3766,9 @@ class Repository:
                 upload_id = execute(
                     db, "SELECT upload_id FROM upload_parts WHERE chunk_id=:id", id=job["target_id"]
                 ).scalar_one()
-            elif job["kind"] == "CLEANUP" and "allocation_id" in job["payload"]:
+            elif job["kind"] == "SCRUB" or (
+                job["kind"] == "CLEANUP" and "allocation_id" in job["payload"]
+            ):
                 upload_id = execute(
                     db,
                     "SELECT p.upload_id FROM allocations a "
@@ -3468,7 +3789,7 @@ class Repository:
             exhausted = not waiting_for_read and current["attempts"] >= max_attempts
             if (
                 exhausted
-                and job["kind"] not in ("CLEANUP", "REPAIR")
+                and job["kind"] not in ("CLEANUP", "REPAIR", "SCRUB")
                 and session["state"] in ("OPEN", "FINALIZING")
             ):
                 execute(

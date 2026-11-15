@@ -10,7 +10,7 @@ from metadata.v2.repository import DomainError, JobLease
 from metadata.v2.worker import ReadBudget, Work, Worker, WorkerConfig
 
 
-@pytest.mark.parametrize("value", [0, -1, 7, 9, True, 1.5])
+@pytest.mark.parametrize("value", [0, -1, 5, 6, 7, 9, True, 1.5])
 def test_resident_jobs_have_a_finite_per_kind_cap(value):
     with pytest.raises(ValueError):
         WorkerConfig(jobs_per_kind=value)

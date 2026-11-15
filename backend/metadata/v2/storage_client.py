@@ -1,7 +1,9 @@
 """Worker-only V2 transport. One channel/call per operation; no unbounded cache."""
 
 import hashlib
+from dataclasses import dataclass
 from threading import Event
+from typing import Literal
 from uuid import UUID
 
 import grpc
@@ -22,6 +24,12 @@ class RepairSourceError(DomainError):
     def __init__(self, code="REPAIR_SOURCE_UNAVAILABLE", *, store_opened=False):
         self.store_opened = store_opened
         super().__init__(code)
+
+
+@dataclass(frozen=True)
+class ScrubResult:
+    outcome: Literal["VERIFIED", "CORRUPT", "MISSING", "SCOPE_MISMATCH"]
+    error_code: str | None = None
 
 
 def scope_for(d):
@@ -235,11 +243,24 @@ class StorageClient:
         )
         return page
 
-    def read(self, d, digest, work):
-        """Return updated full digest only after validated footer AND successful EOF.
+    def _inspect_raw(self, d, work):
+        work.check()
+        with self.channel(d) as channel:
+            call = rpc.StorageServiceStub(channel).InspectAllocation.future(
+                pb.AllocationRequest(key=key_for(d), generation=d["generation"]),
+                timeout=self.timeout,
+            )
+            work.attach(call)
+            try:
+                record = call.result()
+                work.check()
+                return record
+            finally:
+                work.detach(call)
+                call.cancel()
 
-        A failed replica cannot contaminate the prefix used for fallback.
-        """
+    def _stream_get_chunk(self, d, digest, work):
+        """Stream and verify one STORED chunk under bounded read budget."""
         work.check()
         # Pay for this replica's entire expected chunk BEFORE opening GetChunk.
         # A partial/failed attempt keeps its conservative charge; no rate credit
@@ -295,6 +316,69 @@ class StorageClient:
             finally:
                 work.detach(call)
                 call.cancel()
+
+    def read(self, d, digest, work):
+        """Return updated full digest only after validated footer AND successful EOF.
+
+        A failed replica cannot contaminate the prefix used for fallback.
+        """
+        return self._stream_get_chunk(d, digest, work)
+
+    def _classify_inspect_record(self, record, d):
+        if record.key != key_for(d) or record.generation != d["generation"]:
+            raise DomainError("INVALID_STORAGE_ACK")
+        if record.state == pb.DELETED:
+            return ScrubResult("MISSING", "ALLOCATION_DELETED")
+        if not record.HasField("chunk") or record.chunk != spec_for(d):
+            return ScrubResult("CORRUPT", "CHUNK_SPEC_MISMATCH")
+        if record.state == pb.CORRUPT:
+            return ScrubResult("CORRUPT", "STORAGE_MARKED_CORRUPT")
+        if record.state in (pb.PREPARED, pb.WRITING):
+            return ScrubResult("MISSING", "ALLOCATION_NOT_STORED")
+        if record.state == pb.STORED:
+            raise DomainError("SCRUB_RETRY")
+        raise DomainError("INVALID_STORAGE_ACK")
+
+    def scrub(self, d, work):
+        """Verify stored chunk bytes on Storage via GetChunk under ReadBudget.
+
+        Transient transport/timeout failures raise so the Worker retries without
+        marking a replica MISSING or CORRUPT.
+        """
+        try:
+            self._stream_get_chunk(d, hashlib.sha256(), work)
+            return ScrubResult("VERIFIED")
+        except DomainError as exc:
+            if exc.code in ("INVALID_STORAGE_STREAM", "INVALID_STORAGE_ACK"):
+                return ScrubResult("CORRUPT", exc.code)
+            raise
+        except grpc.RpcError as exc:
+            code = exc.code()
+            # DATA_LOSS: verify_final/stream mismatch. ALREADY_EXISTS: GetChunk
+            # ConflictError when Storage ledger spec differs from expected metadata.
+            if code in (grpc.StatusCode.DATA_LOSS, grpc.StatusCode.ALREADY_EXISTS):
+                return ScrubResult("CORRUPT", code.name)
+            if code == grpc.StatusCode.NOT_FOUND:
+                return ScrubResult("MISSING", code.name)
+            if code != grpc.StatusCode.FAILED_PRECONDITION:
+                raise
+        try:
+            record = self._inspect_raw(d, work)
+        except grpc.RpcError as inspect_exc:
+            if inspect_exc.code() == grpc.StatusCode.NOT_FOUND:
+                return ScrubResult("MISSING", "NOT_FOUND")
+            if inspect_exc.code() != grpc.StatusCode.FAILED_PRECONDITION:
+                raise
+            observation = self.health(d, work.stopping)
+            if observation is None:
+                work.check()
+                raise DomainError("WORK_CANCELLED") from inspect_exc
+            if observation.outcome == "scope_mismatch" or observation.recovery_required:
+                return ScrubResult("SCOPE_MISMATCH", "NODE_SCOPE_MISMATCH")
+            if observation.outcome == "unreachable":
+                raise DomainError("STORAGE_UNAVAILABLE") from inspect_exc
+            raise DomainError("SCRUB_PRECONDITION_FAILED") from inspect_exc
+        return self._classify_inspect_record(record, d)
 
     def _store_single(self, dest, block, work):
         work.check()
