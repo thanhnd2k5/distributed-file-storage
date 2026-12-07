@@ -1,5 +1,40 @@
 # Chạy kiểm tra V2 tại máy phát triển
 
+## Mốc G — Observability G1, Stack V2 cục bộ G2 và Benchmark / Multi-host G3
+
+- **G1 Observability & Metrics:**
+  - Native unit (`backend/`): `.\.venv\Scripts\python.exe -m pytest -v tests\test_v2_g1.py`
+  - Docker PostgreSQL/HTTP/Worker (`65 passed` ngày 07/12/2026):
+    ```powershell
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml build tests
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml run --rm --no-deps tests python -m pytest -v -x tests/test_v2_g1.py tests/test_v2_g1_integration.py tests/test_v2_e1_integration.py tests/test_v2_d3.py
+    ```
+- **G2 Web UI & Runtime Compose độc lập (`http://127.0.0.1:18080`, tách biệt V1):**
+  ```powershell
+  docker compose -f deploy/compose.v2-local.yml up -d --build --wait
+  ```
+- **G3 Benchmark 1 GiB+ & Multi-host LAN:**
+  - Benchmark streaming 1024 MiB + mixed load + đo RSS từng role:
+    ```powershell
+    .\backend\.venv\Scripts\python.exe backend\scripts\benchmark_v2.py --size-mib 1024 --chunk-mib 8 --concurrency 4
+    ```
+  - Multi-host: copy `deploy/.env.v2-machine-b.example` → `deploy/.env.v2-machine-b` trên máy B và `deploy/.env.v2-machine-a.example` → `deploy/.env.v2-machine-a` trên máy A; khởi chạy máy B trước (`compose.v2-machine-b.yml`) rồi máy A (`compose.v2-machine-a.yml`). Chi tiết số đo G1–G3 ở [kế hoạch và evidence G](V2_G_IMPLEMENTATION_PLAN.md).
+
+## Gate kết hợp nhiều process F5
+
+Tier **focused integration/E2E**, cần Docker và PostgreSQL V2 test đang healthy.
+Preflight read-only như mục D2; dùng fixture 3 Storage nodes (`domain-0/1/2`),
+2 API, 2 internal, 2 Transfer, Nginx round-robin và tối đa 2 Workers với schema
+và thư mục POSIX tạm riêng. Từ root:
+
+```powershell
+docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml -f deploy/compose.v2-f5-tests.yml build tests
+docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml -f deploy/compose.v2-f5-tests.yml run --rm --no-deps tests python -m pytest -v -x tests/test_v2_f5_integration.py
+```
+
+Ngày 06/12/2026: **3 passed in 180.34s (0:03:00)**, không warning/skip; Ruff
+check/format pass. Evidence và số đo ở [evidence F5](V2_F_IMPLEMENTATION_PLAN.md#evidence-f5--06122026).
+
 ## Worker fairness/shared read budget E3
 
 Tier **targeted + focused integration**, không cần frontend/Nginx. Native policy

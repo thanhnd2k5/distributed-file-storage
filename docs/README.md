@@ -1,5 +1,14 @@
 # Distributed File Storage — bộ đặc tả V1
 
+**Mốc G V2 (07/12/2026):** hoàn tất **G1–G3** ([kế hoạch và evidence G](V2_G_IMPLEMENTATION_PLAN.md)):
+bổ sung `GET /api/v2/nodes`, `/api/v2/cluster`, `/api/v2/jobs` (zero-lock, public-safe) và
+Prometheus `/metrics` trên cả 4 role (`65 passed` trên PostgreSQL/HTTP/gRPC/Worker); chuyển
+toàn bộ UI chính (`/`, `/cluster`, `/files/:fileId`, `/uploads-v2`) sang `/api/v2/`, dọn route
+starter và thêm stack Docker V2 độc lập (`deploy/compose.v2-local.yml`, cổng `18080`);
+benchmark streaming **1024 MiB** giữ peak RSS dưới `~132 MiB` và diễn tập tách 2 stack multi-host
+(`compose.v2-machine-a.yml` + `compose.v2-machine-b.yml`). V1 giữ nguyên tách biệt; Mốc H (HA DB /
+backup restore) là phạm vi kế tiếp nếu cần.
+
 **Hướng phát triển mới (21/10/2026):** [Thiết kế V2](V2_DESIGN.md) đề xuất xây
 lại kiến trúc cho tệp lớn, upload có thể tiếp tục, nhiều instance và phục hồi
 sự cố. V2 là kho dùng chung, không tài khoản/phân quyền người dùng; trọng tâm
@@ -150,6 +159,14 @@ hai API, hai internal, hai Transfer, hai Storage và một Worker. Gate 16 strea
 kiểm 429, delete chờ 16 read lease và cleanup trả charge về 0; mixed-load mặc định
 cũng pass. Xem [evidence và giới hạn E4](V2_E_IMPLEMENTATION_PLAN.md#xác-minh-hoàn-tất-e4--06112026).
 Browser C5, file lớn và HA nhiều host chưa nghiệm thu.
+
+**Mốc F V2 (F1–F5 hoàn tất baseline 06/12/2026):** F1 health polling/fencing,
+F2 automatic repair streaming & cleanup, F3 node rejoin & inventory reconciliation,
+F4 budgeted scrub & repair handoff và **F5 gate kết hợp nhiều process** (`3 passed
+in 180.34s`, 3 Storage/domains, 2 API, 2 internal, 2 Transfer, 2 Workers, Nginx
+round-robin, `VmHWM` `< 104 MiB`, `0` schema sót) đã qua kiểm chứng trên Docker
+Linux/PostgreSQL 16. Xem [kế hoạch và evidence F](V2_F_IMPLEMENTATION_PLAN.md#evidence-f5--06122026).
+Chưa có Web V2/nodes-cluster API (Mốc G), C5 browser/1–10 GiB hay HA nhiều host (Mốc H).
 
 **Đặc tả 02/10/2026 · Một người code · M0–M2 hoàn thành 03/10/2026, M3–M4 hoàn thành 04/10/2026.**
 
