@@ -1,7 +1,11 @@
 # Mốc F — automatic repair, rejoin và scrub
 
-Cập nhật 10/11/2026. F1 và F2 đã xác minh baseline trên PostgreSQL/gRPC. F3–F5, C5/browser
-và file 1–10 GiB vẫn tạm gác. E1–E4 đã xác minh baseline ngày 06/11/2026.
+Cập nhật 06/12/2026. **F1–F5 hoàn tất baseline; mốc F hoàn tất.** F1–F4 đã có
+evidence PostgreSQL/gRPC, và F5 đã xác minh gate kết hợp nhiều process (node
+failure/rejoin, Worker crash, scrub/repair fairness, read/delete race và
+budgets). C5/browser, file 1–10 GiB, mốc G (Web/metrics/multi-host) và mốc H
+(HA DB/backup restore) vẫn chưa nghiệm thu. E1–E4 đã xác minh baseline ngày
+06/11/2026.
 
 Đọc cùng [thiết kế §6–7](V2_DESIGN.md), [schema](V2_METADATA_SCHEMA.md),
 [wire/API](V2_API_CONTRACTS.md) và [correctness](V2_CORRECTNESS.md).
@@ -308,6 +312,74 @@ gRPC/SQLite thật (container `dfs-v2-tests-postgres-1` healthy, image
   - `test_v2_f3_integration.py`: **12 passed (8.94s)** (same/new volume rejoin, inventory reconciliation, quarantine).
   - `test_v2_c2.py` (worker loop & SIGTERM): **2 passed (5.61s)**.
 
-F1, F2, F3 và F4 hoàn tất baseline. Giới hạn đã kiểm: fixture dùng nhiều process cùng
-host trên Docker Linux, chưa chứng minh failover nhiều host vật lý; chưa chạy
-full backend suite, cluster smoke, F5 hay frontend/C5 checks.
+F1, F2, F3 và F4 hoàn tất baseline tại thời điểm chốt F4 (xem thêm
+[evidence F5](#evidence-f5--06122026) bên dưới để xác nhận mốc F hoàn tất).
+
+## Evidence F5 — 06/12/2026
+
+Thêm [`deploy/compose.v2-f5-tests.yml`](../deploy/compose.v2-f5-tests.yml),
+[`backend/tests/v2_f5_service.py`](../backend/tests/v2_f5_service.py) và
+[`backend/tests/test_v2_f5_integration.py`](../backend/tests/test_v2_f5_integration.py);
+không thay đổi production code (`metadata/`, `storage/`, `transfer/`), schema,
+protobuf hay cấu hình ingress.
+
+- **Tier:** focused integration/E2E nhiều process (`mem_limit: 3g`).
+- **Topology:** 3 Storage nodes trên 3 failure domains (`domain-0/1/2`, SQLite +
+  POSIX chunks dir riêng), 2 API public, 2 Internal API, 2 Transfer, Nginx
+  round-robin (`proxy_next_upstream off`), tối đa 2 Workers (`slots=2`,
+  `finalize_slots=1`, `jobs_per_kind=2`), PostgreSQL 16 với schema UUID riêng;
+  `chunk_size_bytes=1048576` (1 MiB = 4 block 256 KiB), `RF=2`, `min_distinct_domains=2`.
+- **Preflight & môi trường:** Docker `29.8.2`; sau khi được người dùng cho phép
+  khởi động PostgreSQL test:
+
+```powershell
+docker compose -f deploy/compose.v2-metadata-tests.yml up -d --wait postgres
+docker compose -f deploy/compose.v2-metadata-tests.yml exec -T postgres psql -U v2_test -d dfs_v2_test -Atc 'SELECT current_database(), current_user, 1'
+docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml -f deploy/compose.v2-f5-tests.yml build tests
+docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml -f deploy/compose.v2-f5-tests.yml run --rm --no-deps tests python -m pytest -v -x tests/test_v2_f5_integration.py
+```
+
+Image `dfs-v2-http-tests:dev` build manifest-list digest
+`sha256:88e600f93c75737d05b0e772a6df61f96ffa8c19663fd0a0b818cf886d8a2a50`.
+**3 passed in 180.34s (0:03:00)**, không warning/skipped/failure:
+
+1. `test_f5_node_failure_repair_rejoin_and_offline_delete_under_user_load`:
+   `SIGKILL` `node-0` giữa lúc tải đọc 3 luồng chạy song song (fallback ngay qua
+   `node-1` trước khi health poll chuyển state); upload mới hoàn tất trên
+   `{node-1, node-2}` sau khi `node-0` chuyển `SUSPECTED/DOWN`; health polling
+   thật chuyển `node-0 → DOWN` (~30s) và `REPAIR` tự khôi phục toàn bộ 3 chunk
+   sang `node-2`; `DELETE` khi `node-0` `DOWN` trả `202`, ẩn catalog/download
+   (`404`) và giữ nguyên `charged_bytes` trên `node-0`. Sửa/xóa file chunk trên
+   đĩa + SQLite `node-0` rồi restart cho `F3` rejoin (`CORRUPT`/`VERIFIED`/`MISSING`)
+   và cleanup hoàn tất (`DELETED`, `accounting(...)` khớp `3 * len(data_keep) + 2 * len(data_new)`).
+   `VmHWM` 11 process: `81,860–102,204 KiB` (`< 256 MiB`).
+2. `test_f5_worker_crash_scrub_fairness_and_budgets`:
+   `SCRUB` định kỳ bị throttle (`512 KiB/s`) phát hiện silent bit-rot trên `node-0`
+   và handoff `REPAIR`; `SIGKILL` `worker-0` tại `before_confirm` khi đang giữ
+   `allocation_id` `RESERVED` trên `node-2`. Hai Workers (`worker-0` mới + `worker-1`)
+   phục vụ đồng thời 2 upload/finalize + download fallback + delete/cleanup trong
+   `0.603s` trong khi `SCRUB` chạy nền (`worker-0` 55 scrub, `worker-1` 49 scrub)
+   và lease `REPAIR` cũ chờ hết hạn rồi được reclaim (`fencing_token >= 2`,
+   `attempts >= 2`), tái sử dụng `allocation_id` ở `generation >= 2` không charge
+   đôi. Trần Worker: `max_executing <= 2`, `max_resident_total <= 3 <= 10`,
+   `max_resident_by_kind[k] <= 2`. `VmHWM` 11 process: `82,600–103,188 KiB` (`< 256 MiB`).
+3. `test_f5_concurrent_delete_read_lease_and_repair_scrub_fencing`:
+   Giữ active reader tại chunk 1 (read lease `ACTIVE`) trong lúc `worker-0` pause
+   tại `before_confirm` của `REPAIR`; `DELETE` trả `202`, `CLEANUP` ghi nhận
+   `READ_LEASE_ACTIVE`, unblock `worker-0` thấy `REPAIR_NOT_AVAILABLE` và đóng
+   `REPAIR` `DONE` không hồi sinh file (`DELETING`), reader hoàn tất nhận đủ bytes/
+   SHA-256, rồi `CLEANUP` giải phóng toàn bộ 7 allocations (gồm cả đích repair),
+   `charged_bytes = 0`, 3 Storage `chunks/` rỗng và SQLite `DELETED/cleanup_complete=1`.
+   `VmHWM` 11 process: `79,212–101,464 KiB` (`< 256 MiB`).
+
+- **Kiểm tra phụ trợ & dọn dẹp:**
+  - Native Windows Ruff `check` và `format --check` trên `tests/v2_f5_service.py`
+    và `tests/test_v2_f5_integration.py` pass trước lần build/run cuối.
+  - Kiểm tra PostgreSQL sau khi chạy xong: `0` schema `test_v2_%` còn sót.
+  - Raw reports, nginx config và logs lưu tại `backend/.runtime/v2-f5/` (gitignored).
+- **Giới hạn & bước tiếp theo:**
+  - Fixture dùng nhiều process cùng một host Docker Linux, chưa chứng minh HA/failover
+    nhiều host vật lý, chưa chạy full backend suite, C5 browser/1–10 GiB, **Mốc G**
+    (Web V2, `/api/v2/nodes`, `/api/v2/cluster`, metrics, benchmark và triển khai
+    nhiều host) hoặc **Mốc H** (HA PostgreSQL/backup restore).
+  - **Mốc F (F1–F5) hoàn tất baseline.** Tiếp theo: **Mốc G** (hoặc hoàn thiện C5 nếu cần).
