@@ -15,7 +15,7 @@ export default function Error404() {
   const [btnRef, btnHovered] = useHover();
 
   return (
-    <Page title="Error 404">
+    <Page title="Không tìm thấy trang (404)">
       <main className="min-h-100vh grid w-full grow grid-cols-1 place-items-center">
         <div className="w-full max-w-2xl p-6 text-center">
           <Error404Magnify
@@ -26,10 +26,10 @@ export default function Error404() {
             }}
           />
           <p className="pt-4 text-xl font-semibold text-gray-800 dark:text-dark-50">
-            Oops. This Page Not Found.
+            Không tìm thấy đường dẫn này
           </p>
           <p className="pt-2 text-gray-500 dark:text-dark-200">
-            This page you are looking not available. Please back to home
+            Route không tồn tại hoặc đã bị gỡ khỏi kho lưu trữ V2.
           </p>
           <div className="mt-8">
             <Button
@@ -40,7 +40,7 @@ export default function Error404() {
               color="primary"
               className="h-11 text-base"
             >
-              Back To Home
+              Về trang chủ V2
             </Button>
           </div>
         </div>

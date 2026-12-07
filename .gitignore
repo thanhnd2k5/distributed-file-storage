@@ -7,6 +7,9 @@ __pycache__/
 deploy/.env
 deploy/.env.machine-a
 deploy/.env.machine-b
+deploy/.env.v2
+deploy/.env.v2-machine-a
+deploy/.env.v2-machine-b
 .runtime/
 *.egg-info/
 dist/

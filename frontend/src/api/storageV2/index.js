@@ -1,5 +1,9 @@
 import axios from "axios";
 
+export const V2_BASE_URL = (
+  import.meta.env.VITE_V2_API_URL || "/api/v2"
+).replace(/\/+$/, "");
+
 export class UploadApiError extends Error {
   constructor(
     message,
@@ -12,7 +16,7 @@ export class UploadApiError extends Error {
 }
 
 export function createUploadApi(
-  base = new URL("/api/v2/", window.location.origin).href,
+  base = new URL(V2_BASE_URL, window.location.origin).href,
 ) {
   const url = new URL(base);
   if (

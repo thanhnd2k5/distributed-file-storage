@@ -1,37 +1,42 @@
+import { ArrowPathIcon } from "@heroicons/react/24/outline";
+import { Page } from "components/shared/Page";
 import { Button } from "components/ui/Button";
-import { useDocumentTitle } from "hooks/useDocumentTitle";
-import { useClusterPage } from "./hooks/useClusterPage";
-import MetadataStatus from "./components/MetadataStatus";
 import ClusterPanel from "./components/ClusterPanel";
+import JobsPanel from "./components/JobsPanel";
 import NodesPanel from "./components/NodesPanel";
-import RepairPanel from "./components/RepairPanel";
+import { useClusterPage } from "./hooks/useClusterPage";
 
 export default function StorageClusterPage() {
-  useDocumentTitle("Cụm lưu trữ — Distributed File Storage");
   const page = useClusterPage();
+
   return (
-    <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold">Cụm lưu trữ</h1>
+    <Page title="Quan sát cụm V2">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold">Cụm &amp; Sức khỏe V2</h1>
+          <p className="dark:text-dark-300 mt-1 text-sm text-gray-500">
+            Snapshot chỉ đọc (zero-lock): ngân sách node, replica từng chunk và
+            hàng đợi Worker nền.
+          </p>
+        </div>
         <Button
           variant="outlined"
-          onClick={page.refresh}
+          className="gap-2"
           disabled={page.fetching}
+          onClick={() => void page.refresh()}
         >
-          Làm mới dữ liệu
+          <ArrowPathIcon className="size-4" />
+          {page.fetching ? "Đang làm mới…" : "Làm mới"}
         </Button>
       </div>
-      <p className="dark:text-dark-200 mt-2 text-gray-600">
-        Tình trạng Metadata, node và repair thủ công toàn cụm. Snapshot được cập
-        nhật mỗi 4 giây khi trang đang hiển thị.
-      </p>
-      <MetadataStatus
-        ready={page.connection.ready}
-        cluster={page.connection.cluster}
-      />
+
       <ClusterPanel query={page.connection.cluster} />
       <NodesPanel query={page.connection.nodes} />
-      <RepairPanel connection={page.connection} />
-    </>
+      <JobsPanel
+        query={page.connection.jobs}
+        filters={page.jobFilters}
+        setFilter={page.setJobFilter}
+      />
+    </Page>
   );
 }

@@ -1,5 +1,5 @@
-export const APP_NAME = "Tên dự án";
-export const APP_KEY = "ten-du-an";
+export const APP_NAME = "Distributed File Storage V2";
+export const APP_KEY = "dfs-v2";
 
 // Redirect Paths
 export const REDIRECT_URL_KEY = "redirect";

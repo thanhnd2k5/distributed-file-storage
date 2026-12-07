@@ -18,8 +18,8 @@ export default function UploadV2Page() {
     !record?.abort_requested &&
     (!record?.server_state || record.server_state === "OPEN");
   return (
-    <main className="min-h-screen bg-slate-100 px-4 py-10 text-gray-900 sm:px-8">
-      <div className="mx-auto max-w-3xl rounded-2xl bg-white p-6 shadow-sm sm:p-8">
+    <div className="py-4 text-gray-900 dark:text-dark-100">
+      <div className="dark:border-dark-600 dark:bg-dark-800 mx-auto max-w-3xl rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
         <Link to="/" className="text-sm text-blue-700 underline">
           Về kho lưu trữ
         </Link>
@@ -92,6 +92,6 @@ export default function UploadV2Page() {
           này xử lý một phiên mỗi origin tại một thời điểm.
         </p>
       </div>
-    </main>
+    </div>
   );
 }

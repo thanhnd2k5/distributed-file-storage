@@ -7,40 +7,46 @@ import {
 } from "@headlessui/react";
 import { TrashIcon } from "@heroicons/react/24/outline";
 import { Button } from "components/ui/Button";
-import { useTransfer } from "../hooks/useTransfer";
-import { canDeleteFile } from "../utils/deletions";
 
-export default function DeletePanel({ file, connection, notFound, readError }) {
-  const transfer = useTransfer();
-  const [target, setTarget] = useState(null);
+export default function DeletePanel({ file, notFound, deleteMutation }) {
+  const [open, setOpen] = useState(false);
   const cancelRef = useRef(null);
-  const available = !notFound && canDeleteFile(file);
-  const enabled =
-    available &&
-    !readError &&
-    connection.canMutate &&
-    !transfer.busy &&
-    !transfer.needsReconcile;
+  const canDelete = !notFound && ["AVAILABLE", "FAILED"].includes(file?.state);
+  const result = deleteMutation.data;
 
   return (
-    <>
-      {available && (
-        <Button
-          color="error"
-          variant="outlined"
-          className="gap-2"
-          disabled={!enabled}
-          onClick={() =>
-            setTarget({ fileId: file.file_id, name: file.original_name })
-          }
-        >
-          <TrashIcon className="size-4" />
-          Xóa
-        </Button>
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-3">
+        {canDelete && (
+          <Button
+            color="error"
+            variant="outlined"
+            className="gap-2"
+            disabled={deleteMutation.isPending}
+            onClick={() => setOpen(true)}
+          >
+            <TrashIcon className="size-4" />
+            {deleteMutation.isPending ? "Đang gửi lệnh xóa…" : "Xóa file"}
+          </Button>
+        )}
+      </div>
+
+      {result && (
+        <p role="status" className="text-sm text-amber-700 dark:text-amber-400">
+          {result.state === "DELETED" && !result.cleanup_pending
+            ? "Đã xóa file và thu hồi toàn bộ bản sao."
+            : "Đã ẩn file (202 DELETING); Worker đang chờ thu hồi replica nền."}
+        </p>
       )}
+      {deleteMutation.error && (
+        <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+          {deleteMutation.error.message} ({deleteMutation.error.code})
+        </p>
+      )}
+
       <Dialog
-        open={Boolean(target)}
-        onClose={() => setTarget(null)}
+        open={open}
+        onClose={() => setOpen(false)}
         initialFocus={cancelRef}
         className="relative z-50"
       >
@@ -48,35 +54,29 @@ export default function DeletePanel({ file, connection, notFound, readError }) {
         <div className="fixed inset-0 flex items-center justify-center overflow-y-auto p-4">
           <DialogPanel className="dark:bg-dark-800 dark:text-dark-100 w-full max-w-md rounded-xl bg-white p-6 text-gray-800">
             <DialogTitle className="text-lg font-semibold">
-              Xóa file?
+              Xóa file V2?
             </DialogTitle>
             <DialogDescription className="mt-3 break-all">
-              Xác nhận xóa “{target?.name}”. Thao tác không thể hoàn tác. File sẽ
-              bị ẩn khỏi danh sách và không thể tải xuống.
+              Xác nhận xóa “{file?.original_name}”. File sẽ bị ẩn ngay khỏi
+              danh sách và các bản sao trên Storage sẽ được thu hồi an toàn.
             </DialogDescription>
-            <p className="dark:text-dark-300 mt-2 text-xs break-all text-gray-500">
-              ID: {target?.fileId}
+            <p className="dark:text-dark-300 mt-2 font-mono text-xs break-all text-gray-500">
+              ID: {file?.file_id}
             </p>
-            {!enabled && (
-              <p role="alert" className="mt-3 text-sm text-amber-700 dark:text-amber-400">
-                Trạng thái hoặc kết nối đã thay đổi. Đóng hộp thoại và đọc lại
-                file.
-              </p>
-            )}
             <div className="mt-5 flex flex-wrap justify-end gap-3">
               <Button
                 ref={cancelRef}
                 variant="outlined"
-                onClick={() => setTarget(null)}
+                onClick={() => setOpen(false)}
               >
                 Hủy
               </Button>
               <Button
                 color="error"
-                disabled={!enabled || file?.file_id !== target?.fileId}
+                disabled={deleteMutation.isPending}
                 onClick={() => {
-                  setTarget(null);
-                  void transfer.remove(file, { canMutate: enabled });
+                  setOpen(false);
+                  deleteMutation.mutate();
                 }}
               >
                 Xác nhận xóa
@@ -85,6 +85,6 @@ export default function DeletePanel({ file, connection, notFound, readError }) {
           </DialogPanel>
         </div>
       </Dialog>
-    </>
+    </div>
   );
 }
