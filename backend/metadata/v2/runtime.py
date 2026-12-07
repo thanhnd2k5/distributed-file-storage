@@ -8,12 +8,14 @@ from dataclasses import dataclass, fields, replace
 from threading import Thread
 from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from sqlalchemy import create_engine
 from starlette.concurrency import run_in_threadpool
 
 from metadata.v2.admission import AdmissionBudget, progress_request
 from metadata.v2.http import RequestIds, error_response, handlers
+from metadata.v2.metrics import MetricsMiddleware
+from metadata.v2.observability import PROMETHEUS_CONTENT_TYPE, _strict_query
 from metadata.v2.repository import Policy, Repository, positive
 from metadata.v2.worker import Worker, WorkerConfig
 
@@ -108,8 +110,15 @@ class Admission:
     def __init__(self, app, limit, state=None, *, reserve=None):
         self.app, self.limit = app, limit
         self.budget = AdmissionBudget(limit, reserve)
-        self.state, self.health = state, 0
+        self.state, self.health, self.metrics_inflight = state, 0, 0
         self.traced = RequestIds(self.admit)
+
+    def _record_budget(self, metrics):
+        if metrics is None:
+            return
+        new_count, progress_count = self.budget.counts
+        metrics.set_gauge("v2_admission_active", new_count, lane="new")
+        metrics.set_gauge("v2_admission_active", progress_count, lane="progress")
 
     async def __call__(self, scope, receive, send):
         return await self.traced(scope, receive, send)
@@ -117,7 +126,7 @@ class Admission:
     async def admit(self, scope, receive, send):
         if scope["type"] != "http" or scope["path"] == "/health/live":
             return await self.app(scope, receive, send)
-        if self.state is not None and self.state.closing:
+        if getattr(self.state, "closing", False):
             return await error_response("METADATA_UNAVAILABLE")(scope, receive, send)
         if scope["path"] == "/health/ready":
             if self.health >= 2:
@@ -127,13 +136,26 @@ class Admission:
                 return await self.app(scope, receive, send)
             finally:
                 self.health -= 1
+        if scope["path"] == "/metrics":
+            if self.metrics_inflight >= 4:
+                return await error_response("RESOURCE_LIMIT")(scope, receive, send)
+            self.metrics_inflight += 1
+            try:
+                return await self.app(scope, receive, send)
+            finally:
+                self.metrics_inflight -= 1
+        metrics = getattr(self.state, "metrics", None) if self.state is not None else None
         progress = progress_request(scope["method"], scope["path"])
         if not self.budget.acquire(progress):
+            if metrics is not None:
+                metrics.inc("v2_admission_rejected_total", lane="progress" if progress else "new")
             return await error_response("RESOURCE_LIMIT")(scope, receive, send)
+        self._record_budget(metrics)
         try:
             await self.app(scope, receive, send)
         finally:
             self.budget.release(progress)
+            self._record_budget(metrics)
 
     @property
     def active(self):
@@ -175,7 +197,9 @@ def worker_app(repo, config):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.worker = worker
+    app.state.metrics = worker.metrics
     handlers(app)
+    app.add_middleware(MetricsMiddleware, registry=worker.metrics)
 
     @app.get("/health/ready")
     async def ready():
@@ -186,6 +210,11 @@ def worker_app(repo, config):
     @app.get("/health/live")
     async def live():
         return {"live": True}
+
+    @app.get("/metrics")
+    def get_metrics(request: Request):
+        _strict_query(request, set())
+        return Response(worker.metrics.render(), media_type=PROMETHEUS_CONTENT_TYPE)
 
     return app
 
@@ -263,9 +292,10 @@ def app_factory():
 
         app.router.lifespan_context = lifespan
     app.state.closing = False
-    app.add_middleware(
-        Admission, limit=limits.requests, state=app.state, reserve=limits.request_reserve
-    )
+    if role != "transfer":
+        app.add_middleware(
+            Admission, limit=limits.requests, state=app.state, reserve=limits.request_reserve
+        )
     return app
 
 

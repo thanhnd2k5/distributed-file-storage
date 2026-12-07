@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import re
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from uuid import uuid4
@@ -14,6 +15,8 @@ from fastapi import FastAPI, Request, Response
 from starlette.requests import ClientDisconnect
 
 from metadata.v2.http import JsonClient, handlers, integer, part_result, uuid_value
+from metadata.v2.metrics import MetricsMiddleware, MetricsRegistry
+from metadata.v2.observability import PROMETHEUS_CONTENT_TYPE, _strict_query
 from metadata.v2.repository import DomainError
 from metadata.v2.runtime import Admission, Limits
 from metadata.v2.storage_client import evidence, key_for, spec_for
@@ -39,12 +42,51 @@ async def together(coroutines):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+class TrackedDownload(DownloadResponse):
+    def __init__(self, downloads, request, file_id, metrics: MetricsRegistry):
+        super().__init__(downloads, request, file_id)
+        self._metrics = metrics
+
+    async def __call__(self, scope, receive, send):
+        started = time.monotonic()
+        status = 500
+        ttfb_recorded = False
+
+        async def tracked_send(message):
+            nonlocal status, ttfb_recorded
+            if message["type"] == "http.response.start":
+                status = int(message["status"])
+            elif message["type"] == "http.response.body" and status in (200, 206):
+                body = message.get("body", b"")
+                if body:
+                    if not ttfb_recorded:
+                        ttfb_recorded = True
+                        self._metrics.observe(
+                            "v2_transfer_download_ttfb_seconds",
+                            max(0.0, time.monotonic() - started),
+                        )
+                    self._metrics.inc("v2_transfer_download_bytes_total", len(body))
+            await send(message)
+
+        try:
+            await super().__call__(scope, receive, tracked_send)
+        finally:
+            self._metrics.inc("v2_transfer_download_requests_total", status=str(status))
+
+
 class Transfer:
-    def __init__(self, api: JsonClient, limits: Limits):
+    def __init__(self, api: JsonClient, limits: Limits, *, metrics=None):
         self.api, self.limits = api, limits
+        self.metrics = metrics or MetricsRegistry("transfer")
         self.active = set()
         self.stopping = False
-        self.downloads = Downloads(api, limits)
+        self.downloads = Downloads(
+            api,
+            limits,
+            on_active_change=lambda count: self.metrics.set_gauge(
+                "v2_transfer_active_streams", count, direction="download"
+            ),
+        )
 
     async def ready(self):
         if self.stopping:
@@ -66,6 +108,7 @@ class Transfer:
                 if total > expected:
                     raise DomainError("PART_TOO_LARGE")
                 digest.update(block)
+                self.metrics.inc("v2_transfer_upload_bytes_total", len(block))
                 # The slowest replica bounds consumption of the HTTP body.
                 for queue in queues:
                     await queue.put(block)
@@ -88,12 +131,23 @@ class Transfer:
         ) as channel:
             stub = rpc.StorageServiceStub(channel)
             # Outer HTTP deadline bounds all RPCs; individual RPCs never exceed it.
-            prepared = await stub.PrepareAllocation(
-                pb.PrepareAllocationRequest(
-                    key=key_for(d), generation=d["generation"], chunk=spec_for(d)
-                ),
-                timeout=max(0.001, deadline - asyncio.get_running_loop().time()),
-            )
+            prep_start = time.monotonic()
+            prep_status = "error"
+            try:
+                prepared = await stub.PrepareAllocation(
+                    pb.PrepareAllocationRequest(
+                        key=key_for(d), generation=d["generation"], chunk=spec_for(d)
+                    ),
+                    timeout=max(0.001, deadline - asyncio.get_running_loop().time()),
+                )
+                prep_status = "ok"
+            finally:
+                self.metrics.observe(
+                    "v2_transfer_rpc_duration_seconds",
+                    max(0.0, time.monotonic() - prep_start),
+                    op="PrepareAllocation",
+                    status=prep_status,
+                )
             if evidence(prepared, d).state not in ("PREPARED", "STORED"):
                 raise DomainError("INVALID_STORAGE_ACK")
 
@@ -108,9 +162,20 @@ class Transfer:
                     yield pb.StoreChunkFrame(block=pb.DataBlock(offset=offset, data=block))
                     offset += len(block)
 
-            ack = await stub.StoreChunk(
-                frames(), timeout=max(0.001, deadline - asyncio.get_running_loop().time())
-            )
+            store_start = time.monotonic()
+            store_status = "error"
+            try:
+                ack = await stub.StoreChunk(
+                    frames(), timeout=max(0.001, deadline - asyncio.get_running_loop().time())
+                )
+                store_status = "ok"
+            finally:
+                self.metrics.observe(
+                    "v2_transfer_rpc_duration_seconds",
+                    max(0.0, time.monotonic() - store_start),
+                    op="StoreChunk",
+                    status=store_status,
+                )
             proof = evidence(ack.allocation, d)
             if proof.state != "STORED":
                 raise DomainError("INVALID_STORAGE_ACK")
@@ -123,8 +188,10 @@ class Transfer:
             raise DomainError("RESOURCE_LIMIT")
         current = asyncio.current_task()
         self.active.add(current)
+        self.metrics.set_gauge("v2_transfer_active_streams", len(self.active), direction="upload")
         claim, path = None, f"/internal/v2/uploads/{upload}/parts/{index}"
         confirmed = False
+        part_status = "error"
         tasks = []
         try:
             async with asyncio.timeout(self.limits.request_seconds):
@@ -219,6 +286,7 @@ class Transfer:
                         task.result()
                 result = main.result()
                 confirmed = True
+                part_status = "verified" if verified else "ok"
                 return result
         except TimeoutError as exc:
             raise DomainError("STORAGE_UNAVAILABLE") from exc
@@ -248,6 +316,10 @@ class Transfer:
                 except (Exception, asyncio.CancelledError):
                     pass  # Claim sweeper remains the durable recovery mechanism.
             self.active.discard(current)
+            self.metrics.inc("v2_transfer_upload_parts_total", status=part_status)
+            self.metrics.set_gauge(
+                "v2_transfer_active_streams", len(self.active), direction="upload"
+            )
 
     async def close(self):
         self.stopping = True
@@ -264,7 +336,8 @@ class Transfer:
 
 def create_app(api, *, limits=None):
     limits = limits or Limits()
-    transfer = Transfer(api, limits)
+    metrics = MetricsRegistry("transfer")
+    transfer = Transfer(api, limits, metrics=metrics)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -274,8 +347,12 @@ def create_app(api, *, limits=None):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.transfer = transfer
+    app.state.metrics = metrics
     handlers(app)
-    app.add_middleware(Admission, limit=limits.requests, reserve=limits.request_reserve)
+    app.add_middleware(MetricsMiddleware, registry=metrics)
+    app.add_middleware(
+        Admission, limit=limits.requests, state=app.state, reserve=limits.request_reserve
+    )
 
     @app.get("/health/ready")
     async def ready():
@@ -286,17 +363,24 @@ def create_app(api, *, limits=None):
     async def live():
         return {"live": True}
 
+    @app.get("/metrics")
+    def get_metrics(request: Request):
+        _strict_query(request, set())
+        return Response(metrics.render(), media_type=PROMETHEUS_CONTENT_TYPE)
+
     @app.put("/api/v2/uploads/{upload}/parts/{index}")
     async def put(upload: str, index: str, request: Request):
         return await transfer.put(request, str(uuid_value(upload)), integer(index))
 
-    @app.head("/api/v2/files/{file}/download")
-    async def head(file: str, request: Request):
+    def _download_request(file: str, request: Request) -> str:
         if transfer.stopping:
             raise DomainError("STORAGE_UNAVAILABLE")
-        if request.query_params:
-            raise ValueError("Unknown query")
-        file = str(uuid_value(file))
+        _strict_query(request, set())
+        return str(uuid_value(file))
+
+    @app.head("/api/v2/files/{file}/download")
+    async def head(file: str, request: Request):
+        file = _download_request(file, request)
         metadata = await api.call("GET", f"/api/v2/files/{file}")
         if metadata["state"] != "AVAILABLE":
             raise DomainError("FILE_NOT_READY")
@@ -317,10 +401,8 @@ def create_app(api, *, limits=None):
 
     @app.get("/api/v2/files/{file}/download")
     async def get(file: str, request: Request):
-        if transfer.stopping:
-            raise DomainError("STORAGE_UNAVAILABLE")
-        if request.query_params:
-            raise ValueError("Unknown query")
-        return DownloadResponse(transfer.downloads, request, str(uuid_value(file)))
+        return TrackedDownload(
+            transfer.downloads, request, _download_request(file, request), metrics
+        )
 
     return app

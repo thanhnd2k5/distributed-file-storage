@@ -57,3 +57,8 @@ class AdmissionBudget:
     def active(self):
         with self._lock:
             return sum(self._counts)
+
+    @property
+    def counts(self):
+        with self._lock:
+            return self._counts[0], self._counts[1]

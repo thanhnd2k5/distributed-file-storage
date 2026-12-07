@@ -17,6 +17,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from metadata.v2.health import HealthObservation
+from metadata.v2.metrics import MetricsRegistry
 from metadata.v2.repository import DomainError, JobLease, Repository, positive
 from metadata.v2.storage_client import RepairSourceError, StorageClient
 
@@ -123,6 +124,7 @@ class Work:
         read_budget=None,
         secondary_budget=None,
         shutdown_deadline=lambda: None,
+        metrics=None,
     ):
         self.repo, self.lease, self.config, self.stopping = repo, lease, config, stopping
         self.cancelled, self.done, self.lock = Event(), Event(), Lock()
@@ -131,6 +133,7 @@ class Work:
         self.read_budget = read_budget or ReadBudget(config.read_bytes_per_second)
         self.secondary_budget = secondary_budget
         self.shutdown_deadline = shutdown_deadline
+        self.metrics = metrics
         self.heartbeat = Thread(target=self._heartbeat, name="v2-lease", daemon=True)
 
     def _heartbeat(self):
@@ -181,6 +184,10 @@ class Work:
         if self.secondary_budget is not None:
             self._wait_budget(self.secondary_budget, size)
         self._wait_budget(self.read_budget, size)
+        if self.metrics is not None:
+            self.metrics.inc("v2_worker_read_bytes_total", size)
+            if self.secondary_budget is not None:
+                self.metrics.inc("v2_worker_scrub_bytes_total", size)
 
     def __enter__(self):
         self.check()
@@ -199,9 +206,10 @@ class Work:
 
 
 class Worker:
-    def __init__(self, repo, *, storage=None, config=None, hook=lambda point: None):
+    def __init__(self, repo, *, storage=None, config=None, hook=lambda point: None, metrics=None):
         self.repo, self.storage = repo, storage or StorageClient()
         self.config, self.hook = config or WorkerConfig(), hook
+        self.metrics = metrics or MetricsRegistry("worker")
         self.owner, self.stopping, self.running = uuid4(), Event(), Event()
         self.executor = ThreadPoolExecutor(
             max_workers=self.config.slots, thread_name_prefix="v2-job"
@@ -248,6 +256,8 @@ class Worker:
 
     def steps(self, job, *, consumer_owner=None):
         lease = JobLease(job["job_id"], self.owner, job["fencing_token"])
+        started = time.monotonic()
+        outcome = "cancelled"
         try:
             with Work(
                 self.repo,
@@ -257,6 +267,7 @@ class Worker:
                 read_budget=self.read_budget,
                 secondary_budget=self.scrub_budget if job["kind"] == "SCRUB" else None,
                 shutdown_deadline=lambda: self.shutdown_due,
+                metrics=self.metrics,
             ) as work:
                 # Prime on claim: paused continuations renew their lease and keep
                 # the original wall-clock job deadline, without holding a thread.
@@ -272,6 +283,7 @@ class Worker:
                         job["payload"].get("version_id"),
                     ) != (str(file["file_id"]), str(file["version_id"])):
                         self.repo.finish_job(lease.job_id, lease.owner, lease.token)
+                        outcome = "done"
                         return None
                 elif job["kind"] != "CLEANUP" and session["state"] in (
                     "ABORTED",
@@ -280,28 +292,36 @@ class Worker:
                     "COMPLETED",
                 ):
                     self.repo.finish_job(lease.job_id, lease.owner, lease.token)
+                    outcome = "done"
                     return None
                 if job["attempts"] > self.config.max_attempts:
                     raise DomainError("RETRY_BUDGET_EXHAUSTED")
                 if job["kind"] == "RECONCILE":
-                    return (yield from self.reconcile(snapshot, lease, work, consumer_owner))
-                if job["kind"] == "CLEANUP":
+                    result = yield from self.reconcile(snapshot, lease, work, consumer_owner)
+                elif job["kind"] == "CLEANUP":
                     if "allocation" in snapshot:
-                        return self.cleanup_allocation(snapshot["allocation"], lease, work)
-                    return (yield from self.cleanup(session, lease, work))
-                if job["kind"] == "FINALIZE":
-                    return (yield from self.finalize(session, lease, work))
-                if job["kind"] == "REPAIR":
-                    return (yield from self.repair(snapshot, lease, work))
-                if job["kind"] == "SCRUB":
-                    return (yield from self.scrub(snapshot, lease, work))
-                raise DomainError("UNSUPPORTED_JOB")
+                        result = self.cleanup_allocation(snapshot["allocation"], lease, work)
+                    else:
+                        result = yield from self.cleanup(session, lease, work)
+                elif job["kind"] == "FINALIZE":
+                    result = yield from self.finalize(session, lease, work)
+                elif job["kind"] == "REPAIR":
+                    result = yield from self.repair(snapshot, lease, work)
+                elif job["kind"] == "SCRUB":
+                    result = yield from self.scrub(snapshot, lease, work)
+                else:
+                    raise DomainError("UNSUPPORTED_JOB")
+                outcome = "done"
+                return result
         except (DomainError, grpc.RpcError, grpc.FutureCancelledError, SQLAlchemyError) as exc:
             if self.stopping.is_set():
+                outcome = "stopped"
                 return None  # Leave durable intent; another process reclaims after expiry.
             code = exc.code if isinstance(exc, DomainError) else "STORAGE_OR_DB_UNAVAILABLE"
             if code == "STALE_JOB":
+                outcome = "stale"
                 return None
+            outcome = "failed"
             try:
                 self.repo.fail_worker_job(
                     job, lease, error=code, max_attempts=self.config.max_attempts
@@ -309,6 +329,10 @@ class Worker:
             except (DomainError, SQLAlchemyError):
                 log.warning("V2 job outcome retained for lease recovery: %s", job["job_id"])
             return None
+        finally:
+            elapsed = max(0.0, time.monotonic() - started)
+            self.metrics.inc("v2_worker_jobs_total", kind=job["kind"], outcome=outcome)
+            self.metrics.observe("v2_worker_job_duration_seconds", elapsed, kind=job["kind"])
 
     def reconcile(self, snapshot, lease, work, consumer_owner):
         part, upload = snapshot["part"], snapshot["session"]["upload_id"]
@@ -671,6 +695,7 @@ class Worker:
         self.next_scrub_scan = time.monotonic() + self.config.scrub_scan_seconds
 
     def tick(self):
+        self.metrics.inc("v2_worker_ticks_total")
         for future in list(self.futures):
             if future.done():
                 kind = self.futures.pop(future)
@@ -715,6 +740,11 @@ class Worker:
                     break
             else:
                 break
+        by_kind = {kind: 0 for kind in KINDS}
+        for kind, _ in self.resident.values():
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+        for kind, count in by_kind.items():
+            self.metrics.set_gauge("v2_worker_resident_jobs", count, kind=kind)
 
     def run(self):
         if not self.consumer_slot.acquire(blocking=False):
@@ -810,12 +840,16 @@ class Worker:
             if observation is None or self.stopping.is_set():
                 return None
             if ticket.get("health_state") == "DOWN" and observation.outcome == "reachable":
-                return self.rejoin_node(ticket, observation)
+                outcome = self.rejoin_node(ticket, observation)
+                self.metrics.inc("v2_worker_health_polls_total", outcome=f"rejoin:{outcome}")
+                return outcome
             self.repo.apply_health_poll(ticket, observation)
             if observation.outcome != "reachable":
                 self.next_repair_scan = 0.0
+            self.metrics.inc("v2_worker_health_polls_total", outcome=observation.outcome)
             return observation.outcome
         except (DomainError, SQLAlchemyError) as exc:
+            self.metrics.inc("v2_worker_health_polls_total", outcome="deferred")
             log.warning("V2 node health poll deferred: %s", type(exc).__name__)
             return None
 
