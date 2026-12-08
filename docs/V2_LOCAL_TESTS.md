@@ -29,6 +29,19 @@
     .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h4_pitr.py
     ```
   - CLI vận hành backup/recovery: `backend/scripts/v2_backup.py`, `backend/scripts/v2_cluster_recovery.py`. Chi tiết kiến trúc & số đo RPO/RTO ở [ADR V2-H](V2_H_HA_ADR.md) và [kế hoạch/evidence H](V2_H_IMPLEMENTATION_PLAN.md).
+  - Full operational CLI drill (backup → Patroni PITR → `enter-recovery` → `reconcile` → restart serving → `purge-quarantine`) trên `dfs-v2-ha`:
+    ```powershell
+    .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h4_full_drill.py
+    ```
+  - Benchmark HA 16 phiên đồng thời và 10 GiB (`10240 MiB`) qua `http://127.0.0.1:18090` (cần tăng `V2_NODE_BUDGET_BYTES=32212254720` cho bài `10 GiB` × `RF=2`):
+    ```powershell
+    .\backend\.venv\Scripts\python.exe backend\scripts\benchmark_v2.py --base-url http://127.0.0.1:18090 --parallel-sessions 16 --session-size-mib 16 --chunk-mib 8 --concurrency 4 --http-services api-1,api-2,internal-1,internal-2,transfer-1,transfer-2
+    .\backend\.venv\Scripts\python.exe backend\scripts\benchmark_v2.py --base-url http://127.0.0.1:18090 --size-mib 10240 --chunk-mib 8 --concurrency 4 --http-services api-1,api-2,internal-1,internal-2,transfer-1,transfer-2
+    ```
+  - Bộ Docker hồi quy sau sửa `catalog_manifest` + H4 (`64 passed in 49.54s` ngày 08/12/2026):
+    ```powershell
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-tests.yml -f deploy/compose.v2-http-tests.yml run --rm --no-deps tests python -m pytest -v tests/test_v2_d3.py tests/test_v2_h4_backup_recovery.py tests/test_v2_g1_integration.py tests/test_v2_h1_integration.py
+    ```
 - **Dọn stack HA tạm sau kiểm thử:** `docker compose --env-file deploy/.env.v2-ha.example -f deploy/compose.v2-ha.yml down -v`
 
 ## Mốc G — Observability G1, Stack V2 cục bộ G2 và Benchmark / Multi-host G3

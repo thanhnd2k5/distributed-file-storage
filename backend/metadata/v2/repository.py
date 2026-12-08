@@ -338,13 +338,42 @@ class Repository:
                     dict(row)
                     for row in execute(
                         db,
-                        """SELECT DISTINCT ON (a.node_id) a.node_id,
-                        a.failure_domain_snapshot AS failure_domain,a.state,a.replica_health,
-                        a.observed_at,n.health_state AS node_health FROM allocations a
-                        JOIN storage_nodes n ON n.node_id=a.node_id
-                        WHERE a.chunk_id=:chunk AND a.state='STORED'
-                        ORDER BY a.node_id,a.allocation_id LIMIT :rf""",
+                        """SELECT node_id,failure_domain,state,replica_health,
+                        observed_at,node_health FROM (
+                            SELECT node_id,allocation_id,failure_domain,state,
+                            replica_health,observed_at,node_health FROM (
+                                SELECT DISTINCT ON (a.node_id) a.node_id,a.allocation_id,
+                                a.failure_domain_snapshot AS failure_domain,a.state,
+                                a.replica_health,a.observed_at,n.health_state AS node_health,
+                                COALESCE(
+                                    a.replica_health='VERIFIED'
+                                    AND a.recovery_epoch=:epoch
+                                    AND a.incarnation=n.active_incarnation
+                                    AND n.enabled AND n.health_state='ACTIVE'
+                                    AND i.state='ACTIVE' AND i.recovery_epoch=:epoch,
+                                    FALSE
+                                ) AS is_healthy
+                                FROM allocations a
+                                JOIN storage_nodes n ON n.node_id=a.node_id
+                                LEFT JOIN node_incarnations i
+                                  ON i.node_id=a.node_id AND i.incarnation=a.incarnation
+                                WHERE a.chunk_id=:chunk AND a.state='STORED'
+                                ORDER BY a.node_id,
+                                COALESCE(
+                                    a.replica_health='VERIFIED'
+                                    AND a.recovery_epoch=:epoch
+                                    AND a.incarnation=n.active_incarnation
+                                    AND n.enabled AND n.health_state='ACTIVE'
+                                    AND i.state='ACTIVE' AND i.recovery_epoch=:epoch,
+                                    FALSE
+                                ) DESC,
+                                a.allocation_id
+                            ) per_node
+                            ORDER BY is_healthy DESC,node_id,allocation_id LIMIT :rf
+                        ) selected
+                        ORDER BY node_id,allocation_id""",
                         chunk=part["chunk_id"],
+                        epoch=self.epoch,
                         rf=metadata["replication_factor"],
                     ).mappings()
                 ]

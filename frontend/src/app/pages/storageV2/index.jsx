@@ -51,7 +51,7 @@ export default function UploadV2Page() {
         <div className="mt-5 flex flex-wrap gap-2">
           <button
             className={`${button} border-blue-700 bg-blue-700 text-white hover:bg-blue-800`}
-            onClick={flow.resume}
+            onClick={() => flow.resume()}
             disabled={view.busy || terminal || (needsFile && !file)}
           >
             {record ? "Tiếp tục phiên" : "Kiểm tra và tải lên"}
@@ -79,7 +79,7 @@ export default function UploadV2Page() {
           </button>
           <button
             className={button}
-            onClick={flow.newUpload}
+            onClick={() => flow.newUpload()}
             disabled={view.busy || !terminal || record?.cleanup_pending}
           >
             Phiên mới

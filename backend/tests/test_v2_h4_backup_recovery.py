@@ -518,6 +518,11 @@ def test_h01_a_full_backup_restore_epoch_quarantine_and_repair(tmp_path):
         for d in e_dests:
             assert _read_chunk_bytes(ports_new[d["node_id"]], part_e, d) == data_e
         repo_new.release_read(lease_e["read_id"], lease_e["lease_token"])
+        cat_e = repo_new.catalog_manifest(file_e["file_id"])
+        cat_replicas = cat_e["items"][0]["replicas"]
+        assert len(cat_replicas) == 2
+        assert all(r["replica_health"] == "VERIFIED" for r in cat_replicas)
+        assert len({r["node_id"] for r in cat_replicas}) == 2
 
         # Verify aborted S0 allocations were cleaned and released by Worker under new_epoch.
         with engine.begin() as conn:

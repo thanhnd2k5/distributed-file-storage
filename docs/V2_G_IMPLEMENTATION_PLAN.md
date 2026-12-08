@@ -149,4 +149,4 @@ Mọi endpoint G1 chạy **read-only SQL snapshot** (`ACCESS SHARE`, không `FOR
   - **Diễn tập hai stack tách biệt (`dfs-v2-machine-b` + `dfs-v2-machine-a` qua cổng gRPC host `50062`/`50063`, gateway VM `192.168.16.1`, và ingress `18081`):**
     - `v2-init` kích hoạt đủ `node-1` (`machine_A`), `node-2` & `node-3` (`machine_B`), `configured_domains=2`, `active_domains=2`.
     - Upload `16,800,000` bytes (`3` chunks): toàn bộ 3 chunk đặt replica trên đủ cả `['machine_A', 'machine_B']`; download khớp từng byte; `DELETE` thu hồi về `charged_bytes=0`; dọn sạch hai stack rehearsal (`down -v`).
-    - *(Lưu ý phạm vi: diễn tập chạy qua gateway giữa hai network Docker trên cùng một Docker host; HA database / backup restore thuộc Mốc H vẫn chưa thực hiện.)*
+    - *(Lưu ý phạm vi: diễn tập chạy qua gateway giữa hai network Docker trên cùng một Docker host; HA database / backup restore và mở rộng benchmark `10 GiB` + `16` phiên song song trên `dfs-v2-ha` xem tại [Evidence H5 mở rộng](V2_H_IMPLEMENTATION_PLAN.md#evidence-h5-mở-rộng--10-gib-16-phiên-đồng-thời-browser-e2e-ha--full-cli-drill-08122026).)*

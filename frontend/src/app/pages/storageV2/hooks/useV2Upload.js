@@ -40,7 +40,16 @@ export function useV2Upload({ onCompleted } = {}) {
     view,
     file,
     setFile,
-    resume: (overrideFile = file) => act(() => controller.resume(overrideFile)),
+    resume: (overrideFile) =>
+      act(() => {
+        const isDomEvent =
+          overrideFile &&
+          (typeof overrideFile.preventDefault === "function" ||
+            "nativeEvent" in overrideFile);
+        return controller.resume(
+          overrideFile === undefined || isDomEvent ? file : overrideFile,
+        );
+      }),
     pause: () => controller.pause(),
     abort: () => act(() => controller.abort()),
     refresh: () => act(() => controller.refresh()),
@@ -48,7 +57,7 @@ export function useV2Upload({ onCompleted } = {}) {
       act(async () => {
         await controller.newUpload();
         setFile(null);
-        onCleared?.();
+        if (typeof onCleared === "function") onCleared();
       }),
   };
 }
