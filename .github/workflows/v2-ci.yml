@@ -32,8 +32,8 @@ jobs:
 
       - name: Run Ruff lint and format checks
         run: |
-          ruff check common metadata storage scripts tests
-          ruff format --check common metadata storage scripts tests
+          ruff check metadata storage transfer scripts tests
+          ruff format --check metadata storage transfer scripts tests
 
   frontend-lint-build:
     runs-on: ubuntu-latest

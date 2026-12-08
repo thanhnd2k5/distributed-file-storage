@@ -6,6 +6,7 @@ __pycache__
 .env
 deploy/.env
 frontend
+legacy
 **/.venv
 **/__pycache__
 **/.pytest_cache

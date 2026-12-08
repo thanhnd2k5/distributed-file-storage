@@ -23,13 +23,13 @@ try {
     }
     & $venvPython -m pip install -r requirements-dev.txt
     if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
-    & $venvPython scripts/generate_proto.py
-    if ($LASTEXITCODE -ne 0) { throw "Proto generation failed." }
-    $deployEnv = Join-Path $repoRoot 'deploy\.env'
+    & $venvPython scripts/generate_v2_proto.py
+    if ($LASTEXITCODE -ne 0) { throw "V2 proto generation failed." }
+    $deployEnv = Join-Path $repoRoot 'deploy\.env.v2'
     if (-not (Test-Path -LiteralPath $deployEnv)) {
-        Copy-Item -LiteralPath (Join-Path $repoRoot 'deploy\.env.example') -Destination $deployEnv
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'deploy\.env.v2.example') -Destination $deployEnv
     }
-    Write-Host 'Base setup complete. See README.md for Docker startup and verification.'
+    Write-Host 'V2 backend setup complete. See README.md for Docker startup and verification.'
 } finally {
     Pop-Location
 }
