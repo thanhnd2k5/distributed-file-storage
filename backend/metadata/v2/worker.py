@@ -13,9 +13,9 @@ from threading import Event, Lock, Thread
 from uuid import UUID, uuid4
 
 import grpc
-from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from metadata.v2.db import build_engine, env_flag
 from metadata.v2.health import HealthObservation
 from metadata.v2.metrics import MetricsRegistry
 from metadata.v2.repository import DomainError, JobLease, Repository, positive
@@ -758,7 +758,20 @@ class Worker:
                     self.health_future = None
                 if self.health_future is None:
                     self.health_future = self.health_executor.submit(self.poll_health)
-                self.tick()
+                try:
+                    self.tick()
+                except SQLAlchemyError as exc:
+                    self.metrics.inc("v2_worker_ticks_deferred_total", reason="db_error")
+                    log.warning(
+                        "V2 worker tick deferred during DB failover: %s", type(exc).__name__
+                    )
+                except DomainError as exc:
+                    if exc.code != "METADATA_UNAVAILABLE":
+                        raise
+                    self.metrics.inc(
+                        "v2_worker_ticks_deferred_total", reason="metadata_unavailable"
+                    )
+                    log.warning("V2 worker tick deferred: %s", exc.code)
                 self.stopping.wait(self.config.poll_seconds)
         finally:
             self.running.clear()
@@ -886,12 +899,12 @@ class Worker:
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    engine = create_engine(
+    engine = build_engine(
         os.environ["V2_DATABASE_URL"],
         pool_size=8,
         max_overflow=0,
         pool_timeout=5,
-        connect_args={"connect_timeout": 5},
+        connect_timeout=5,
     )
     worker = Worker(
         Repository(
@@ -899,6 +912,8 @@ def main():
             UUID(os.environ["V2_NAMESPACE_ID"]),
             UUID(os.environ["V2_RECOVERY_EPOCH"]),
             schema=os.environ.get("V2_DATABASE_SCHEMA", "public"),
+            require_sync_standby=env_flag("V2_REQUIRE_SYNC_STANDBY", False),
+            require_primary_reads=env_flag("V2_REQUIRE_PRIMARY_READS", False),
         )
     )
     for sig in (signal.SIGINT, signal.SIGTERM):

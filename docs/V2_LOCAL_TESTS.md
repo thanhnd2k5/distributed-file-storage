@@ -1,5 +1,36 @@
 # Chạy kiểm tra V2 tại máy phát triển
 
+## Mốc H — HA Database (Patroni/etcd/HAProxy), Ingress HA và Backup/Restore PITR
+
+- **H1 DB HA Hardening & Multi-origin `JsonClient`:**
+  - Native unit (`backend/`): `.\.venv\Scripts\python.exe -m pytest -v tests\test_v2_h1.py` (**8 passed**) và với helper backup `tests\test_v2_h4_backup_recovery.py -k "not h01_a and not h01_b"` (**9 passed**)
+  - Docker PostgreSQL/HTTP (`25 passed` cùng H4/B4 ngày 08/12/2026):
+    ```powershell
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-tests.yml -f deploy/compose.v2-http-tests.yml up -d --wait postgres
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-tests.yml -f deploy/compose.v2-http-tests.yml build tests
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-tests.yml -f deploy/compose.v2-http-tests.yml run --rm --no-deps tests python -m pytest -v tests/test_v2_h1.py tests/test_v2_h1_integration.py tests/test_v2_g1_integration.py tests/test_v2_e1_integration.py tests/test_v2_h4_backup_recovery.py tests/test_v2_b4.py
+    ```
+- **Stack V2 HA đầy đủ (`http://127.0.0.1:18090`, cách ly V1 và `dfs-v2-local`):**
+  ```powershell
+  docker compose --env-file deploy/.env.v2-ha.example -f deploy/compose.v2-ha.yml up -d --build --wait
+  ```
+- **H2 Gate H02 (Primary `SIGKILL` failover RPO=0/RTO, mất toàn bộ standby `503`, cô lập mạng Primary fencing):**
+  ```powershell
+  .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h2_failover.py
+  ```
+- **H3 Gate Ingress & Stateless HA (tắt `ingress-1` và tắt đồng thời `api-1`, `internal-1`, `transfer-1`, `pg-router-1`, `web-1`):**
+  ```powershell
+  .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h3_ingress_ha.py
+  ```
+- **H4 Gate `B/H01` (Backup/Restore nhất quán, Recovery Epoch 2 pha, Quarantine & PITR):**
+  - Gate `H01-A/B` + hồi quy `B4` (chạy gộp trong bộ Docker 25 tests ở trên).
+  - Gate `H01-B` (Live Patroni `pg_basebackup` + WAL archive PITR trên `dfs-v2-ha`):
+    ```powershell
+    .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h4_pitr.py
+    ```
+  - CLI vận hành backup/recovery: `backend/scripts/v2_backup.py`, `backend/scripts/v2_cluster_recovery.py`. Chi tiết kiến trúc & số đo RPO/RTO ở [ADR V2-H](V2_H_HA_ADR.md) và [kế hoạch/evidence H](V2_H_IMPLEMENTATION_PLAN.md).
+- **Dọn stack HA tạm sau kiểm thử:** `docker compose --env-file deploy/.env.v2-ha.example -f deploy/compose.v2-ha.yml down -v`
+
 ## Mốc G — Observability G1, Stack V2 cục bộ G2 và Benchmark / Multi-host G3
 
 - **G1 Observability & Metrics:**

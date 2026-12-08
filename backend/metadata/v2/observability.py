@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from fastapi import Request, Response
 
+from metadata.v2.db import query_db_ha_status
 from metadata.v2.repository import DomainError, execute
 
 _JOB_KINDS = frozenset({"FINALIZE", "RECONCILE", "CLEANUP", "REPAIR", "SCRUB", "HEALTH"})
@@ -63,6 +64,10 @@ def read_snapshot(repo):
         execute(db, f'SET LOCAL search_path TO "{repo.schema}"')
         execute(db, "SET LOCAL lock_timeout='3s'")
         execute(db, "SET LOCAL statement_timeout='10s'")
+        if getattr(repo, "require_primary_reads", False):
+            if execute(db, "SELECT pg_is_in_recovery()").scalar_one():
+                db.invalidate()
+                raise DomainError("METADATA_UNAVAILABLE")
         control = (
             execute(
                 db,
@@ -558,6 +563,20 @@ def collect_cluster_metrics(repo):
     for kind, counts in summary["jobs"]["by_kind"].items():
         for state, value in counts.items():
             gauges.append(("v2_cluster_jobs", {"kind": kind, "state": state}, value))
+    gauges.extend(collect_db_ha_metrics(repo))
+    return gauges
+
+
+def collect_db_ha_metrics(repo):
+    """Emit internal DB HA role/replication gauges for Prometheus scraping."""
+    status = query_db_ha_status(repo.engine)
+    gauges = [
+        ("v2_db_failover_disconnects_total", {}, status["failover_disconnects"]),
+    ]
+    if status["in_recovery"] is not None:
+        gauges.append(("v2_db_in_recovery", {}, 1 if status["in_recovery"] else 0))
+    if status["sync_standbys"] is not None:
+        gauges.append(("v2_db_sync_standbys", {}, status["sync_standbys"]))
     return gauges
 
 

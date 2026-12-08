@@ -1,0 +1,39 @@
+FROM postgres:16
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-venv \
+        python3-pip \
+        curl \
+        ca-certificates \
+    && python3 -m venv /opt/patroni \
+    && /opt/patroni/bin/pip install --no-cache-dir \
+        "patroni[etcd3]==4.0.4" \
+        "psycopg[binary]==3.2.4" \
+    && apt-get purge -y --auto-remove python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PATH="/opt/patroni/bin:/usr/lib/postgresql/16/bin:${PATH}"
+
+COPY deploy/patroni/patroni.yml.tmpl /etc/patroni/patroni.yml.tmpl
+COPY deploy/patroni/entrypoint.sh /usr/local/bin/patroni-entrypoint.sh
+COPY deploy/patroni/post_bootstrap.sh /usr/local/bin/patroni-post-bootstrap.sh
+COPY deploy/patroni/archive_wal.sh /usr/local/bin/patroni-archive-wal.sh
+
+RUN sed -i 's/\r$//' /etc/patroni/patroni.yml.tmpl \
+        /usr/local/bin/patroni-entrypoint.sh \
+        /usr/local/bin/patroni-post-bootstrap.sh \
+        /usr/local/bin/patroni-archive-wal.sh \
+    && chmod 0755 /usr/local/bin/patroni-entrypoint.sh \
+        /usr/local/bin/patroni-post-bootstrap.sh \
+        /usr/local/bin/patroni-archive-wal.sh \
+    && mkdir -p /var/lib/postgresql/patroni /var/lib/postgresql/wal-archive /var/run/postgresql \
+    && chown -R postgres:postgres /var/lib/postgresql/patroni /var/lib/postgresql/wal-archive /var/run/postgresql /etc/patroni \
+    && chmod 0700 /var/lib/postgresql/patroni
+
+USER postgres
+
+EXPOSE 5432 8008
+
+ENTRYPOINT ["/usr/local/bin/patroni-entrypoint.sh"]

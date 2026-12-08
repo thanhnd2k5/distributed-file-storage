@@ -9,13 +9,17 @@ from threading import Thread
 from uuid import UUID
 
 from fastapi import FastAPI, Request, Response
-from sqlalchemy import create_engine
 from starlette.concurrency import run_in_threadpool
 
 from metadata.v2.admission import AdmissionBudget, progress_request
+from metadata.v2.db import build_engine, env_flag
 from metadata.v2.http import RequestIds, error_response, handlers
 from metadata.v2.metrics import MetricsMiddleware
-from metadata.v2.observability import PROMETHEUS_CONTENT_TYPE, _strict_query
+from metadata.v2.observability import (
+    PROMETHEUS_CONTENT_TYPE,
+    _strict_query,
+    collect_db_ha_metrics,
+)
 from metadata.v2.repository import Policy, Repository, positive
 from metadata.v2.worker import Worker, WorkerConfig
 
@@ -197,6 +201,7 @@ def worker_app(repo, config):
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.worker = worker
+    worker.metrics.register_collector(lambda: collect_db_ha_metrics(repo))
     app.state.metrics = worker.metrics
     handlers(app)
     app.add_middleware(MetricsMiddleware, registry=worker.metrics)
@@ -239,12 +244,12 @@ def app_factory():
             limits=limits,
         )
     else:
-        engine = create_engine(
+        engine = build_engine(
             os.environ["V2_DATABASE_URL"],
             pool_size=8,
             max_overflow=0,
             pool_timeout=5,
-            connect_args={"connect_timeout": 5},
+            connect_timeout=5,
         )
         repo = Repository(
             engine,
@@ -259,6 +264,8 @@ def app_factory():
                 }
             ),
             max_job_backlog=int(os.environ.get("V2_JOB_BACKLOG_LIMIT", "1024")),
+            require_sync_standby=env_flag("V2_REQUIRE_SYNC_STANDBY", False),
+            require_primary_reads=env_flag("V2_REQUIRE_PRIMARY_READS", False),
         )
         if repo.policy.replication_factor > limits.max_replicas:
             engine.dispose()

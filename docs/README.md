@@ -1,5 +1,16 @@
 # Distributed File Storage — bộ đặc tả V1
 
+**Mốc H V2 (07–08/12/2026):** hoàn tất **H1–H5** ([ADR V2-H](V2_H_HA_ADR.md), [kế hoạch và evidence H](V2_H_IMPLEMENTATION_PLAN.md)):
+triển khai PostgreSQL 16 HA đồng bộ (Patroni 4.0 + 3×etcd + 3×PG16 `synchronous_mode_strict=true` + 2×HAProxy DB router)
+và HA Ingress/Stateless (2×HAProxy Ingress `resolvers docker` + `retry-on conn-failure` + guard 1 MiB body `413` + 2×Web SPA + 2×API/Internal/Transfer/Worker + `edge-lb`)
+trong stack độc lập `deploy/compose.v2-ha.yml` (cách ly V1 và `dfs-v2-local`).
+Gate **H02** pass cả 3 kịch bản: Primary `SIGKILL` failover đạt `RPO=0` / `RTO=24.30s` + `pg_rewind`, mất toàn bộ standby chặn ghi `503` không hạ async,
+cô lập mạng Primary fencing không split-brain (`RTO=27.56s`). Gate **H3** pass upload resumable `16.5 MiB` + download/Range `206` khi tắt `ingress-1`
+và tắt đồng thời nửa cụm (`api-1`, `internal-1`, `transfer-1`, `pg-router-1`, `web-1`), cùng guard `413 PAYLOAD_TOO_LARGE` và route nội bộ `404`.
+Cụm kiểm thử Docker Linux/PostgreSQL (**25 passed / 11.07s**) + Gate **B/H01** pass cả `H01-A/B` và hồi quy `H1`/`G1`/`E1`/`B4` (SQLite Online Backup API, restore DB cũ chặn `old_epoch`,
+kích hoạt 2 pha + retry idempotent, đóng `FINALIZE`/`RESERVED` repair/`write_attempts`, quarantine orphan sau backup và khấu trừ ngân sách `allocatable_bytes`, rebuild ledger, auto-repair dưới `new_epoch`, purge tường minh) và `H01-B` (live Patroni `pg_basebackup 1.984s` + WAL archive PITR `RTO 2.188s`).
+Lộ trình V2 `A → H` đã hoàn tất đầy đủ các mốc chính (ghi rõ giới hạn Docker 1 host so với 3 host vật lý dùng `watchdog`/`keepalived`).
+
 **Mốc G V2 (07/12/2026):** hoàn tất **G1–G3** ([kế hoạch và evidence G](V2_G_IMPLEMENTATION_PLAN.md)):
 bổ sung `GET /api/v2/nodes`, `/api/v2/cluster`, `/api/v2/jobs` (zero-lock, public-safe) và
 Prometheus `/metrics` trên cả 4 role (`65 passed` trên PostgreSQL/HTTP/gRPC/Worker); chuyển

@@ -8,8 +8,8 @@ from uuid import UUID
 import grpc
 import v2_storage_pb2 as pb
 import v2_storage_pb2_grpc as rpc
-from sqlalchemy import create_engine
 
+from metadata.v2.db import build_engine, env_flag, query_db_ha_status
 from metadata.v2.migrate import migrate
 from metadata.v2.repository import Policy, Repository
 
@@ -49,15 +49,35 @@ def _verify_node_health(
     )
 
 
+def _wait_for_primary(engine, *, require_sync_standby: bool, timeout: float = 90.0):
+    deadline = time.monotonic() + timeout
+    last_status = None
+    while time.monotonic() < deadline:
+        status = query_db_ha_status(engine)
+        last_status = status
+        if status["in_recovery"] is False and (
+            not require_sync_standby
+            or (status["sync_standbys"] is not None and status["sync_standbys"] >= 1)
+        ):
+            return
+        time.sleep(1.0)
+    raise RuntimeError(
+        f"Timed out waiting for writable PostgreSQL primary (last_status={last_status})"
+    )
+
+
 def main():
     url = os.environ["V2_DATABASE_URL"]
     schema = os.environ.get("V2_DATABASE_SCHEMA", "public")
     namespace_id = UUID(os.environ["V2_NAMESPACE_ID"])
     epoch = UUID(os.environ["V2_RECOVERY_EPOCH"])
     session_limit = int(os.environ.get("V2_SESSION_LIMIT", "128"))
+    wait_sync = env_flag("V2_WAIT_FOR_SYNC_STANDBY", False)
 
-    engine = create_engine(url, connect_args={"connect_timeout": 5})
+    engine = build_engine(url, pool_size=2, connect_timeout=5)
     try:
+        if wait_sync or env_flag("V2_DB_HA_MODE", False):
+            _wait_for_primary(engine, require_sync_standby=wait_sync)
         changed = migrate(
             engine,
             namespace_id,

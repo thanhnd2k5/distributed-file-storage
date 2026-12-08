@@ -6,6 +6,7 @@ import logging
 import math
 import re
 import ssl
+import time
 import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -321,22 +322,55 @@ async def body(request: Request, dto):
 
 
 class JsonClient:
-    """One async connection per call; no retries, bounded bytes and total deadline.
+    """One async connection per call; bounded bytes and total deadline.
 
-    Cancellation closes the transport before returning its slot. A cancelled
-    mutation remains an unknown outcome, never an excuse to replay the command.
+    Supports comma-separated origins for HA control-plane failover. Failover across
+    origins is attempted ONLY when establishing the TCP/TLS connection fails before
+    any request byte is written. Once bytes are sent, any error or cancellation
+    remains an unknown outcome, never an excuse to replay the command.
     """
 
+    @staticmethod
+    def _parse_origins(raw):
+        parts = [item.strip() for item in str(raw).split(",") if item.strip()]
+        if not parts:
+            raise ValueError("API origin required")
+        for url in parts:
+            p = urlsplit(url)
+            if p.scheme not in ("http", "https") or not p.hostname or p.path not in ("", "/"):
+                raise ValueError("API origin required")
+        return tuple(parts)
+
     def __init__(self, public_url, internal_url, epoch, timeout=5, max_calls=32, reserve=None):
-        self.urls = (public_url, internal_url)
+        self.origins = (self._parse_origins(public_url), self._parse_origins(internal_url))
+        self.urls = (self.origins[0][0], self.origins[1][0])
+        self._rr = [0, 0]
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Finite positive control timeout required")
         self.epoch, self.timeout = str(epoch), timeout
         self.slots = AdmissionBudget(max_calls, reserve)
-        for url in self.urls:
-            p = urlsplit(url)
-            if p.scheme not in ("http", "https") or not p.hostname or p.path not in ("", "/"):
-                raise ValueError("API origin required")
+
+    async def _connect_origin(self, candidates, start_idx, deadline):
+        last_exc = None
+        count = len(candidates)
+        for offset in range(count):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            raw_url = candidates[(start_idx + offset) % count]
+            url = urlsplit(raw_url)
+            attempt_timeout = remaining if count == 1 else min(remaining, 2.0)
+            try:
+                async with asyncio.timeout(attempt_timeout):
+                    reader, writer = await asyncio.open_connection(
+                        url.hostname,
+                        url.port or (443 if url.scheme == "https" else 80),
+                        ssl=ssl.create_default_context() if url.scheme == "https" else None,
+                    )
+                return url, reader, writer
+            except (OSError, TimeoutError) as exc:
+                last_exc = exc
+        raise last_exc or TimeoutError("No reachable API origin")
 
     async def call(self, method, path, payload=None, *, internal=False, timeout=None, headers=None):
         progress = progress_request(method, path)
@@ -348,13 +382,13 @@ class JsonClient:
             budget = self.timeout if timeout is None else timeout
             if not math.isfinite(budget) or budget <= 0:
                 raise ValueError("Finite positive control timeout required")
+            group = 1 if internal else 0
+            candidates = self.origins[group]
+            start_idx = self._rr[group] % len(candidates)
+            self._rr[group] = (start_idx + 1) % len(candidates)
+            deadline = time.monotonic() + budget
             async with asyncio.timeout(budget):
-                url = urlsplit(self.urls[internal])
-                reader, writer = await asyncio.open_connection(
-                    url.hostname,
-                    url.port or (443 if url.scheme == "https" else 80),
-                    ssl=ssl.create_default_context() if url.scheme == "https" else None,
-                )
+                url, reader, writer = await self._connect_origin(candidates, start_idx, deadline)
                 data = (
                     b""
                     if payload is None

@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
+from metadata.v2.db import clear_sync_rep_warning, consume_sync_rep_warning
 from metadata.v2.health import next_health
 
 
@@ -186,6 +187,8 @@ class Repository:
         schema="public",
         policy=None,
         max_job_backlog=1024,
+        require_sync_standby: bool = False,
+        require_primary_reads: bool = False,
     ):
         if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
             raise ValueError("Invalid schema")
@@ -195,26 +198,51 @@ class Repository:
         self.schema = schema
         self.policy = policy or Policy()
         self.max_job_backlog = positive(max_job_backlog)
+        self.require_sync_standby = bool(require_sync_standby)
+        self.require_primary_reads = bool(require_primary_reads)
 
     @contextmanager
     def transaction(self):
-        with self.engine.begin() as db:
-            execute(db, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute(db, f'SET LOCAL search_path TO "{self.schema}"')
-            execute(db, "SET LOCAL lock_timeout='3s'")
-            execute(db, "SET LOCAL statement_timeout='10s'")
-            control = (
-                execute(db, "SELECT * FROM cluster_control WHERE singleton=1 FOR SHARE")
-                .mappings()
-                .one()
-            )
-            if (control["namespace_id"], control["recovery_epoch"], control["mode"]) != (
-                self.namespace_id,
-                self.epoch,
-                "ACTIVE",
-            ):
-                raise DomainError("RECOVERY_REQUIRED")
-            yield db
+        with self.engine.connect() as db:
+            trans = db.begin()
+            try:
+                clear_sync_rep_warning(db)
+                execute(db, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                execute(db, f'SET LOCAL search_path TO "{self.schema}"')
+                execute(db, "SET LOCAL lock_timeout='3s'")
+                execute(db, "SET LOCAL statement_timeout='10s'")
+                control = (
+                    execute(db, "SELECT * FROM cluster_control WHERE singleton=1 FOR SHARE")
+                    .mappings()
+                    .one()
+                )
+                if (control["namespace_id"], control["recovery_epoch"], control["mode"]) != (
+                    self.namespace_id,
+                    self.epoch,
+                    "ACTIVE",
+                ):
+                    raise DomainError("RECOVERY_REQUIRED")
+                if self.require_sync_standby:
+                    sync_count = execute(
+                        db,
+                        "SELECT COUNT(*)::int FROM pg_stat_replication "
+                        "WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum')",
+                    ).scalar_one()
+                    if sync_count < 1:
+                        raise DomainError("METADATA_UNAVAILABLE")
+                yield db
+                if self.require_sync_standby:
+                    # Keep statement_timeout off during COMMIT so SyncRepWaitForLSN cannot be
+                    # canceled by statement_timeout into an un-replicated local commit.
+                    execute(db, "SET LOCAL statement_timeout='0'")
+                trans.commit()
+                if consume_sync_rep_warning(db):
+                    db.invalidate()
+                    raise DomainError("METADATA_UNAVAILABLE")
+            except BaseException:
+                if trans.is_active:
+                    trans.rollback()
+                raise
 
     def ready(self):
         with self.transaction():
