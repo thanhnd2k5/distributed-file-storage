@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { storageKeys } from "api/storage/queryKeys";
+import { storageV2Keys } from "api/storageV2/queryKeys";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -10,4 +10,4 @@ export const queryClient = new QueryClient({
   },
 });
 
-queryClient.setMutationDefaults(storageKeys.all, { retry: false });
+queryClient.setMutationDefaults(storageV2Keys.all, { retry: false });

@@ -1,11 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createUploadApi } from "api/storageV2";
 import { UploadController } from "../upload";
 
-export function useV2Upload() {
+export function useV2Upload({ onCompleted } = {}) {
   const [controller] = useState(() => new UploadController(createUploadApi()));
   const [view, setView] = useState(() => controller.snapshot());
   const [file, setFile] = useState(null);
+  const onCompletedRef = useRef(onCompleted);
+
+  useEffect(() => {
+    onCompletedRef.current = onCompleted;
+  }, [onCompleted]);
+
   useEffect(() => {
     const unsubscribe = controller.subscribe(setView);
     return () => {
@@ -13,6 +19,13 @@ export function useV2Upload() {
       controller.pause();
     };
   }, [controller]);
+
+  useEffect(() => {
+    if (view.phase === "completed" && view.session?.file_id) {
+      onCompletedRef.current?.(view.session.file_id);
+    }
+  }, [view.phase, view.session?.file_id]);
+
   const act = (task) =>
     Promise.resolve()
       .then(task)
@@ -27,14 +40,24 @@ export function useV2Upload() {
     view,
     file,
     setFile,
-    resume: () => act(() => controller.resume(file)),
+    resume: (overrideFile) =>
+      act(() => {
+        const isDomEvent =
+          overrideFile &&
+          (typeof overrideFile.preventDefault === "function" ||
+            "nativeEvent" in overrideFile);
+        return controller.resume(
+          overrideFile === undefined || isDomEvent ? file : overrideFile,
+        );
+      }),
     pause: () => controller.pause(),
     abort: () => act(() => controller.abort()),
     refresh: () => act(() => controller.refresh()),
-    newUpload: () =>
+    newUpload: (onCleared) =>
       act(async () => {
         await controller.newUpload();
         setFile(null);
+        if (typeof onCleared === "function") onCleared();
       }),
   };
 }

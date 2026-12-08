@@ -1,0 +1,8 @@
+# F5 combined multi-process gate evidence, isolated from D5/E4 reports.
+services:
+  tests:
+    mem_limit: 3g
+    environment:
+      V2_F5_REPORT_DIR: /evidence
+    volumes:
+      - ../backend/.runtime/v2-f5:/evidence

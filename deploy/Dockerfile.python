@@ -3,17 +3,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/app:/app/generated
 WORKDIR /app
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY backend/common common
 COPY backend/metadata metadata
 COPY backend/storage storage
 COPY backend/transfer transfer
 COPY backend/generated generated
 COPY backend/contracts contracts
 COPY backend/scripts scripts
-COPY backend/alembic.ini .
-RUN python scripts/generate_proto.py
 RUN python scripts/generate_v2_proto.py
-CMD ["python", "-m", "storage.server"]
+CMD ["python", "-m", "storage.v2.server"]
 
 FROM runtime AS development
 COPY backend/requirements-dev.txt .

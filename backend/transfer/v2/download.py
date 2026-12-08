@@ -21,10 +21,21 @@ def clock():
 
 
 class Downloads:
-    def __init__(self, api, limits):
+    def __init__(self, api, limits, *, on_active_change=None):
         self.api, self.limits = api, limits
         self.active = set()
         self.stopping = False
+        self._on_active_change = on_active_change
+
+    def enter(self, task):
+        self.active.add(task)
+        if self._on_active_change is not None:
+            self._on_active_change(len(self.active))
+
+    def leave(self, task):
+        self.active.discard(task)
+        if self._on_active_change is not None:
+            self._on_active_change(len(self.active))
 
     async def read_chunk(self, part, buffer):
         destinations = part["destinations"]
@@ -259,7 +270,7 @@ class DownloadResponse(Response):
         if len(downloads.active) >= downloads.limits.download_streams:
             return await error_response("RESOURCE_LIMIT")(scope, receive, send)
         current = asyncio.current_task()
-        downloads.active.add(current)
+        downloads.enter(current)
 
         async def disconnected():
             while True:
@@ -317,4 +328,4 @@ class DownloadResponse(Response):
                         )
                 except (Exception, asyncio.CancelledError):
                     pass  # DB expiry is the durable cleanup guard.
-            downloads.active.discard(current)
+            downloads.leave(current)

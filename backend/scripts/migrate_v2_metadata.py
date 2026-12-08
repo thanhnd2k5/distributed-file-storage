@@ -3,13 +3,12 @@
 import os
 from uuid import UUID
 
-from sqlalchemy import create_engine
-
+from metadata.v2.db import build_engine
 from metadata.v2.migrate import migrate
 
 
 def main():
-    engine = create_engine(os.environ["V2_DATABASE_URL"], connect_args={"connect_timeout": 5})
+    engine = build_engine(os.environ["V2_DATABASE_URL"], pool_size=2, connect_timeout=5)
     try:
         changed = migrate(
             engine, UUID(os.environ["V2_NAMESPACE_ID"]), UUID(os.environ["V2_RECOVERY_EPOCH"])

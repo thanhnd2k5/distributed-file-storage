@@ -1,0 +1,60 @@
+name: dfs-v2-machine-b
+
+# Machine B V2: Storage Node 2 + 3 trên domain machine_B, mở gRPC ra LAN cho Machine A.
+x-v2-python: &v2-python
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile.python
+    target: runtime
+  image: dfs-v2-python:runtime
+  init: true
+
+x-v2-storage-health: &v2-storage-health
+  test: ["CMD", "python", "scripts/check_v2_storage.py"]
+  interval: 5s
+  timeout: 3s
+  retries: 10
+  start_period: 5s
+
+services:
+  storage-node-2:
+    <<: *v2-python
+    command: ["python", "-m", "storage.v2.server", "--provision"]
+    environment:
+      V2_NAMESPACE_ID: ${V2_NAMESPACE_ID:-11111111-1111-4111-8111-111111111111}
+      V2_RECOVERY_EPOCH: ${V2_RECOVERY_EPOCH:-22222222-2222-4222-8222-222222222222}
+      NODE_ID: node-2
+      V2_NODE_INCARNATION: ${V2_NODE_2_INCARNATION:-33333333-3333-4333-8333-333333333302}
+      FAILURE_DOMAIN: ${V2_MACHINE_B_DOMAIN:-machine_B}
+      V2_DATA_DIR: /data/v2
+      V2_GRPC_BIND: 0.0.0.0:50062
+      V2_GRPC_PORT: "50062"
+    ports:
+      - "${V2_NODE_2_BIND:-0.0.0.0}:${V2_NODE_2_PORT:-50062}:50062"
+    volumes:
+      - v2-b-node-2-data:/data/v2
+    healthcheck: *v2-storage-health
+    restart: unless-stopped
+
+  storage-node-3:
+    <<: *v2-python
+    command: ["python", "-m", "storage.v2.server", "--provision"]
+    environment:
+      V2_NAMESPACE_ID: ${V2_NAMESPACE_ID:-11111111-1111-4111-8111-111111111111}
+      V2_RECOVERY_EPOCH: ${V2_RECOVERY_EPOCH:-22222222-2222-4222-8222-222222222222}
+      NODE_ID: node-3
+      V2_NODE_INCARNATION: ${V2_NODE_3_INCARNATION:-33333333-3333-4333-8333-333333333303}
+      FAILURE_DOMAIN: ${V2_MACHINE_B_DOMAIN:-machine_B}
+      V2_DATA_DIR: /data/v2
+      V2_GRPC_BIND: 0.0.0.0:50063
+      V2_GRPC_PORT: "50063"
+    ports:
+      - "${V2_NODE_3_BIND:-0.0.0.0}:${V2_NODE_3_PORT:-50063}:50063"
+    volumes:
+      - v2-b-node-3-data:/data/v2
+    healthcheck: *v2-storage-health
+    restart: unless-stopped
+
+volumes:
+  v2-b-node-2-data:
+  v2-b-node-3-data:

@@ -1,36 +1,43 @@
 import { Badge } from "components/ui/Badge";
+import { formatBinaryBytes } from "utils/formatStorage";
 import SnapshotStatus from "./SnapshotStatus";
 
-export default function MetadataStatus({ ready, cluster }) {
-  const available = ready.data?.status === "READY" && !ready.isError;
+export default function MetadataStatus({ cluster }) {
+  const data = cluster.data;
+  const isActive =
+    cluster.isSuccess && data?.cluster_mode === "ACTIVE" && !cluster.isError;
+  const isRecovering =
+    cluster.isSuccess && data?.cluster_mode === "RECOVERING";
+
   return (
     <section
-      aria-label="Kết nối Metadata"
+      aria-label="Trạng thái cụm V2"
       className="dark:border-dark-600 dark:bg-dark-800 mt-6 rounded-xl border border-gray-200 bg-white p-5"
     >
       <div className="flex flex-wrap items-center gap-3">
-        <h2 className="font-semibold">Kết nối Metadata</h2>
-        <Badge color={available ? "success" : "warning"} variant="soft">
-          {ready.isPending
+        <h2 className="font-semibold">Cụm lưu trữ V2</h2>
+        <Badge
+          color={isActive ? "success" : isRecovering ? "warning" : "neutral"}
+          variant="soft"
+        >
+          {cluster.isPending
             ? "Đang kết nối"
-            : available
-              ? "Sẵn sàng"
-              : "Chưa sẵn sàng"}
+            : isActive
+              ? "ACTIVE"
+              : isRecovering
+                ? "RECOVERING"
+                : "Chưa sẵn sàng"}
         </Badge>
-        {cluster.data && !cluster.isError && (
-          <span className="text-sm">
-            {cluster.data.operation_busy
-              ? "Đang có thao tác dữ liệu"
-              : "Chưa có thao tác dữ liệu"}
+        {data && (
+          <span className="dark:text-dark-300 text-sm text-gray-600">
+            Node hoạt động: {data.nodes.active}/{data.nodes.total} · Domains:{" "}
+            {data.nodes.active_domains}/{data.nodes.configured_domains} · Ngân
+            sách trống:{" "}
+            {formatBinaryBytes(data.capacity.available_budget_bytes)}
           </span>
         )}
       </div>
-      <SnapshotStatus query={ready} />
-      {!available && !ready.isPending && (
-        <p className="dark:text-dark-200 mt-2 text-sm text-gray-600">
-          Các snapshot còn truy cập được vẫn được hiển thị bên dưới.
-        </p>
-      )}
+      <SnapshotStatus query={cluster} />
     </section>
   );
 }

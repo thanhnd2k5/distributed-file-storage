@@ -1,0 +1,159 @@
+name: dfs-v2-machine-a
+
+# Machine A V2: PostgreSQL + Storage Node 1 (machine_A) + API/Internal/Worker/Transfer + Ingress SPA.
+# Khởi chạy Machine B (compose.v2-machine-b.yml) trước để v2-init probe & activate node-2/3 qua V2_MACHINE_B_HOST.
+x-v2-python: &v2-python
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile.python
+    target: runtime
+  image: dfs-v2-python:runtime
+  init: true
+
+x-v2-common-env: &v2-common-env
+  V2_DATABASE_URL: postgresql+psycopg://${V2_POSTGRES_USER:-dfs_v2}:${V2_POSTGRES_PASSWORD:?Copy deploy/.env.v2-machine-a.example to deploy/.env.v2-machine-a}@postgres:5432/${V2_POSTGRES_DB:-dfs_v2}
+  V2_NAMESPACE_ID: ${V2_NAMESPACE_ID:-11111111-1111-4111-8111-111111111111}
+  V2_RECOVERY_EPOCH: ${V2_RECOVERY_EPOCH:-22222222-2222-4222-8222-222222222222}
+  V2_POLICY_CHUNK_SIZE_BYTES: ${V2_POLICY_CHUNK_SIZE_BYTES:-8388608}
+  V2_POLICY_REPLICATION_FACTOR: ${V2_POLICY_REPLICATION_FACTOR:-2}
+  V2_POLICY_MIN_DISTINCT_DOMAINS: ${V2_POLICY_MIN_DISTINCT_DOMAINS:-2}
+  V2_POLICY_MAX_PARALLEL_PARTS: ${V2_POLICY_MAX_PARALLEL_PARTS:-4}
+  V2_POLICY_MAX_FILE_BYTES: ${V2_POLICY_MAX_FILE_BYTES:-68719476736}
+  V2_PORT: "8080"
+
+x-v2-http-health: &v2-http-health
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/ready', timeout=2)"]
+  interval: 5s
+  timeout: 3s
+  retries: 10
+  start_period: 10s
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: ${V2_POSTGRES_DB:-dfs_v2}
+      POSTGRES_USER: ${V2_POSTGRES_USER:-dfs_v2}
+      POSTGRES_PASSWORD: ${V2_POSTGRES_PASSWORD:?Copy deploy/.env.v2-machine-a.example to deploy/.env.v2-machine-a}
+    volumes:
+      - v2-a-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  storage-node-1:
+    <<: *v2-python
+    command: ["python", "-m", "storage.v2.server", "--provision"]
+    environment:
+      V2_NAMESPACE_ID: ${V2_NAMESPACE_ID:-11111111-1111-4111-8111-111111111111}
+      V2_RECOVERY_EPOCH: ${V2_RECOVERY_EPOCH:-22222222-2222-4222-8222-222222222222}
+      NODE_ID: node-1
+      V2_NODE_INCARNATION: ${V2_NODE_1_INCARNATION:-33333333-3333-4333-8333-333333333301}
+      FAILURE_DOMAIN: ${V2_MACHINE_A_DOMAIN:-machine_A}
+      V2_DATA_DIR: /data/v2
+      V2_GRPC_BIND: 0.0.0.0:50061
+      V2_GRPC_PORT: "50061"
+    ports:
+      - "${V2_NODE_1_BIND:-0.0.0.0}:${V2_NODE_1_PORT:-50061}:50061"
+    volumes:
+      - v2-a-node-1-data:/data/v2
+    healthcheck:
+      test: ["CMD", "python", "scripts/check_v2_storage.py"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  v2-init:
+    <<: *v2-python
+    command: ["python", "scripts/bootstrap_v2_cluster.py"]
+    environment:
+      <<: *v2-common-env
+      V2_BOOTSTRAP_NODES_JSON: '[{"node_id":"node-1","host":"storage-node-1","port":50061,"failure_domain":"${V2_MACHINE_A_DOMAIN:-machine_A}","incarnation":"${V2_NODE_1_INCARNATION:-33333333-3333-4333-8333-333333333301}","budget_bytes":${V2_NODE_BUDGET_BYTES:-10737418240}},{"node_id":"node-2","host":"${V2_MACHINE_B_HOST:?Set V2_MACHINE_B_HOST in deploy/.env.v2-machine-a}","port":${V2_NODE_2_PORT:-50062},"failure_domain":"${V2_MACHINE_B_DOMAIN:-machine_B}","incarnation":"${V2_NODE_2_INCARNATION:-33333333-3333-4333-8333-333333333302}","budget_bytes":${V2_NODE_BUDGET_BYTES:-10737418240}},{"node_id":"node-3","host":"${V2_MACHINE_B_HOST:?Set V2_MACHINE_B_HOST in deploy/.env.v2-machine-a}","port":${V2_NODE_3_PORT:-50063},"failure_domain":"${V2_MACHINE_B_DOMAIN:-machine_B}","incarnation":"${V2_NODE_3_INCARNATION:-33333333-3333-4333-8333-333333333303}","budget_bytes":${V2_NODE_BUDGET_BYTES:-10737418240}}]'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage-node-1:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *v2-python
+    command: ["python", "-m", "metadata.v2.runtime"]
+    environment:
+      <<: *v2-common-env
+      V2_SERVICE_ROLE: api
+    depends_on:
+      v2-init:
+        condition: service_completed_successfully
+    healthcheck: *v2-http-health
+    restart: unless-stopped
+
+  internal:
+    <<: *v2-python
+    command: ["python", "-m", "metadata.v2.runtime"]
+    environment:
+      <<: *v2-common-env
+      V2_SERVICE_ROLE: internal
+    depends_on:
+      v2-init:
+        condition: service_completed_successfully
+    healthcheck: *v2-http-health
+    restart: unless-stopped
+
+  worker:
+    <<: *v2-python
+    command: ["python", "-m", "metadata.v2.runtime"]
+    environment:
+      <<: *v2-common-env
+      V2_SERVICE_ROLE: worker
+    depends_on:
+      v2-init:
+        condition: service_completed_successfully
+    healthcheck: *v2-http-health
+    restart: unless-stopped
+
+  transfer:
+    <<: *v2-python
+    command: ["python", "-m", "metadata.v2.runtime"]
+    environment:
+      V2_SERVICE_ROLE: transfer
+      V2_API_URL: http://api:8080
+      V2_INTERNAL_URL: http://internal:8080
+      V2_RECOVERY_EPOCH: ${V2_RECOVERY_EPOCH:-22222222-2222-4222-8222-222222222222}
+      V2_PORT: "8080"
+    depends_on:
+      api:
+        condition: service_healthy
+      internal:
+        condition: service_healthy
+    healthcheck: *v2-http-health
+    restart: unless-stopped
+
+  ingress:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.frontend
+      target: ingress
+    image: dfs-v2-ingress:runtime
+    ports:
+      - "${V2_INGRESS_BIND:-0.0.0.0}:${V2_INGRESS_PORT:-18080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+      transfer:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/ingress/live >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  v2-a-postgres-data:
+  v2-a-node-1-data:

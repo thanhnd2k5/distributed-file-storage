@@ -3,8 +3,6 @@ import {
   CircleStackIcon,
   FolderIcon,
 } from "@heroicons/react/24/outline";
-import StorageTransferProvider from "app/pages/storage/components/StorageTransferProvider";
-import TransferNotice from "app/pages/storage/components/TransferNotice";
 
 const navClass = ({ isActive }) =>
   [
@@ -16,7 +14,10 @@ const navClass = ({ isActive }) =>
 
 export default function StorageLayout() {
   const { pathname } = useLocation();
-  const filesActive = pathname === "/" || pathname.startsWith("/files/");
+  const filesActive =
+    pathname === "/" ||
+    pathname.startsWith("/files/") ||
+    pathname === "/uploads-v2";
 
   return (
     <div className="min-h-screen min-w-0 bg-[#f0f4f9] text-gray-800 dark:bg-dark-950 dark:text-dark-100">
@@ -27,7 +28,7 @@ export default function StorageLayout() {
             end
             className="text-[15px] font-semibold tracking-tight text-gray-900 dark:text-dark-50"
           >
-            Distributed File Storage
+            Distributed File Storage V2
           </NavLink>
           <nav
             aria-label="Điều hướng lưu trữ"
@@ -53,10 +54,7 @@ export default function StorageLayout() {
         id="storage-content"
         className="mx-auto max-w-6xl px-4 py-6 sm:px-6"
       >
-        <StorageTransferProvider>
-          <TransferNotice />
-          <Outlet />
-        </StorageTransferProvider>
+        <Outlet />
       </main>
     </div>
   );

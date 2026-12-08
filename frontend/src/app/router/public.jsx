@@ -22,6 +22,18 @@ const publicRoutes = {
         Component: (await import("app/pages/storage/detail")).default,
       }),
     },
+    {
+      path: "uploads-v2",
+      lazy: async () => ({
+        Component: (await import("app/pages/storageV2")).default,
+      }),
+    },
+    {
+      path: "*",
+      lazy: async () => ({
+        Component: (await import("app/pages/errors/404")).default,
+      }),
+    },
   ],
 };
 

@@ -45,7 +45,16 @@ def create_app(repo, *, internal=False, retry_config=None):
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     handlers(app, internal=internal)
     app.state.repo = repo
+    from metadata.v2.metrics import MetricsMiddleware, MetricsRegistry
+    from metadata.v2.observability import collect_cluster_metrics, register_observability_routes
+
+    metrics = MetricsRegistry("internal" if internal else "api")
+    if not internal:
+        metrics.register_collector(lambda: collect_cluster_metrics(repo))
+    app.state.metrics = metrics
+    app.add_middleware(MetricsMiddleware, registry=metrics)
     register_routes(app, repo, internal=internal)
+    register_observability_routes(app, repo, registry=metrics, internal=internal)
 
     @app.get("/health/live")
     async def live():

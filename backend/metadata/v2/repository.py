@@ -6,12 +6,16 @@ only after methods return (commit), and submit verified wire evidence separately
 
 import hashlib
 import json
+import math
 import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
+
+from metadata.v2.db import clear_sync_rep_warning, consume_sync_rep_warning
+from metadata.v2.health import next_health
 
 
 class DomainError(Exception):
@@ -28,6 +32,17 @@ def positive(value, maximum=2**63 - 1, *, zero=False):
     if type(value) is not int or not (0 if zero else 1) <= value <= maximum:
         raise ValueError("Integer outside configured range")
     return value
+
+
+def positive_seconds(value):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError("Duration must be finite and positive")
+    return float(value)
 
 
 def checksum(value):
@@ -111,6 +126,57 @@ class AllocationEvidence:
             checksum(self.actual_hash)
 
 
+@dataclass(frozen=True)
+class InventoryItem:
+    namespace_id: UUID
+    recovery_epoch: UUID
+    node_id: str
+    incarnation: UUID
+    allocation_id: UUID
+    generation: int
+    state: str
+    cleanup_complete: bool
+    inventory_sequence: int
+    chunk_id: UUID | None = None
+    size_bytes: int | None = None
+    checksum_sha256: str | None = None
+    actual_size: int | None = None
+    actual_hash: str | None = None
+
+    def __post_init__(self):
+        for value in (
+            self.namespace_id,
+            self.recovery_epoch,
+            self.incarnation,
+            self.allocation_id,
+        ):
+            if not isinstance(value, UUID):
+                raise ValueError("Inventory IDs must be UUIDs")
+        positive(self.generation)
+        positive(self.inventory_sequence)
+        if self.state not in ("PREPARED", "WRITING", "STORED", "DELETED", "CORRUPT"):
+            raise ValueError("Invalid inventory state")
+        if self.chunk_id is not None:
+            if not isinstance(self.chunk_id, UUID):
+                raise ValueError("Chunk ID must be UUID")
+            positive(self.size_bytes)
+            checksum(self.checksum_sha256)
+        elif self.state != "DELETED":
+            raise ValueError("Non-deleted inventory record requires chunk spec")
+        if self.actual_size is not None:
+            positive(self.actual_size, zero=True)
+        if self.actual_hash is not None:
+            checksum(self.actual_hash)
+
+
+@dataclass(frozen=True)
+class InventoryPage:
+    items: tuple[InventoryItem, ...]
+    upper_sequence: int
+    next_after_sequence: int
+    has_more: bool
+
+
 class Repository:
     def __init__(
         self,
@@ -121,6 +187,8 @@ class Repository:
         schema="public",
         policy=None,
         max_job_backlog=1024,
+        require_sync_standby: bool = False,
+        require_primary_reads: bool = False,
     ):
         if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
             raise ValueError("Invalid schema")
@@ -130,26 +198,51 @@ class Repository:
         self.schema = schema
         self.policy = policy or Policy()
         self.max_job_backlog = positive(max_job_backlog)
+        self.require_sync_standby = bool(require_sync_standby)
+        self.require_primary_reads = bool(require_primary_reads)
 
     @contextmanager
     def transaction(self):
-        with self.engine.begin() as db:
-            execute(db, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            execute(db, f'SET LOCAL search_path TO "{self.schema}"')
-            execute(db, "SET LOCAL lock_timeout='3s'")
-            execute(db, "SET LOCAL statement_timeout='10s'")
-            control = (
-                execute(db, "SELECT * FROM cluster_control WHERE singleton=1 FOR SHARE")
-                .mappings()
-                .one()
-            )
-            if (control["namespace_id"], control["recovery_epoch"], control["mode"]) != (
-                self.namespace_id,
-                self.epoch,
-                "ACTIVE",
-            ):
-                raise DomainError("RECOVERY_REQUIRED")
-            yield db
+        with self.engine.connect() as db:
+            trans = db.begin()
+            try:
+                clear_sync_rep_warning(db)
+                execute(db, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                execute(db, f'SET LOCAL search_path TO "{self.schema}"')
+                execute(db, "SET LOCAL lock_timeout='3s'")
+                execute(db, "SET LOCAL statement_timeout='10s'")
+                control = (
+                    execute(db, "SELECT * FROM cluster_control WHERE singleton=1 FOR SHARE")
+                    .mappings()
+                    .one()
+                )
+                if (control["namespace_id"], control["recovery_epoch"], control["mode"]) != (
+                    self.namespace_id,
+                    self.epoch,
+                    "ACTIVE",
+                ):
+                    raise DomainError("RECOVERY_REQUIRED")
+                if self.require_sync_standby:
+                    sync_count = execute(
+                        db,
+                        "SELECT COUNT(*)::int FROM pg_stat_replication "
+                        "WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum')",
+                    ).scalar_one()
+                    if sync_count < 1:
+                        raise DomainError("METADATA_UNAVAILABLE")
+                yield db
+                if self.require_sync_standby:
+                    # Keep statement_timeout off during COMMIT so SyncRepWaitForLSN cannot be
+                    # canceled by statement_timeout into an un-replicated local commit.
+                    execute(db, "SET LOCAL statement_timeout='0'")
+                trans.commit()
+                if consume_sync_rep_warning(db):
+                    db.invalidate()
+                    raise DomainError("METADATA_UNAVAILABLE")
+            except BaseException:
+                if trans.is_active:
+                    trans.rollback()
+                raise
 
     def ready(self):
         with self.transaction():
@@ -245,13 +338,42 @@ class Repository:
                     dict(row)
                     for row in execute(
                         db,
-                        """SELECT DISTINCT ON (a.node_id) a.node_id,
-                        a.failure_domain_snapshot AS failure_domain,a.state,a.replica_health,
-                        a.observed_at,n.health_state AS node_health FROM allocations a
-                        JOIN storage_nodes n ON n.node_id=a.node_id
-                        WHERE a.chunk_id=:chunk AND a.state='STORED'
-                        ORDER BY a.node_id,a.allocation_id LIMIT :rf""",
+                        """SELECT node_id,failure_domain,state,replica_health,
+                        observed_at,node_health FROM (
+                            SELECT node_id,allocation_id,failure_domain,state,
+                            replica_health,observed_at,node_health FROM (
+                                SELECT DISTINCT ON (a.node_id) a.node_id,a.allocation_id,
+                                a.failure_domain_snapshot AS failure_domain,a.state,
+                                a.replica_health,a.observed_at,n.health_state AS node_health,
+                                COALESCE(
+                                    a.replica_health='VERIFIED'
+                                    AND a.recovery_epoch=:epoch
+                                    AND a.incarnation=n.active_incarnation
+                                    AND n.enabled AND n.health_state='ACTIVE'
+                                    AND i.state='ACTIVE' AND i.recovery_epoch=:epoch,
+                                    FALSE
+                                ) AS is_healthy
+                                FROM allocations a
+                                JOIN storage_nodes n ON n.node_id=a.node_id
+                                LEFT JOIN node_incarnations i
+                                  ON i.node_id=a.node_id AND i.incarnation=a.incarnation
+                                WHERE a.chunk_id=:chunk AND a.state='STORED'
+                                ORDER BY a.node_id,
+                                COALESCE(
+                                    a.replica_health='VERIFIED'
+                                    AND a.recovery_epoch=:epoch
+                                    AND a.incarnation=n.active_incarnation
+                                    AND n.enabled AND n.health_state='ACTIVE'
+                                    AND i.state='ACTIVE' AND i.recovery_epoch=:epoch,
+                                    FALSE
+                                ) DESC,
+                                a.allocation_id
+                            ) per_node
+                            ORDER BY is_healthy DESC,node_id,allocation_id LIMIT :rf
+                        ) selected
+                        ORDER BY node_id,allocation_id""",
                         chunk=part["chunk_id"],
+                        epoch=self.epoch,
                         rf=metadata["replication_factor"],
                     ).mappings()
                 ]
@@ -782,10 +904,495 @@ class Repository:
                 "UPDATE storage_nodes SET "
                 "active_incarnation=:inc,health_state='ACTIVE',"
                 "health_generation=health_generation+1,"
-                "health_observed_at=clock_timestamp() WHERE node_id=:node",
+                "health_observed_at=clock_timestamp(),available_bytes=NULL WHERE node_id=:node",
                 node=node_id,
                 inc=incarnation,
             )
+            execute(
+                db,
+                """INSERT INTO node_health_polls (node_id) VALUES (:node)
+                ON CONFLICT (node_id) DO UPDATE SET
+                    next_poll_at=clock_timestamp(),ticket_expires_at=NULL,
+                    consecutive_failures=0,consecutive_successes=0,writable=NULL""",
+                node=node_id,
+            )
+            self._requeue_dead_repairs(db)
+            self._requeue_dead_scrubs(db, node_id=node_id)
+
+    @staticmethod
+    def _requeue_dead_jobs(db, kind, *, node_id=None):
+        node_filter = (
+            "AND EXISTS (SELECT 1 FROM allocations a "
+            "WHERE a.allocation_id=j.target_id AND a.node_id=:node_id)"
+            if node_id is not None
+            else ""
+        )
+        execute(
+            db,
+            f"""WITH candidates AS (
+                SELECT job_id, row_number() OVER (
+                    PARTITION BY dedup_key ORDER BY created_at DESC, job_id DESC
+                ) AS rn
+                FROM jobs
+                WHERE kind=:kind AND state='DEAD'
+            ),
+            picked AS (
+                SELECT j.job_id FROM jobs j JOIN candidates c USING (job_id)
+                WHERE c.rn=1 AND j.state='DEAD'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM jobs active
+                      WHERE active.kind=:kind AND active.dedup_key=j.dedup_key
+                        AND active.state IN ('READY','RUNNING','RETRY')
+                  )
+                  {node_filter}
+                ORDER BY j.job_id FOR UPDATE OF j SKIP LOCKED
+            )
+            UPDATE jobs j SET state='RETRY',attempts=0,run_after=clock_timestamp(),
+                lease_owner=NULL,lease_expires_at=NULL
+            FROM picked p WHERE j.job_id=p.job_id""",
+            kind=kind,
+            node_id=node_id,
+        )
+
+    @staticmethod
+    def _requeue_dead_repairs(db):
+        Repository._requeue_dead_jobs(db, "REPAIR")
+
+    @staticmethod
+    def _requeue_dead_scrubs(db, *, node_id):
+        Repository._requeue_dead_jobs(db, "SCRUB", node_id=node_id)
+
+    def claim_health_poll(self, *, node_id=None):
+        """Claim one due node (or explicit node_id). Lock node before the poll row."""
+        with self.transaction() as db:
+            node = (
+                execute(
+                    db,
+                    """SELECT n.node_id,n.host,n.port,n.failure_domain,n.health_state,
+                              n.active_incarnation AS incarnation
+                    FROM node_health_polls p JOIN storage_nodes n USING (node_id)
+                    JOIN node_incarnations i ON i.node_id=n.node_id
+                        AND i.incarnation=n.active_incarnation
+                    WHERE (
+                        (CAST(:node_id AS varchar) IS NULL AND p.next_poll_at<=clock_timestamp())
+                        OR (n.node_id=:node_id AND (
+                            p.ticket_expires_at IS NULL OR p.ticket_expires_at<=clock_timestamp()
+                        ))
+                    ) AND n.enabled
+                        AND n.health_state!='QUARANTINED'
+                        AND i.state='ACTIVE' AND i.recovery_epoch=:epoch
+                    ORDER BY p.next_poll_at,n.node_id LIMIT 1 FOR UPDATE OF n SKIP LOCKED""",
+                    epoch=self.epoch,
+                    node_id=node_id,
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if node is None:
+                return None
+            # The joined schedule could have changed before the node lock was acquired.
+            if not execute(
+                db,
+                """UPDATE node_health_polls
+                SET ticket_expires_at=statement_timestamp()+interval '5 seconds',
+                    next_poll_at=statement_timestamp()+interval '5 seconds'
+                WHERE node_id=:node AND (
+                    (CAST(:node_id AS varchar) IS NULL AND next_poll_at<=clock_timestamp())
+                    OR (CAST(:node_id AS varchar) IS NOT NULL AND (
+                        ticket_expires_at IS NULL OR ticket_expires_at<=clock_timestamp()
+                    ))
+                )""",
+                node=node["node_id"],
+                node_id=node_id,
+            ).rowcount:
+                return None
+            generation = execute(
+                db,
+                """UPDATE storage_nodes n
+                SET health_generation=GREATEST(
+                    n.health_generation+1,
+                    COALESCE((
+                        SELECT MAX(observation_generation) FROM allocations
+                        WHERE node_id=n.node_id AND incarnation=n.active_incarnation
+                    ), 0) + 1
+                )
+                WHERE n.node_id=:node RETURNING health_generation""",
+                node=node["node_id"],
+            ).scalar_one()
+            return dict(
+                node,
+                namespace_id=self.namespace_id,
+                recovery_epoch=self.epoch,
+                generation=generation,
+            )
+
+    def apply_health_poll(self, ticket, observation):
+        if (ticket["namespace_id"], ticket["recovery_epoch"]) != (self.namespace_id, self.epoch):
+            return False
+        with self.transaction() as db:
+            node = execute(
+                db,
+                """SELECT n.node_id FROM storage_nodes n
+                JOIN node_incarnations i ON i.node_id=n.node_id
+                    AND i.incarnation=n.active_incarnation
+                WHERE n.node_id=:node_id AND n.enabled AND n.health_state=:health_state
+                    AND n.host=:host AND n.port=:port AND n.failure_domain=:failure_domain
+                    AND n.active_incarnation=:incarnation AND n.health_generation=:generation
+                    AND i.state='ACTIVE' AND i.recovery_epoch=:recovery_epoch
+                FOR UPDATE OF n""",
+                **ticket,
+            ).one_or_none()
+            if node is None:
+                return False
+            poll = execute(
+                db,
+                """SELECT consecutive_failures,consecutive_successes FROM node_health_polls
+                WHERE node_id=:node AND ticket_expires_at>clock_timestamp()""",
+                node=ticket["node_id"],
+            ).one_or_none()
+            if poll is None:
+                return False
+            state, failures, successes = next_health(ticket["health_state"], *poll, observation)
+            execute(
+                db,
+                """UPDATE node_health_polls SET ticket_expires_at=NULL,
+                    next_poll_at=clock_timestamp()+interval '10 seconds',
+                    consecutive_failures=:failures,consecutive_successes=:successes,
+                    writable=:writable WHERE node_id=:node""",
+                failures=failures,
+                successes=successes,
+                writable=observation.writable,
+                node=ticket["node_id"],
+            )
+            execute(
+                db,
+                """UPDATE storage_nodes
+                SET health_state=:state,health_observed_at=clock_timestamp(),
+                    available_bytes=:available WHERE node_id=:node""",
+                state=state,
+                available=observation.available_bytes,
+                node=ticket["node_id"],
+            )
+            if state == "ACTIVE" and ticket["health_state"] != "ACTIVE":
+                self._requeue_dead_repairs(db)
+                self._requeue_dead_scrubs(db, node_id=ticket["node_id"])
+            return True
+
+    @staticmethod
+    def _validate_inventory_page(page: InventoryPage, after_sequence: int, upper_sequence):
+        positive(after_sequence, zero=True)
+        positive(page.upper_sequence, zero=True)
+        positive(page.next_after_sequence, zero=True)
+        if upper_sequence is not None and page.upper_sequence != upper_sequence:
+            raise DomainError("INVALID_STORAGE_INVENTORY")
+        prev = after_sequence
+        for item in page.items:
+            if item.inventory_sequence <= prev or item.inventory_sequence > page.upper_sequence:
+                raise DomainError("INVALID_STORAGE_INVENTORY")
+            prev = item.inventory_sequence
+        if page.items:
+            if page.next_after_sequence != prev:
+                raise DomainError("INVALID_STORAGE_INVENTORY")
+        elif page.has_more or page.next_after_sequence != after_sequence:
+            raise DomainError("INVALID_STORAGE_INVENTORY")
+        if page.has_more and page.next_after_sequence >= page.upper_sequence:
+            raise DomainError("INVALID_STORAGE_INVENTORY")
+
+    def _reconcile_rejoin_item(self, db, ticket, item: InventoryItem):
+        if (item.namespace_id, item.node_id, item.incarnation) != (
+            self.namespace_id,
+            ticket["node_id"],
+            ticket["incarnation"],
+        ):
+            return False
+        if item.recovery_epoch != self.epoch:
+            return item.state == "DELETED" and item.cleanup_complete
+        row = (
+            execute(
+                db,
+                """SELECT a.*, p.size_bytes AS part_size, p.checksum_sha256 AS part_hash
+                FROM allocations a
+                JOIN upload_parts p USING (chunk_id)
+                WHERE a.allocation_id=:aid
+                FOR UPDATE OF a""",
+                aid=item.allocation_id,
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return item.state == "DELETED" and item.cleanup_complete
+        if (row["node_id"], row["incarnation"], row["recovery_epoch"]) != (
+            ticket["node_id"],
+            ticket["incarnation"],
+            self.epoch,
+        ):
+            return False
+        if item.generation > row["generation"]:
+            return False
+        if item.chunk_id is not None and (
+            item.chunk_id,
+            item.size_bytes,
+            item.checksum_sha256,
+        ) != (row["chunk_id"], row["part_size"], row["part_hash"]):
+            return False
+        actual_corrupt = item.state == "STORED" and (item.actual_size, item.actual_hash) != (
+            row["part_size"],
+            row["part_hash"],
+        )
+        if row["state"] == "RELEASED":
+            if not (item.state == "DELETED" and item.cleanup_complete):
+                return False
+            execute(
+                db,
+                """UPDATE allocations
+                SET observation_generation=:gen,observed_at=clock_timestamp()
+                WHERE allocation_id=:aid""",
+                gen=ticket["generation"],
+                aid=item.allocation_id,
+            )
+            return True
+        if row["state"] == "STORED":
+            if actual_corrupt or item.state == "CORRUPT":
+                health = "CORRUPT"
+            elif item.generation == row["generation"] and item.state == "STORED":
+                health = "CORRUPT" if row["replica_health"] == "CORRUPT" else "VERIFIED"
+            else:
+                health = "MISSING"
+            execute(
+                db,
+                """UPDATE allocations
+                SET replica_health=:health,observation_generation=:gen,
+                    observed_at=clock_timestamp()
+                WHERE allocation_id=:aid""",
+                health=health,
+                gen=ticket["generation"],
+                aid=item.allocation_id,
+            )
+            return True
+        # RESERVED, WRITING, UNKNOWN, DELETE_PENDING: never promote UNKNOWN to STORED,
+        # and never release charged_bytes during rejoin (even if DELETED is mid-cleanup).
+        health = "CORRUPT" if actual_corrupt or item.state == "CORRUPT" else row["replica_health"]
+        execute(
+            db,
+            """UPDATE allocations
+            SET replica_health=:health,observation_generation=:gen,
+                observed_at=clock_timestamp()
+            WHERE allocation_id=:aid""",
+            health=health,
+            gen=ticket["generation"],
+            aid=item.allocation_id,
+        )
+        return True
+
+    def _quarantine_rejoin_node(self, db, ticket, writable, repair_targets: set):
+        for row in execute(
+            db,
+            """SELECT DISTINCT s.file_id,f.version_id,a.chunk_id
+            FROM allocations a
+            JOIN upload_parts p USING (chunk_id)
+            JOIN upload_sessions s USING (upload_id)
+            JOIN files f ON f.file_id=s.file_id
+            WHERE a.node_id=:node AND a.incarnation=:inc AND a.recovery_epoch=:epoch
+              AND a.state='STORED' AND f.state='AVAILABLE'
+            ORDER BY a.chunk_id
+            LIMIT 100""",
+            node=ticket["node_id"],
+            inc=ticket["incarnation"],
+            epoch=self.epoch,
+        ).mappings():
+            repair_targets.add((row["file_id"], row["version_id"], row["chunk_id"]))
+        execute(
+            db,
+            """UPDATE node_health_polls SET ticket_expires_at=NULL,
+                next_poll_at=clock_timestamp()+interval '10 seconds',
+                consecutive_failures=0,consecutive_successes=0,
+                writable=COALESCE(:writable,writable) WHERE node_id=:node""",
+            writable=writable,
+            node=ticket["node_id"],
+        )
+        execute(
+            db,
+            """UPDATE storage_nodes
+            SET health_state='QUARANTINED',health_observed_at=clock_timestamp(),
+                available_bytes=NULL WHERE node_id=:node""",
+            node=ticket["node_id"],
+        )
+
+    def _finish_rejoin_sweep(
+        self, db, ticket, available_bytes, writable, repair_targets: set, *, recovery_required=False
+    ):
+        for row in execute(
+            db,
+            """SELECT DISTINCT s.file_id,f.version_id,a.chunk_id
+            FROM allocations a
+            JOIN upload_parts p USING (chunk_id)
+            JOIN upload_sessions s USING (upload_id)
+            JOIN files f ON f.file_id=s.file_id
+            WHERE a.node_id=:node AND a.incarnation=:inc AND a.recovery_epoch=:epoch
+              AND a.state='STORED'
+              AND (a.observation_generation<:gen OR a.replica_health IN ('MISSING','CORRUPT'))
+              AND f.state='AVAILABLE'
+            ORDER BY a.chunk_id
+            LIMIT 100""",
+            node=ticket["node_id"],
+            inc=ticket["incarnation"],
+            epoch=self.epoch,
+            gen=ticket["generation"],
+        ).mappings():
+            repair_targets.add((row["file_id"], row["version_id"], row["chunk_id"]))
+        execute(
+            db,
+            """WITH missing AS (
+                SELECT allocation_id FROM allocations
+                WHERE node_id=:node AND incarnation=:inc AND recovery_epoch=:epoch
+                  AND state='STORED' AND observation_generation<:gen
+                ORDER BY allocation_id FOR UPDATE
+            )
+            UPDATE allocations a
+            SET replica_health='MISSING',observation_generation=:gen,
+                observed_at=clock_timestamp()
+            FROM missing m WHERE a.allocation_id=m.allocation_id""",
+            node=ticket["node_id"],
+            inc=ticket["incarnation"],
+            epoch=self.epoch,
+            gen=ticket["generation"],
+        )
+        execute(
+            db,
+            """WITH unseen AS (
+                SELECT allocation_id FROM allocations
+                WHERE node_id=:node AND incarnation=:inc AND recovery_epoch=:epoch
+                  AND state!='STORED' AND observation_generation<:gen
+                ORDER BY allocation_id FOR UPDATE
+            )
+            UPDATE allocations a
+            SET observation_generation=:gen,observed_at=clock_timestamp()
+            FROM unseen u WHERE a.allocation_id=u.allocation_id""",
+            node=ticket["node_id"],
+            inc=ticket["incarnation"],
+            epoch=self.epoch,
+            gen=ticket["generation"],
+        )
+        if recovery_required:
+            self._quarantine_rejoin_node(db, ticket, writable, repair_targets)
+            if available_bytes is not None:
+                execute(
+                    db,
+                    """UPDATE storage_nodes
+                    SET available_bytes=:available WHERE node_id=:node""",
+                    available=available_bytes,
+                    node=ticket["node_id"],
+                )
+            return "QUARANTINED"
+        execute(
+            db,
+            """UPDATE node_health_polls SET ticket_expires_at=NULL,
+                next_poll_at=clock_timestamp()+interval '10 seconds',
+                consecutive_failures=0,consecutive_successes=0,
+                writable=COALESCE(:writable,writable) WHERE node_id=:node""",
+            writable=writable,
+            node=ticket["node_id"],
+        )
+        execute(
+            db,
+            """UPDATE storage_nodes
+            SET health_state='ACTIVE',health_observed_at=clock_timestamp(),
+                available_bytes=COALESCE(:available,available_bytes) WHERE node_id=:node""",
+            available=available_bytes,
+            node=ticket["node_id"],
+        )
+        self._requeue_dead_repairs(db)
+        self._requeue_dead_scrubs(db, node_id=ticket["node_id"])
+        return "ACTIVE"
+
+    def reconcile_rejoin_page(
+        self,
+        ticket,
+        page: InventoryPage,
+        *,
+        after_sequence=0,
+        upper_sequence=None,
+        available_bytes=None,
+        writable=None,
+        recovery_required=False,
+    ):
+        """Reconcile one bounded inventory page for a DOWN node under ticket fencing."""
+        self._validate_inventory_page(page, after_sequence, upper_sequence)
+        if (
+            ticket["namespace_id"],
+            ticket["recovery_epoch"],
+            ticket["health_state"],
+        ) != (self.namespace_id, self.epoch, "DOWN"):
+            return "STALE"
+        repair_targets = set()
+        outcome = "STALE"
+        with self.transaction() as db:
+            node = execute(
+                db,
+                """SELECT n.node_id FROM storage_nodes n
+                JOIN node_incarnations i ON i.node_id=n.node_id
+                    AND i.incarnation=n.active_incarnation
+                WHERE n.node_id=:node_id AND n.enabled AND n.health_state='DOWN'
+                    AND n.host=:host AND n.port=:port AND n.failure_domain=:failure_domain
+                    AND n.active_incarnation=:incarnation AND n.health_generation=:generation
+                    AND i.state='ACTIVE' AND i.recovery_epoch=:recovery_epoch
+                FOR UPDATE OF n""",
+                **ticket,
+            ).one_or_none()
+            if node is None:
+                return "STALE"
+            poll = execute(
+                db,
+                """SELECT node_id FROM node_health_polls
+                WHERE node_id=:node AND ticket_expires_at>clock_timestamp()
+                FOR UPDATE""",
+                node=ticket["node_id"],
+            ).one_or_none()
+            if poll is None:
+                return "STALE"
+            for item in page.items:
+                if not self._reconcile_rejoin_item(db, ticket, item):
+                    self._quarantine_rejoin_node(db, ticket, writable, repair_targets)
+                    outcome = "QUARANTINED"
+                    break
+            else:
+                if page.has_more:
+                    execute(
+                        db,
+                        """UPDATE node_health_polls
+                        SET ticket_expires_at=statement_timestamp()+interval '5 seconds',
+                            next_poll_at=statement_timestamp()+interval '5 seconds',
+                            writable=COALESCE(:writable,writable)
+                        WHERE node_id=:node""",
+                        writable=writable,
+                        node=ticket["node_id"],
+                    )
+                    if available_bytes is not None:
+                        execute(
+                            db,
+                            """UPDATE storage_nodes
+                            SET available_bytes=:available,health_observed_at=clock_timestamp()
+                            WHERE node_id=:node""",
+                            available=available_bytes,
+                            node=ticket["node_id"],
+                        )
+                    outcome = "CONTINUE"
+                else:
+                    outcome = self._finish_rejoin_sweep(
+                        db,
+                        ticket,
+                        available_bytes,
+                        writable,
+                        repair_targets,
+                        recovery_required=recovery_required,
+                    )
+        if outcome in ("ACTIVE", "QUARANTINED"):
+            for file_id, version_id, chunk_id in sorted(
+                repair_targets, key=lambda item: str(item[2])
+            ):
+                self.enqueue_repair(file_id, version_id, chunk_id)
+        return outcome
 
     def set_budget(self, node_id, incarnation, budget):
         positive(budget, zero=True)
@@ -823,6 +1430,9 @@ class Repository:
                 inc=incarnation,
                 budget=budget,
             )
+            if budget > row["allocatable_bytes"]:
+                self._requeue_dead_repairs(db)
+                self._requeue_dead_scrubs(db, node_id=node_id)
             return True
 
     def _lock_session(self, db, upload_id):
@@ -1084,13 +1694,14 @@ class Repository:
         ).all()
 
     @staticmethod
-    def _allocations(db, part):
+    def _allocations(db, part, *, lock=True):
         return [
             dict(row)
             for row in execute(
                 db,
                 "SELECT * FROM allocations WHERE "
-                "chunk_id=:chunk AND state!='RELEASED' ORDER BY allocation_id FOR UPDATE",
+                "chunk_id=:chunk AND state!='RELEASED' ORDER BY allocation_id"
+                + (" FOR UPDATE" if lock else ""),
                 chunk=part["chunk_id"],
             ).mappings()
         ]
@@ -1155,11 +1766,22 @@ class Repository:
         return by_id
 
     def _enough_replicas(self, db, session, chunk_id):
-        counts = (
+        return self._meets_replica_policy(self._replica_counts(db, chunk_id), session)
+
+    @staticmethod
+    def _meets_replica_policy(counts, policy):
+        return (
+            counts["nodes"] >= policy["replication_factor"]
+            and counts["domains"] >= policy["min_distinct_domains"]
+        )
+
+    def _replica_counts(self, db, chunk_id):
+        return (
             execute(
                 db,
                 """SELECT count(DISTINCT a.node_id) AS nodes,
-            count(DISTINCT a.failure_domain_snapshot) AS domains
+            count(DISTINCT a.failure_domain_snapshot) AS domains,
+            array_agg(DISTINCT a.failure_domain_snapshot) AS domain_names
             FROM allocations a JOIN upload_parts p USING(chunk_id)
             JOIN storage_nodes n ON n.node_id=a.node_id AND n.active_incarnation=a.incarnation
             JOIN node_incarnations i ON i.node_id=a.node_id AND i.incarnation=a.incarnation
@@ -1173,20 +1795,910 @@ class Repository:
             .mappings()
             .one()
         )
-        return (
-            counts["nodes"] >= session["replication_factor"]
-            and counts["domains"] >= session["min_distinct_domains"]
+
+    def repair_scan_page(self, *, after=None, limit=8):
+        """Bound work by manifest parts examined, including healthy and terminal files."""
+        positive(limit, 8)
+        cursor = "WHERE (m.version_id,m.part_index)>(:version,:index)" if after else ""
+        with self.transaction() as db:
+            rows = (
+                execute(
+                    db,
+                    f"""SELECT m.version_id,m.part_index,m.chunk_id,f.file_id,f.state,
+                          s.replication_factor,s.min_distinct_domains
+                FROM manifest_parts m JOIN files f USING (version_id)
+                JOIN upload_sessions s USING (file_id)
+                {cursor}
+                ORDER BY m.version_id,m.part_index LIMIT :limit""",
+                    version=after[0] if after else None,
+                    index=after[1] if after else -1,
+                    limit=limit + 1,
+                )
+                .mappings()
+                .all()
+            )
+            deficits = []
+            for row in rows[:limit]:
+                if row["state"] != "AVAILABLE":
+                    continue
+                counts = self._replica_counts(db, row["chunk_id"])
+                if not self._meets_replica_policy(counts, row):
+                    deficits.append(
+                        dict(
+                            file_id=row["file_id"],
+                            version_id=row["version_id"],
+                            chunk_id=row["chunk_id"],
+                            part_index=row["part_index"],
+                            eligible_nodes=counts["nodes"],
+                            eligible_domains=counts["domains"],
+                        )
+                    )
+            return dict(
+                deficits=deficits,
+                next_after=(rows[limit - 1]["version_id"], rows[limit - 1]["part_index"])
+                if len(rows) > limit
+                else None,
+            )
+
+    def _enqueue_repair_in_tx(self, db, file_id, version_id, chunk_id):
+        policy = (
+            execute(
+                db,
+                """SELECT s.replication_factor,s.min_distinct_domains
+                FROM upload_sessions s JOIN manifest_parts m ON m.version_id=:version
+                WHERE s.file_id=:file AND m.chunk_id=:chunk""",
+                version=version_id,
+                file=file_id,
+                chunk=chunk_id,
+            )
+            .mappings()
+            .one_or_none()
         )
+        if policy is None:
+            return None
+        counts = self._replica_counts(db, chunk_id)
+        if not counts["nodes"] or self._meets_replica_policy(counts, policy):
+            return None
+        if execute(
+            db,
+            "SELECT 1 FROM jobs WHERE kind='REPAIR' AND dedup_key=:key AND state='DEAD' LIMIT 1",
+            key=str(chunk_id),
+        ).first():
+            return None
+        return self.enqueue(
+            db,
+            "REPAIR",
+            chunk_id,
+            payload=dict(file_id=str(file_id), version_id=str(version_id)),
+        )
+
+    def enqueue_repair(self, file_id, version_id, chunk_id):
+        """Recheck a discovery result against the file and current replica policy."""
+        with self.transaction() as db:
+            file = self._file(db, file_id, lock=True)
+            if file["state"] != "AVAILABLE" or file["version_id"] != version_id:
+                return None
+            return self._enqueue_repair_in_tx(db, file_id, version_id, chunk_id)
+
+    def active_scrub_count(self):
+        with self.transaction() as db:
+            return execute(
+                db,
+                "SELECT count(*) FROM jobs "
+                "WHERE kind='SCRUB' AND state IN ('READY','RUNNING','RETRY')",
+            ).scalar_one()
+
+    def scrub_scan_page(self, *, limit=8, scrub_interval_seconds=3600.0):
+        """Return bounded due VERIFIED allocations ordered oldest observation first."""
+        positive(limit, 8)
+        interval = positive_seconds(scrub_interval_seconds)
+        with self.transaction() as db:
+            return [
+                dict(row)
+                for row in execute(
+                    db,
+                    """SELECT a.allocation_id,a.chunk_id,f.file_id,f.version_id
+                    FROM allocations a
+                    JOIN upload_parts p USING (chunk_id)
+                    JOIN manifest_parts m USING (chunk_id)
+                    JOIN files f ON f.version_id=m.version_id
+                    JOIN storage_nodes n
+                      ON n.node_id=a.node_id AND n.active_incarnation=a.incarnation
+                    JOIN node_incarnations i
+                      ON i.node_id=a.node_id AND i.incarnation=a.incarnation
+                    WHERE a.state='STORED'
+                      AND a.replica_health='VERIFIED'
+                      AND a.recovery_epoch=:epoch
+                      AND i.recovery_epoch=:epoch
+                      AND n.enabled
+                      AND n.health_state='ACTIVE'
+                      AND i.state='ACTIVE'
+                      AND f.state='AVAILABLE'
+                      AND (
+                          a.observed_at IS NULL
+                          OR a.observed_at <= clock_timestamp() - make_interval(secs => :interval)
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM jobs j
+                          WHERE j.kind='SCRUB'
+                            AND j.dedup_key=a.allocation_id::text
+                            AND (
+                                j.state IN ('READY','RUNNING','RETRY')
+                                OR (
+                                    j.state='DEAD'
+                                    AND j.run_after > clock_timestamp()
+                                        - make_interval(secs => :interval)
+                                )
+                            )
+                      )
+                    ORDER BY a.observed_at ASC NULLS FIRST,a.allocation_id ASC
+                    LIMIT :limit""",
+                    epoch=self.epoch,
+                    interval=interval,
+                    limit=limit,
+                ).mappings()
+            ]
+
+    def _lock_allocation_context(self, db, allocation_id):
+        meta = (
+            execute(
+                db,
+                """SELECT p.upload_id,p.part_index
+                FROM allocations a
+                JOIN upload_parts p USING (chunk_id)
+                WHERE a.allocation_id=:aid""",
+                aid=allocation_id,
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if meta is None:
+            return None
+        session = self._lock_session(db, meta["upload_id"])
+        file = self._file(db, session["file_id"])
+        part = self._lock_part(db, meta["upload_id"], meta["part_index"])
+        node = (
+            execute(
+                db,
+                """SELECT n.node_id,n.host,n.port,n.enabled,n.health_state,
+                          n.active_incarnation,n.health_generation,
+                          i.state AS incarnation_state,i.recovery_epoch AS inc_epoch
+                FROM allocations a
+                JOIN storage_nodes n ON n.node_id=a.node_id
+                JOIN node_incarnations i ON i.node_id=a.node_id AND i.incarnation=a.incarnation
+                WHERE a.allocation_id=:aid
+                FOR SHARE OF n,i""",
+                aid=allocation_id,
+            )
+            .mappings()
+            .one_or_none()
+        )
+        allocation = (
+            execute(
+                db,
+                "SELECT * FROM allocations WHERE allocation_id=:aid FOR UPDATE",
+                aid=allocation_id,
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if node is None or allocation is None:
+            return None
+        manifest = execute(
+            db,
+            "SELECT version_id FROM manifest_parts WHERE chunk_id=:chunk",
+            chunk=part["chunk_id"],
+        ).one_or_none()
+        return dict(
+            file=file,
+            session=session,
+            part=part,
+            node=dict(node),
+            allocation=dict(allocation),
+            manifest_version=manifest.version_id if manifest is not None else None,
+        )
+
+    def _scrub_eligible(self, ctx):
+        """In-flight scrub may finish on SUSPECTED; scan/enqueue still require ACTIVE."""
+        file, node, alloc = ctx["file"], ctx["node"], ctx["allocation"]
+        return (
+            file["state"] == "AVAILABLE"
+            and ctx["manifest_version"] == file["version_id"]
+            and alloc["state"] == "STORED"
+            and alloc["replica_health"] == "VERIFIED"
+            and alloc["recovery_epoch"] == self.epoch
+            and node["enabled"]
+            and node["active_incarnation"] == alloc["incarnation"]
+            and node["incarnation_state"] == "ACTIVE"
+            and node["inc_epoch"] == self.epoch
+            and node["health_state"] in ("ACTIVE", "SUSPECTED")
+        )
+
+    def enqueue_scrub(self, allocation_id, *, min_age_seconds=None):
+        """Enqueue one deduplicated SCRUB job for a currently verified allocation."""
+        interval = positive_seconds(min_age_seconds) if min_age_seconds is not None else None
+        with self.transaction() as db:
+            ctx = self._lock_allocation_context(db, allocation_id)
+            if ctx is None or not self._scrub_eligible(ctx):
+                return None
+            if ctx["node"]["health_state"] != "ACTIVE":
+                return None
+            if interval is not None:
+                due = execute(
+                    db,
+                    """SELECT observed_at IS NULL
+                              OR observed_at <= clock_timestamp() - make_interval(secs => :interval)
+                    FROM allocations WHERE allocation_id=:aid""",
+                    aid=allocation_id,
+                    interval=interval,
+                ).scalar_one()
+                if not due:
+                    return None
+                dead = execute(
+                    db,
+                    """SELECT 1 FROM jobs
+                    WHERE kind='SCRUB' AND dedup_key=:key AND state='DEAD'
+                      AND run_after > clock_timestamp() - make_interval(secs => :interval)
+                    LIMIT 1""",
+                    key=str(allocation_id),
+                    interval=interval,
+                ).first()
+                if dead:
+                    return None
+            return self.enqueue(
+                db,
+                "SCRUB",
+                allocation_id,
+                payload=dict(
+                    file_id=str(ctx["file"]["file_id"]),
+                    version_id=str(ctx["file"]["version_id"]),
+                    chunk_id=str(ctx["part"]["chunk_id"]),
+                ),
+            )
+
+    def authorize_scrub(self, allocation_id, lease: JobLease):
+        """Capture fenced baseline identity/observation_generation before scrub RPC."""
+        with self.transaction() as db:
+            ctx = self._lock_allocation_context(db, allocation_id)
+            if ctx is None:
+                self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+                return None
+            job = self._validate_job(db, lease, "SCRUB", allocation_id)
+            payload = job["payload"]
+            expected = (
+                str(ctx["file"]["file_id"]),
+                str(ctx["file"]["version_id"]),
+                str(ctx["part"]["chunk_id"]),
+            )
+            if (
+                not self._scrub_eligible(ctx)
+                or (
+                    payload.get("file_id"),
+                    payload.get("version_id"),
+                    payload.get("chunk_id"),
+                )
+                != expected
+            ):
+                self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+                return None
+            return dict(
+                ctx["allocation"],
+                namespace_id=self.namespace_id,
+                host=ctx["node"]["host"],
+                port=ctx["node"]["port"],
+                chunk_id=ctx["part"]["chunk_id"],
+                size_bytes=ctx["part"]["size_bytes"],
+                checksum_sha256=ctx["part"]["checksum_sha256"],
+                file_id=ctx["file"]["file_id"],
+                version_id=ctx["file"]["version_id"],
+            )
+
+    def record_scrub_observation(self, target, outcome, lease: JobLease):
+        """Apply a fenced scrub result; reject stale results without overwriting newer state."""
+        if outcome not in ("VERIFIED", "CORRUPT", "MISSING"):
+            raise ValueError("Unsupported scrub observation outcome")
+        allocation_id = target["allocation_id"]
+        with self.transaction() as db:
+            ctx = self._lock_allocation_context(db, allocation_id)
+            if ctx is None:
+                self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+                return dict(recorded=False, outcome="STALE", repair_job_id=None)
+            self._validate_job(db, lease, "SCRUB", allocation_id)
+            alloc = ctx["allocation"]
+            fresh = (
+                self._scrub_eligible(ctx)
+                and ctx["file"]["version_id"] == target["version_id"]
+                and (
+                    alloc["generation"],
+                    alloc["incarnation"],
+                    alloc["observation_generation"],
+                )
+                == (
+                    target["generation"],
+                    target["incarnation"],
+                    target["observation_generation"],
+                )
+            )
+            if not fresh:
+                # A durable failure was observed but a newer observation fence won.
+                # Clear observed_at while the replica is still advertised VERIFIED so
+                # scrub_scan_page can pick it up immediately instead of waiting the
+                # full scrub_interval after this job finishes DONE.
+                if (
+                    outcome in ("CORRUPT", "MISSING")
+                    and alloc["state"] == "STORED"
+                    and alloc["replica_health"] == "VERIFIED"
+                ):
+                    execute(
+                        db,
+                        "UPDATE allocations SET observed_at=NULL WHERE allocation_id=:aid",
+                        aid=allocation_id,
+                    )
+                self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+                return dict(recorded=False, outcome="STALE", repair_job_id=None)
+            execute(
+                db,
+                """UPDATE allocations
+                SET replica_health=:health,
+                    observation_generation=GREATEST(
+                        observation_generation+1,
+                        (SELECT health_generation FROM storage_nodes
+                         WHERE node_id=allocations.node_id)
+                    ),
+                    observed_at=clock_timestamp()
+                WHERE allocation_id=:aid""",
+                health=outcome,
+                aid=allocation_id,
+            )
+            repair_job_id = None
+            if outcome in ("CORRUPT", "MISSING"):
+                repair_job_id = self._enqueue_repair_in_tx(
+                    db, target["file_id"], target["version_id"], target["chunk_id"]
+                )
+            self._finish_domain_job(db, lease, "SCRUB", allocation_id)
+            return dict(recorded=True, outcome=outcome, repair_job_id=repair_job_id)
+
+    def _lock_repair_part(self, db, chunk_id, version_id):
+        row = execute(
+            db,
+            """SELECT p.upload_id,p.part_index FROM manifest_parts m
+            JOIN upload_parts p USING (chunk_id)
+            WHERE m.version_id=:version AND m.chunk_id=:chunk""",
+            version=version_id,
+            chunk=chunk_id,
+        ).one_or_none()
+        if row is None:
+            raise DomainError("REPAIR_NOT_AVAILABLE")
+        session = self._lock_session(db, row.upload_id)
+        file = self._file(db, session["file_id"])
+        if file["state"] != "AVAILABLE" or file["version_id"] != version_id:
+            raise DomainError("REPAIR_NOT_AVAILABLE")
+        return session, self._lock_part(db, row.upload_id, row.part_index)
+
+    def _repair_targets(self, db):
+        return (
+            execute(
+                db,
+                """SELECT n.node_id,n.active_incarnation AS incarnation,
+                          n.host,n.port,n.failure_domain
+            FROM storage_nodes n JOIN node_incarnations i
+            ON i.node_id=n.node_id AND i.incarnation=n.active_incarnation
+            WHERE n.enabled AND n.health_state='ACTIVE' AND i.state='ACTIVE'
+            AND i.recovery_epoch=:epoch ORDER BY n.node_id FOR SHARE OF n,i""",
+                epoch=self.epoch,
+            )
+            .mappings()
+            .all()
+        )
+
+    def _repair_sources(self, db, part):
+        return [
+            dict(
+                row,
+                namespace_id=self.namespace_id,
+                chunk_id=part["chunk_id"],
+                size_bytes=part["size_bytes"],
+                checksum_sha256=part["checksum_sha256"],
+            )
+            for row in execute(
+                db,
+                """SELECT DISTINCT ON (a.node_id) a.allocation_id,a.node_id,
+                    a.incarnation,a.recovery_epoch,a.generation,n.host,n.port,
+                    a.failure_domain_snapshot
+                FROM allocations a
+                JOIN storage_nodes n ON n.node_id=a.node_id AND n.active_incarnation=a.incarnation
+                JOIN node_incarnations i ON i.node_id=a.node_id AND i.incarnation=a.incarnation
+                WHERE a.chunk_id=:chunk AND a.state='STORED' AND a.replica_health='VERIFIED'
+                  AND a.ack_size=:size AND a.ack_hash=:hash
+                  AND a.recovery_epoch=:epoch AND i.recovery_epoch=:epoch
+                  AND n.enabled AND n.health_state='ACTIVE' AND i.state='ACTIVE'
+                ORDER BY a.node_id,a.allocation_id""",
+                chunk=part["chunk_id"],
+                size=part["size_bytes"],
+                hash=part["checksum_sha256"],
+                epoch=self.epoch,
+            ).mappings()
+        ]
+
+    def repair_sources(self, chunk_id, version_id, lease: JobLease):
+        with self.transaction() as db:
+            _, part = self._lock_repair_part(db, chunk_id, version_id)
+            sources = self._repair_sources(db, part)
+            self._validate_job(db, lease, "REPAIR", chunk_id)
+            return sources
+
+    def repair_can_continue(self, chunk_id, version_id, *, exclude=()):
+        with self.transaction() as db:
+            session, part = self._lock_repair_part(db, chunk_id, version_id)
+            targets = self._repair_targets(db)
+            counts = self._replica_counts(db, chunk_id)
+            if self._meets_replica_policy(counts, session):
+                return True
+            if not counts["nodes"]:
+                return False
+            allocations = self._allocations(db, part, lock=False)
+            candidates = self._repair_candidates(
+                targets, counts, session, allocations, exclude=exclude
+            )
+            for node in candidates:
+                budget = execute(
+                    db,
+                    "SELECT allocatable_bytes-charged_bytes AS free "
+                    "FROM node_budgets WHERE node_id=:node AND incarnation=:inc",
+                    node=node["node_id"],
+                    inc=node["incarnation"],
+                ).scalar_one()
+                if budget >= part["size_bytes"]:
+                    return True
+            return False
+
+    @staticmethod
+    def _cleared_repair_payload(payload, tried_nodes):
+        updated = {k: v for k, v in payload.items() if k not in ("allocation_id", "intent_fence")}
+        if tried_nodes:
+            updated["tried_nodes"] = tried_nodes
+        return updated
+
+    def _abandon_allocation_in_tx(self, db, session, part, allocation, tried_nodes, version_id):
+        aid = allocation["allocation_id"]
+        if not execute(
+            db,
+            "UPDATE allocations SET state='DELETE_PENDING' "
+            "WHERE allocation_id=:aid AND state IN ('RESERVED','UNKNOWN')",
+            aid=aid,
+        ).rowcount:
+            raise DomainError("REPAIR_INTENT_CONFLICT")
+        execute(
+            db,
+            "UPDATE write_attempts SET state='UNKNOWN' "
+            "WHERE allocation_id=:aid AND state IN ('INTENDED','IN_FLIGHT')",
+            aid=aid,
+        )
+        if allocation["node_id"] not in tried_nodes:
+            tried_nodes.append(allocation["node_id"])
+        return self.enqueue(
+            db,
+            "CLEANUP",
+            aid,
+            payload=dict(
+                allocation_id=str(aid),
+                file_id=str(session["file_id"]),
+                chunk_id=str(part["chunk_id"]),
+                version_id=str(version_id),
+            ),
+            dedup_key=f"allocation:{aid}",
+        )
+
+    @staticmethod
+    def _create_repair_allocation(db, chunk_id, target, part):
+        aid = uuid4()
+        execute(
+            db,
+            """INSERT INTO allocations (allocation_id,chunk_id,node_id,incarnation,
+            recovery_epoch,generation,failure_domain_snapshot,charged_bytes,state,
+            replica_health,observation_generation)
+            VALUES (:aid,:chunk,:node,:inc,:epoch,1,:domain,:size,
+            'RESERVED','UNKNOWN',0)""",
+            aid=aid,
+            chunk=chunk_id,
+            node=target["node_id"],
+            inc=target["incarnation"],
+            epoch=target["recovery_epoch"],
+            domain=target["failure_domain"],
+            size=part["size_bytes"],
+        )
+        return aid, 1
+
+    @staticmethod
+    def _lock_allocation_row(db, allocation_id):
+        return (
+            execute(
+                db,
+                "SELECT * FROM allocations WHERE allocation_id=:aid FOR UPDATE",
+                aid=allocation_id,
+            )
+            .mappings()
+            .one()
+        )
+
+    def _drop_surplus_repair_intent(
+        self, db, session, part, allocation, payload, tried_nodes, version_id, lease, chunk_id
+    ):
+        allocation = self._lock_allocation_row(db, allocation["allocation_id"])
+        self._abandon_allocation_in_tx(db, session, part, allocation, tried_nodes, version_id)
+        cleared = self._cleared_repair_payload(payload, tried_nodes)
+        self._validate_job(db, lease, "REPAIR", chunk_id)
+        if not execute(
+            db,
+            """UPDATE jobs SET payload=CAST(:payload AS jsonb)
+            WHERE job_id=:job AND lease_expires_at>clock_timestamp()""",
+            job=lease.job_id,
+            payload=json.dumps(cleared),
+        ).rowcount:
+            raise DomainError("STALE_JOB")
+        self._finish_domain_job(db, lease, "REPAIR", chunk_id)
+
+    def _reuse_repair_intent(self, db, lease, payload, allocation, chunk_id):
+        allocation = self._lock_allocation_row(db, allocation["allocation_id"])
+        job = self._validate_job(db, lease, "REPAIR", chunk_id)
+        aid = allocation["allocation_id"]
+        generation = allocation["generation"]
+        if payload["intent_fence"] != lease.token:
+            generation += 1
+            execute(
+                db,
+                "UPDATE allocations SET generation=:generation,state='UNKNOWN' "
+                "WHERE allocation_id=:aid",
+                aid=aid,
+                generation=generation,
+            )
+        return allocation, aid, generation, job, payload
+
+    def _replace_repair_destination(
+        self,
+        db,
+        session,
+        part,
+        allocation,
+        payload,
+        tried_nodes,
+        version_id,
+        lease,
+        chunk_id,
+        targets,
+        counts,
+        allocations,
+        exclude_nodes,
+    ):
+        if not counts["nodes"]:
+            raise DomainError("REPAIR_SOURCE_UNAVAILABLE")
+        replacement = self._charge_repair_target(
+            db,
+            targets,
+            counts,
+            session,
+            part,
+            allocations,
+            exclude=exclude_nodes,
+            tried_nodes=tried_nodes,
+        )
+        allocation = self._lock_allocation_row(db, allocation["allocation_id"])
+        self._abandon_allocation_in_tx(db, session, part, allocation, tried_nodes, version_id)
+        payload = self._cleared_repair_payload(payload, tried_nodes)
+        job = self._validate_job(db, lease, "REPAIR", chunk_id)
+        aid, generation = self._create_repair_allocation(
+            db, chunk_id, dict(replacement, recovery_epoch=self.epoch), part
+        )
+        return replacement, aid, generation, job, payload
+
+    def _new_repair_destination(
+        self,
+        db,
+        session,
+        part,
+        lease,
+        chunk_id,
+        targets,
+        counts,
+        allocations,
+        exclude_nodes,
+        tried_nodes,
+    ):
+        if self._meets_replica_policy(counts, session):
+            self._finish_domain_job(db, lease, "REPAIR", chunk_id)
+            return None
+        if not counts["nodes"]:
+            raise DomainError("REPAIR_SOURCE_UNAVAILABLE")
+        target = self._charge_repair_target(
+            db,
+            targets,
+            counts,
+            session,
+            part,
+            allocations,
+            exclude=exclude_nodes,
+            tried_nodes=tried_nodes,
+        )
+        job = self._validate_job(db, lease, "REPAIR", chunk_id)
+        aid, generation = self._create_repair_allocation(
+            db, chunk_id, dict(target, recovery_epoch=self.epoch), part
+        )
+        return target, aid, generation, job
+
+    @staticmethod
+    def _bind_repair_intent(db, lease, payload, tried_nodes, aid, generation, job):
+        if payload.get("intent_fence") == lease.token:
+            return
+        execute(
+            db,
+            """INSERT INTO write_attempts (attempt_id,allocation_id,generation,
+            owner_token,state,lease_expires_at)
+            VALUES (:attempt,:aid,:generation,:job,'INTENDED',:expires)""",
+            attempt=uuid4(),
+            aid=aid,
+            generation=generation,
+            job=lease.job_id,
+            expires=job["lease_expires_at"],
+        )
+        new_payload = dict(payload, allocation_id=str(aid), intent_fence=lease.token)
+        if tried_nodes:
+            new_payload["tried_nodes"] = tried_nodes
+        if not execute(
+            db,
+            """UPDATE jobs SET payload=CAST(:payload AS jsonb)
+            WHERE job_id=:job AND lease_expires_at>clock_timestamp()""",
+            job=lease.job_id,
+            payload=json.dumps(new_payload),
+        ).rowcount:
+            raise DomainError("STALE_JOB")
+
+    def _repair_destination_view(self, target, aid, generation, chunk_id, part):
+        return dict(
+            target,
+            allocation_id=aid,
+            generation=generation,
+            chunk_id=chunk_id,
+            namespace_id=self.namespace_id,
+            recovery_epoch=self.epoch,
+            size_bytes=part["size_bytes"],
+            checksum_sha256=part["checksum_sha256"],
+        )
+
+    def reserve_repair(self, chunk_id, version_id, lease: JobLease, *, exclude_nodes=()):
+        """Persist one destination before I/O. A reclaimed job reuses its charge."""
+        with self.transaction() as db:
+            session, part = self._lock_repair_part(db, chunk_id, version_id)
+            targets = self._repair_targets(db)
+            counts = self._replica_counts(db, chunk_id)
+            # File lock serializes payload changes by reserve/confirm. A claim
+            # can still change the lease, so validate it after domain row locks.
+            payload = execute(
+                db, "SELECT payload FROM jobs WHERE job_id=:job", job=lease.job_id
+            ).scalar_one_or_none()
+            if payload is None or (payload.get("file_id"), payload.get("version_id")) != (
+                str(session["file_id"]),
+                str(version_id),
+            ):
+                raise DomainError("STALE_JOB")
+            allocations = self._allocations(db, part, lock=False)
+            tried_nodes = list(payload.get("tried_nodes", ()))
+            aid = payload.get("allocation_id")
+            if aid is not None:
+                allocation = next((a for a in allocations if str(a["allocation_id"]) == aid), None)
+                if allocation is None or allocation["state"] not in ("RESERVED", "UNKNOWN"):
+                    raise DomainError("REPAIR_INTENT_CONFLICT")
+                if self._meets_replica_policy(counts, session):
+                    self._drop_surplus_repair_intent(
+                        db,
+                        session,
+                        part,
+                        allocation,
+                        payload,
+                        tried_nodes,
+                        version_id,
+                        lease,
+                        chunk_id,
+                    )
+                    return None
+                target = next(
+                    (
+                        n
+                        for n in targets
+                        if (n["node_id"], n["incarnation"], n["failure_domain"])
+                        == (
+                            allocation["node_id"],
+                            allocation["incarnation"],
+                            allocation["failure_domain_snapshot"],
+                        )
+                    ),
+                    None,
+                )
+                if target is not None:
+                    _, aid, generation, job, payload = self._reuse_repair_intent(
+                        db, lease, payload, allocation, chunk_id
+                    )
+                else:
+                    target, aid, generation, job, payload = self._replace_repair_destination(
+                        db,
+                        session,
+                        part,
+                        allocation,
+                        payload,
+                        tried_nodes,
+                        version_id,
+                        lease,
+                        chunk_id,
+                        targets,
+                        counts,
+                        allocations,
+                        exclude_nodes,
+                    )
+            else:
+                created = self._new_repair_destination(
+                    db,
+                    session,
+                    part,
+                    lease,
+                    chunk_id,
+                    targets,
+                    counts,
+                    allocations,
+                    exclude_nodes,
+                    tried_nodes,
+                )
+                if created is None:
+                    return None
+                target, aid, generation, job = created
+            self._bind_repair_intent(db, lease, payload, tried_nodes, aid, generation, job)
+            return self._repair_destination_view(target, aid, generation, chunk_id, part)
+
+    @staticmethod
+    def _repair_candidates(
+        targets, counts, session, allocations, *, exclude=(), preferred_exclude=()
+    ):
+        existing_nodes = {a["node_id"] for a in allocations}
+        excluded = set(exclude)
+        domains = set(counts["domain_names"] or ())
+        candidates = [
+            n
+            for n in targets
+            if n["node_id"] not in existing_nodes
+            and n["node_id"] not in excluded
+            and (
+                counts["domains"] >= session["min_distinct_domains"]
+                or n["failure_domain"] not in domains
+            )
+        ]
+        if preferred_exclude:
+            tried = set(preferred_exclude)
+            return [n for n in candidates if n["node_id"] not in tried] + [
+                n for n in candidates if n["node_id"] in tried
+            ]
+        return candidates
+
+    @staticmethod
+    def _charge_repair_target(
+        db, targets, counts, session, part, allocations, *, exclude=(), tried_nodes=()
+    ):
+        candidates = Repository._repair_candidates(
+            targets, counts, session, allocations, exclude=exclude, preferred_exclude=tried_nodes
+        )
+        for node in candidates:
+            if execute(
+                db,
+                """UPDATE node_budgets SET charged_bytes=charged_bytes+:size,revision=revision+1
+                WHERE node_id=:node AND incarnation=:inc
+                  AND allocatable_bytes-charged_bytes>=:size""",
+                node=node["node_id"],
+                inc=node["incarnation"],
+                size=part["size_bytes"],
+            ).rowcount:
+                return node
+        raise DomainError("REPAIR_DESTINATION_UNAVAILABLE")
+
+    def abandon_repair_destination(
+        self, chunk_id, version_id, lease: JobLease, allocation_id: UUID
+    ):
+        """Mark a failed repair allocation DELETE_PENDING and enqueue durable cleanup."""
+        with self.transaction() as db:
+            session, part = self._lock_repair_part(db, chunk_id, version_id)
+            allocations = self._allocations(db, part, lock=True)
+            allocation = next((a for a in allocations if a["allocation_id"] == allocation_id), None)
+            if allocation is None or allocation["state"] not in ("RESERVED", "UNKNOWN"):
+                raise DomainError("REPAIR_INTENT_CONFLICT")
+            job = self._validate_job(db, lease, "REPAIR", chunk_id)
+            payload = job["payload"]
+            if (
+                payload.get("file_id"),
+                payload.get("version_id"),
+                payload.get("allocation_id"),
+                payload.get("intent_fence"),
+            ) != (
+                str(session["file_id"]),
+                str(version_id),
+                str(allocation_id),
+                lease.token,
+            ):
+                raise DomainError("STALE_JOB")
+            tried_nodes = list(payload.get("tried_nodes", ()))
+            cleanup_job_id = self._abandon_allocation_in_tx(
+                db, session, part, allocation, tried_nodes, version_id
+            )
+            cleared = self._cleared_repair_payload(payload, tried_nodes)
+            if not execute(
+                db,
+                """UPDATE jobs SET payload=CAST(:payload AS jsonb)
+                WHERE job_id=:job AND lease_expires_at>clock_timestamp()""",
+                job=lease.job_id,
+                payload=json.dumps(cleared),
+            ).rowcount:
+                raise DomainError("STALE_JOB")
+            node = (
+                execute(
+                    db,
+                    "SELECT host,port FROM storage_nodes WHERE node_id=:node",
+                    node=allocation["node_id"],
+                )
+                .mappings()
+                .one()
+            )
+            return dict(
+                allocation,
+                **node,
+                namespace_id=self.namespace_id,
+                cleanup_job_id=cleanup_job_id,
+            )
+
+    def confirm_repair(self, chunk_id, version_id, lease: JobLease, proof: AllocationEvidence):
+        """Publish only the live job's exact durable STORED acknowledgment."""
+        with self.transaction() as db:
+            _, part = self._lock_repair_part(db, chunk_id, version_id)
+            targets = self._repair_targets(db)
+            allocations = self._allocations(db, part)
+            job = self._validate_job(db, lease, "REPAIR", chunk_id)
+            payload = job["payload"]
+            if (payload.get("intent_fence"), payload.get("allocation_id")) != (
+                lease.token,
+                str(proof.allocation_id),
+            ):
+                raise DomainError("STALE_JOB")
+            allocation = next(
+                (a for a in allocations if a["allocation_id"] == proof.allocation_id), None
+            )
+            if allocation is None or not any(
+                (n["node_id"], n["incarnation"], n["failure_domain"])
+                == (
+                    allocation["node_id"],
+                    allocation["incarnation"],
+                    allocation["failure_domain_snapshot"],
+                )
+                for n in targets
+            ):
+                raise DomainError("REPAIR_DESTINATION_UNAVAILABLE")
+            repair_part = dict(part, claim_token=lease.job_id)
+            by_id = self._check_acks(db, repair_part, [allocation], [proof])
+            self._record_acks(db, repair_part, [allocation], by_id)
+            self._finish_domain_job(db, lease, "REPAIR", chunk_id)
+            return proof
 
     def _record_acks(self, db, part, allocations, by_id):
         for allocation in allocations:
             proof = by_id[allocation["allocation_id"]]
             is_stored = proof.state == "STORED"
+            # Never lower observation_generation below the node's health fence: a
+            # concurrent rejoin sweep treats observation_generation < ticket.generation
+            # as MISSING, and allocation.generation is often much smaller.
             execute(
                 db,
                 """UPDATE allocations SET state=:state,replica_health=:health,
                 ack_size=:size,ack_hash=:hash,acked_at=CASE WHEN :stored THEN clock_timestamp()
-                ELSE NULL END,observation_generation=generation,observed_at=clock_timestamp()
+                ELSE NULL END,
+                observation_generation=GREATEST(
+                    generation,
+                    (SELECT health_generation FROM storage_nodes
+                     WHERE node_id=allocations.node_id)
+                ),
+                observed_at=clock_timestamp()
                 WHERE allocation_id=:aid""",
                 state="STORED" if is_stored else "RESERVED",
                 health="VERIFIED" if is_stored else "UNKNOWN",
@@ -1588,7 +3100,7 @@ class Repository:
             return self.session(db, upload_id)
 
     @staticmethod
-    def enqueue(db, kind, target, payload=None):
+    def enqueue(db, kind, target, payload=None, *, dedup_key=None):
         return execute(
             db,
             """INSERT INTO jobs (job_id,kind,dedup_key,target_id,payload,
@@ -1598,7 +3110,7 @@ class Repository:
             DO UPDATE SET dedup_key=excluded.dedup_key RETURNING job_id""",
             id=uuid4(),
             kind=kind,
-            key=str(target),
+            key=dedup_key or str(target),
             target=target,
             payload=json.dumps(payload or {}),
         ).scalar_one()
@@ -1918,6 +3430,156 @@ class Repository:
             self._validate_cleanup_job(db, lease, session["file_id"])
             return True
 
+    def release_abandoned_allocation(
+        self, evidence: DeleteEvidence, lease: JobLease, *, cleanup_job_id=None
+    ):
+        """Release one DELETE_PENDING repair allocation after durable DeleteEvidence."""
+        if (
+            evidence.namespace_id,
+            evidence.recovery_epoch,
+            evidence.state,
+            evidence.cleanup_complete,
+        ) != (self.namespace_id, self.epoch, "DELETED", True):
+            raise DomainError("INVALID_DELETE_ACK")
+        with self.transaction() as db:
+            row = (
+                execute(
+                    db,
+                    "SELECT a.*,p.upload_id FROM allocations a JOIN upload_parts p "
+                    "USING(chunk_id) WHERE allocation_id=:aid",
+                    aid=evidence.allocation_id,
+                )
+                .mappings()
+                .one()
+            )
+            self._lock_session(db, row["upload_id"])
+            execute(
+                db,
+                "SELECT chunk_id FROM upload_parts WHERE chunk_id=:chunk FOR UPDATE",
+                chunk=row["chunk_id"],
+            ).one()
+            execute(
+                db,
+                "SELECT node_id FROM node_budgets WHERE node_id=:node AND "
+                "incarnation=:inc FOR UPDATE",
+                node=row["node_id"],
+                inc=row["incarnation"],
+            ).one()
+            row = (
+                execute(
+                    db,
+                    "SELECT * FROM allocations WHERE allocation_id=:aid FOR UPDATE",
+                    aid=evidence.allocation_id,
+                )
+                .mappings()
+                .one()
+            )
+            if (row["node_id"], row["incarnation"], row["recovery_epoch"], row["generation"]) != (
+                evidence.node_id,
+                evidence.incarnation,
+                evidence.recovery_epoch,
+                evidence.generation,
+            ):
+                raise DomainError("INVALID_DELETE_ACK")
+            released = False
+            if row["state"] == "DELETE_PENDING":
+                execute(
+                    db,
+                    "UPDATE allocations SET "
+                    "state='RELEASED',cleanup_complete_at=clock_timestamp() WHERE "
+                    "allocation_id=:aid",
+                    aid=evidence.allocation_id,
+                )
+                execute(
+                    db,
+                    "UPDATE node_budgets SET "
+                    "charged_bytes=charged_bytes-:size,revision=revision+1 WHERE "
+                    "node_id=:node AND incarnation=:inc",
+                    size=row["charged_bytes"],
+                    node=row["node_id"],
+                    inc=row["incarnation"],
+                )
+                execute(
+                    db,
+                    "UPDATE write_attempts SET "
+                    "state='CLOSED',finished_at=clock_timestamp() WHERE "
+                    "allocation_id=:aid",
+                    aid=evidence.allocation_id,
+                )
+                released = True
+            elif row["state"] != "RELEASED":
+                raise DomainError("CLEANUP_NOT_AUTHORIZED")
+            if cleanup_job_id is not None:
+                jobs = (
+                    execute(
+                        db,
+                        "SELECT * FROM jobs WHERE job_id IN (:repair,:cleanup) "
+                        "ORDER BY job_id FOR UPDATE",
+                        repair=lease.job_id,
+                        cleanup=cleanup_job_id,
+                    )
+                    .mappings()
+                    .all()
+                )
+                by_id = {j["job_id"]: j for j in jobs}
+                self._validate_job(db, lease, "REPAIR", row["chunk_id"])
+                cleanup_job = by_id.get(cleanup_job_id)
+                if (
+                    cleanup_job is None
+                    or cleanup_job["kind"] != "CLEANUP"
+                    or cleanup_job["target_id"] != evidence.allocation_id
+                    or cleanup_job["payload"].get("allocation_id") != str(evidence.allocation_id)
+                ):
+                    raise DomainError("STALE_JOB")
+                if cleanup_job["state"] in ("READY", "RETRY"):
+                    execute(
+                        db,
+                        "UPDATE jobs SET state='DONE',lease_owner=NULL,lease_expires_at=NULL "
+                        "WHERE job_id=:job",
+                        job=cleanup_job_id,
+                    )
+            else:
+                job = self._validate_job(db, lease, "CLEANUP", evidence.allocation_id)
+                if job["payload"].get("allocation_id") != str(evidence.allocation_id):
+                    raise DomainError("STALE_JOB")
+                self._finish_domain_job(db, lease, "CLEANUP", evidence.allocation_id)
+            return released
+
+    def finish_released_cleanup(self, allocation_id: UUID, lease: JobLease):
+        """Close an allocation-level CLEANUP job when another path already released it."""
+        with self.transaction() as db:
+            row = (
+                execute(
+                    db,
+                    "SELECT a.*,p.upload_id FROM allocations a JOIN upload_parts p "
+                    "USING(chunk_id) WHERE allocation_id=:aid",
+                    aid=allocation_id,
+                )
+                .mappings()
+                .one()
+            )
+            self._lock_session(db, row["upload_id"])
+            execute(
+                db,
+                "SELECT chunk_id FROM upload_parts WHERE chunk_id=:chunk FOR UPDATE",
+                chunk=row["chunk_id"],
+            ).one()
+            row = (
+                execute(
+                    db,
+                    "SELECT * FROM allocations WHERE allocation_id=:aid FOR UPDATE",
+                    aid=allocation_id,
+                )
+                .mappings()
+                .one()
+            )
+            if row["state"] != "RELEASED":
+                raise DomainError("CLEANUP_NOT_AUTHORIZED")
+            job = self._validate_job(db, lease, "CLEANUP", allocation_id)
+            if job["payload"].get("allocation_id") != str(allocation_id):
+                raise DomainError("STALE_JOB")
+            self._finish_domain_job(db, lease, "CLEANUP", allocation_id)
+
     @staticmethod
     def _validate_cleanup_job(db, lease, file_id):
         return Repository._validate_job(db, lease, "CLEANUP", file_id)
@@ -2000,7 +3662,7 @@ class Repository:
     def worker_snapshot(self, job, lease):
         """Bounded identity snapshot; the returned data outlives this transaction."""
         with self.transaction() as db:
-            if job["kind"] == "RECONCILE":
+            if job["kind"] in ("RECONCILE", "REPAIR"):
                 part = dict(
                     execute(
                         db, "SELECT * FROM upload_parts WHERE chunk_id=:id", id=job["target_id"]
@@ -2009,7 +3671,40 @@ class Repository:
                     .one()
                 )
                 session = self.session(db, part["upload_id"])
-                result = dict(session=session, part=part, destinations=self._destinations(db, part))
+                if job["kind"] == "RECONCILE":
+                    result = dict(
+                        session=session, part=part, destinations=self._destinations(db, part)
+                    )
+                else:
+                    file = self._file(db, session["file_id"])
+                    result = dict(session=session, file=file, part=part)
+            elif job["kind"] == "SCRUB" or (
+                job["kind"] == "CLEANUP" and "allocation_id" in job["payload"]
+            ):
+                row = (
+                    execute(
+                        db,
+                        """SELECT a.*,p.upload_id,n.host,n.port
+                        FROM allocations a
+                        JOIN upload_parts p USING(chunk_id)
+                        JOIN storage_nodes n ON n.node_id=a.node_id
+                        WHERE a.allocation_id=:id""",
+                        id=job["target_id"],
+                    )
+                    .mappings()
+                    .one()
+                )
+                if job["kind"] == "CLEANUP" and job["payload"].get("allocation_id") != str(
+                    job["target_id"]
+                ):
+                    raise DomainError("STALE_JOB")
+                session = self.session(db, row["upload_id"])
+                result = dict(
+                    session=session,
+                    allocation=dict(row, namespace_id=self.namespace_id),
+                )
+                if job["kind"] == "SCRUB":
+                    result["file"] = self._file(db, session["file_id"])
             else:
                 session = dict(
                     execute(
@@ -2124,9 +3819,18 @@ class Repository:
                 "SELECT resource_key FROM admission_counters WHERE "
                 "resource_key='upload_sessions' FOR UPDATE",
             ).one()
-            if job["kind"] == "RECONCILE":
+            if job["kind"] in ("RECONCILE", "REPAIR"):
                 upload_id = execute(
                     db, "SELECT upload_id FROM upload_parts WHERE chunk_id=:id", id=job["target_id"]
+                ).scalar_one()
+            elif job["kind"] == "SCRUB" or (
+                job["kind"] == "CLEANUP" and "allocation_id" in job["payload"]
+            ):
+                upload_id = execute(
+                    db,
+                    "SELECT p.upload_id FROM allocations a "
+                    "JOIN upload_parts p USING(chunk_id) WHERE a.allocation_id=:id",
+                    id=job["target_id"],
                 ).scalar_one()
             else:
                 upload_id = execute(
@@ -2142,7 +3846,7 @@ class Repository:
             exhausted = not waiting_for_read and current["attempts"] >= max_attempts
             if (
                 exhausted
-                and job["kind"] != "CLEANUP"
+                and job["kind"] not in ("CLEANUP", "REPAIR", "SCRUB")
                 and session["state"] in ("OPEN", "FINALIZING")
             ):
                 execute(

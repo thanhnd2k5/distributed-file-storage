@@ -8,7 +8,7 @@ import eslintConfigPrettier from 'eslint-config-prettier';
 
 export default [
   eslintConfigPrettier,
-  { ignores: ['dist', 'vite.config.js'] },
+  { ignores: ['dist', '.runtime', 'vite.config.js'] },
   {
     files: ['**/*.{js,jsx}'],
     languageOptions: {

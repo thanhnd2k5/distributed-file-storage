@@ -320,3 +320,37 @@ Health counters chỉ có ý nghĩa quan sát, không cấp capacity credit.
 Compile/import proto, kiểm RPC direction, field presence và serialize block giới
 hạn chỉ chứng minh wire shape. REST, lease, SQL constraints và crash matrix phải
 được exercise khi hiện thực B–D. A không có evidence HTTP/DB/filesystem runtime.
+
+## 7. Observability và Metrics (Mốc G1)
+
+Các endpoint sau phục vụ UI vận hành kho dùng chung và giám sát trên cơ sở read-only:
+
+- **Privacy & read-only invariant:** `GET /api/v2/nodes`, `GET /api/v2/cluster`,
+  `GET /api/v2/jobs` chỉ đọc snapshot PostgreSQL (`ACCESS SHARE`, không `FOR UPDATE`,
+  không gọi gRPC Storage) và **không** trả bất kỳ trường nội bộ nào (`host`, `port`,
+  `incarnation`, `namespace_id`, `recovery_epoch`, `lease_token`, `claim_token`,
+  `claim_owner`, `allocation_id`, `destinations`, `revision`, `expected_sha256`,
+  `actual_sha256`, `lease_owner`, `fencing_token`, `payload`).
+- **`GET /api/v2/nodes`** (không nhận query param; trả `422` nếu dư/lặp query):
+  trả `{"nodes": [...]}` sắp xếp theo `node_id ASC`, mỗi phần tử gồm:
+  `node_id`, `failure_domain`, `enabled`, `health_state`, `incarnation_state`,
+  `writable`, `allocatable_bytes`, `charged_bytes`, `available_budget_bytes`,
+  `available_bytes`, `health_observed_at`, `consecutive_failures`,
+  `consecutive_successes`, `stored_allocations`, `corrupt_allocations`,
+  `missing_allocations`, `cleanup_pending_allocations`.
+- **`GET /api/v2/cluster`** (không nhận query param): trả snapshot chính sách cụm
+  (`cluster_mode`, `chunk_size_bytes`, `replication_factor`, `min_distinct_domains`,
+  `max_parallel_parts`, `max_file_bytes`, `max_job_backlog`) cùng `capacity`,
+  `sessions`, `downloads`, `files`, `nodes`, `chunks` (phân hoạch `healthy_chunks`,
+  `under_replicated_chunks`, `domain_degraded_chunks`, `unavailable_chunks`,
+  kèm `over_replicated_chunks`, `corrupt_allocations`, `missing_allocations`,
+  `cleanup_pending_allocations`) và `jobs` (`ready`, `running`, `retry`, `dead`,
+  `backlog`, `by_kind`).
+- **`GET /api/v2/jobs`**: nhận query `kind` (`FINALIZE|RECONCILE|CLEANUP|REPAIR|SCRUB|HEALTH`),
+  `state` (`READY|RUNNING|RETRY|DEAD|DONE`), `limit` (`1..100`, mặc định `50`); mặc định
+  chỉ liệt kê job chưa hoàn tất (`READY`, `RUNNING`, `RETRY`, `DEAD`) theo
+  `created_at ASC, job_id ASC`. Mỗi item gồm: `job_id`, `kind`, `state`,
+  `target_id`, `attempts`, `run_after`, `created_at`, `lease_expires_at`, `last_error`.
+- **`GET /metrics`**: phục vụ trên cả 4 HTTP role (`api`, `internal`, `transfer`, `worker`)
+  dưới dạng Prometheus text (`text/plain; version=0.0.4; charset=utf-8`), không nhận
+  query param và dùng gate đồng thời riêng hữu hạn (`429 Retry-After: 1` khi vượt mức).

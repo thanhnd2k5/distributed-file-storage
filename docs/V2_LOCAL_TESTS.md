@@ -1,5 +1,84 @@
 # Chạy kiểm tra V2 tại máy phát triển
 
+## Mốc H — HA Database (Patroni/etcd/HAProxy), Ingress HA và Backup/Restore PITR
+
+- **H1 DB HA Hardening & Multi-origin `JsonClient`:**
+  - Native unit (`backend/`): `.\.venv\Scripts\python.exe -m pytest -v tests\test_v2_h1.py` (**8 passed**) và với helper backup `tests\test_v2_h4_backup_recovery.py -k "not h01_a and not h01_b"` (**9 passed**)
+  - Docker PostgreSQL/HTTP (`25 passed` cùng H4/B4 ngày 08/12/2026):
+    ```powershell
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-tests.yml -f deploy/compose.v2-http-tests.yml up -d --wait postgres
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-tests.yml -f deploy/compose.v2-http-tests.yml build tests
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-tests.yml -f deploy/compose.v2-http-tests.yml run --rm --no-deps tests python -m pytest -v tests/test_v2_h1.py tests/test_v2_h1_integration.py tests/test_v2_g1_integration.py tests/test_v2_e1_integration.py tests/test_v2_h4_backup_recovery.py tests/test_v2_b4.py
+    ```
+- **Stack V2 HA đầy đủ (`http://127.0.0.1:18090`, cách ly V1 và `dfs-v2-local`):**
+  ```powershell
+  docker compose --env-file deploy/.env.v2-ha.example -f deploy/compose.v2-ha.yml up -d --build --wait
+  ```
+- **H2 Gate H02 (Primary `SIGKILL` failover RPO=0/RTO, mất toàn bộ standby `503`, cô lập mạng Primary fencing):**
+  ```powershell
+  .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h2_failover.py
+  ```
+- **H3 Gate Ingress & Stateless HA (tắt `ingress-1` và tắt đồng thời `api-1`, `internal-1`, `transfer-1`, `pg-router-1`, `web-1`):**
+  ```powershell
+  .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h3_ingress_ha.py
+  ```
+- **H4 Gate `B/H01` (Backup/Restore nhất quán, Recovery Epoch 2 pha, Quarantine & PITR):**
+  - Gate `H01-A/B` + hồi quy `B4` (chạy gộp trong bộ Docker 25 tests ở trên).
+  - Gate `H01-B` (Live Patroni `pg_basebackup` + WAL archive PITR trên `dfs-v2-ha`):
+    ```powershell
+    .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h4_pitr.py
+    ```
+  - CLI vận hành backup/recovery: `backend/scripts/v2_backup.py`, `backend/scripts/v2_cluster_recovery.py`. Chi tiết kiến trúc & số đo RPO/RTO ở [ADR V2-H](V2_H_HA_ADR.md) và [kế hoạch/evidence H](V2_H_IMPLEMENTATION_PLAN.md).
+  - Full operational CLI drill (backup → Patroni PITR → `enter-recovery` → `reconcile` → restart serving → `purge-quarantine`) trên `dfs-v2-ha`:
+    ```powershell
+    .\backend\.venv\Scripts\python.exe backend\scripts\verify_v2_h4_full_drill.py
+    ```
+  - Benchmark HA 16 phiên đồng thời và 10 GiB (`10240 MiB`) qua `http://127.0.0.1:18090` (cần tăng `V2_NODE_BUDGET_BYTES=32212254720` cho bài `10 GiB` × `RF=2`):
+    ```powershell
+    .\backend\.venv\Scripts\python.exe backend\scripts\benchmark_v2.py --base-url http://127.0.0.1:18090 --parallel-sessions 16 --session-size-mib 16 --chunk-mib 8 --concurrency 4 --http-services api-1,api-2,internal-1,internal-2,transfer-1,transfer-2
+    .\backend\.venv\Scripts\python.exe backend\scripts\benchmark_v2.py --base-url http://127.0.0.1:18090 --size-mib 10240 --chunk-mib 8 --concurrency 4 --http-services api-1,api-2,internal-1,internal-2,transfer-1,transfer-2
+    ```
+  - Bộ Docker hồi quy sau sửa `catalog_manifest` + H4 (`64 passed in 49.54s` ngày 08/12/2026):
+    ```powershell
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-tests.yml -f deploy/compose.v2-http-tests.yml run --rm --no-deps tests python -m pytest -v tests/test_v2_d3.py tests/test_v2_h4_backup_recovery.py tests/test_v2_g1_integration.py tests/test_v2_h1_integration.py
+    ```
+- **Dọn stack HA tạm sau kiểm thử:** `docker compose --env-file deploy/.env.v2-ha.example -f deploy/compose.v2-ha.yml down -v`
+
+## Mốc G — Observability G1, Stack V2 cục bộ G2 và Benchmark / Multi-host G3
+
+- **G1 Observability & Metrics:**
+  - Native unit (`backend/`): `.\.venv\Scripts\python.exe -m pytest -v tests\test_v2_g1.py`
+  - Docker PostgreSQL/HTTP/Worker (`65 passed` ngày 07/12/2026):
+    ```powershell
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml build tests
+    docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml run --rm --no-deps tests python -m pytest -v -x tests/test_v2_g1.py tests/test_v2_g1_integration.py tests/test_v2_e1_integration.py tests/test_v2_d3.py
+    ```
+- **G2 Web UI & Runtime Compose độc lập (`http://127.0.0.1:18080`, tách biệt V1):**
+  ```powershell
+  docker compose -f deploy/compose.v2-local.yml up -d --build --wait
+  ```
+- **G3 Benchmark 1 GiB+ & Multi-host LAN:**
+  - Benchmark streaming 1024 MiB + mixed load + đo RSS từng role:
+    ```powershell
+    .\backend\.venv\Scripts\python.exe backend\scripts\benchmark_v2.py --size-mib 1024 --chunk-mib 8 --concurrency 4
+    ```
+  - Multi-host: copy `deploy/.env.v2-machine-b.example` → `deploy/.env.v2-machine-b` trên máy B và `deploy/.env.v2-machine-a.example` → `deploy/.env.v2-machine-a` trên máy A; khởi chạy máy B trước (`compose.v2-machine-b.yml`) rồi máy A (`compose.v2-machine-a.yml`). Chi tiết số đo G1–G3 ở [kế hoạch và evidence G](V2_G_IMPLEMENTATION_PLAN.md).
+
+## Gate kết hợp nhiều process F5
+
+Tier **focused integration/E2E**, cần Docker và PostgreSQL V2 test đang healthy.
+Preflight read-only như mục D2; dùng fixture 3 Storage nodes (`domain-0/1/2`),
+2 API, 2 internal, 2 Transfer, Nginx round-robin và tối đa 2 Workers với schema
+và thư mục POSIX tạm riêng. Từ root:
+
+```powershell
+docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml -f deploy/compose.v2-f5-tests.yml build tests
+docker compose -f deploy/compose.v2-metadata-tests.yml -f deploy/compose.v2-http-tests.yml -f deploy/compose.v2-f5-tests.yml run --rm --no-deps tests python -m pytest -v -x tests/test_v2_f5_integration.py
+```
+
+Ngày 06/12/2026: **3 passed in 180.34s (0:03:00)**, không warning/skip; Ruff
+check/format pass. Evidence và số đo ở [evidence F5](V2_F_IMPLEMENTATION_PLAN.md#evidence-f5--06122026).
+
 ## Worker fairness/shared read budget E3
 
 Tier **targeted + focused integration**, không cần frontend/Nginx. Native policy
