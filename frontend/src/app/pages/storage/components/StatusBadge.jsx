@@ -1,58 +1,40 @@
+import clsx from "clsx";
 import { Badge } from "components/ui/Badge";
+import { getStatusMeta } from "../utils/statusMeta";
 
-const colors = {
-  AVAILABLE: "success",
-  ACTIVE: "success",
-  VERIFIED: "success",
-  STORED: "success",
-  COMPLETED: "success",
-  DONE: "success",
-  UPLOADING: "info",
-  OPEN: "info",
-  PREPARING: "info",
-  CREATING: "info",
-  VERIFYING: "info",
-  FINALIZING: "info",
-  FINALIZE: "info",
-  RECONCILE: "info",
-  RECONCILING: "info",
-  READY: "info",
-  RUNNING: "info",
-  JOINING: "info",
-  PAUSED: "warning",
-  ABORTING: "warning",
-  CLEANUP: "warning",
-  REPAIR: "warning",
-  DELETING: "warning",
-  SUSPECTED: "warning",
-  RETRY: "warning",
-  RECOVERING: "warning",
-  UNDER_REPLICATED: "warning",
-  DELETE_PENDING: "warning",
-  FAILED: "error",
-  DOWN: "error",
-  QUARANTINED: "error",
-  DEAD: "error",
-  MISSING: "error",
-  CORRUPT: "error",
-  CORRUPTED: "error",
-  UNAVAILABLE: "error",
-  IDLE: "neutral",
-  SCRUB: "neutral",
-  HEALTH: "neutral",
-  DELETED: "neutral",
-  ABORTED: "neutral",
-  EXPIRED: "neutral",
-  RETIRED: "neutral",
-  INACTIVE: "neutral",
-  DISABLED: "neutral",
-  UNKNOWN: "neutral",
+const DOT_COLORS = {
+  success: "bg-emerald-500",
+  info: "bg-sky-500",
+  warning: "bg-amber-500",
+  error: "bg-red-500",
+  neutral: "bg-gray-400",
 };
 
-export default function StatusBadge({ status }) {
+export default function StatusBadge({
+  status,
+  label,
+  dot = false,
+  className = "",
+}) {
+  const meta = getStatusMeta(status);
+  const text = label || meta.label;
   return (
-    <Badge color={colors[status] ?? "neutral"} variant="soft">
-      {status}
+    <Badge
+      color={meta.color}
+      variant="soft"
+      title={status ? `Mã trạng thái: ${status}` : undefined}
+      className={clsx("inline-flex items-center gap-1.5 font-medium", className)}
+    >
+      {dot && (
+        <span
+          className={clsx(
+            "size-1.5 shrink-0 rounded-full",
+            DOT_COLORS[meta.color] || DOT_COLORS.neutral,
+          )}
+          aria-hidden="true"
+        />
+      )}
+      {text}
     </Badge>
   );
 }

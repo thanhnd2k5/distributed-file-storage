@@ -1,6 +1,8 @@
+import clsx from "clsx";
 import { ArrowPathIcon } from "@heroicons/react/24/outline";
 import { Page } from "components/shared/Page";
 import { Button } from "components/ui/Button";
+import { formatTimestampVi } from "utils/formatStorage";
 import ClusterPanel from "./components/ClusterPanel";
 import JobsPanel from "./components/JobsPanel";
 import NodesPanel from "./components/NodesPanel";
@@ -8,25 +10,35 @@ import { useClusterPage } from "./hooks/useClusterPage";
 
 export default function StorageClusterPage() {
   const page = useClusterPage();
+  const updatedAt = page.connection.cluster.dataUpdatedAt;
 
   return (
-    <Page title="Quan sát cụm V2">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold">Cụm &amp; Sức khỏe V2</h1>
-          <p className="dark:text-dark-300 mt-1 text-sm text-gray-500">
-            Snapshot chỉ đọc (zero-lock): ngân sách node, replica từng chunk và
-            hàng đợi Worker nền.
-          </p>
+    <Page title="Cụm lưu trữ — DFS Storage">
+      <div className="flex flex-wrap items-baseline justify-between gap-4">
+        <div className="flex flex-wrap items-baseline gap-3">
+          <h1 className="dark:text-slate-50 text-2xl font-semibold tracking-tight text-slate-900">
+            Cụm lưu trữ
+          </h1>
+          {updatedAt > 0 && (
+            <span className="dark:text-slate-400 text-xs tabular-nums text-slate-500">
+              Cập nhật {formatTimestampVi(updatedAt)}
+            </span>
+          )}
         </div>
+
         <Button
-          variant="outlined"
-          className="gap-2"
-          disabled={page.fetching}
+          type="button"
+          variant="flat"
+          isIcon
+          className="size-9"
+          aria-label="Làm mới trạng thái cụm"
+          title="Làm mới"
+          disabled={page.manualRefreshing}
           onClick={() => void page.refresh()}
         >
-          <ArrowPathIcon className="size-4" />
-          {page.fetching ? "Đang làm mới…" : "Làm mới"}
+          <ArrowPathIcon
+            className={clsx("size-4", page.manualRefreshing && "animate-spin")}
+          />
         </Button>
       </div>
 

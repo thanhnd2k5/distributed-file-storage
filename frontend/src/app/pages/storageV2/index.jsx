@@ -1,97 +1,169 @@
 import { Link } from "react-router";
-import { useDocumentTitle } from "hooks/useDocumentTitle";
-import { useV2Upload } from "./hooks/useV2Upload";
+import {
+  ArrowLeftIcon,
+  ArrowPathIcon,
+  ArrowUpTrayIcon,
+  CloudArrowUpIcon,
+  PauseIcon,
+  PlayIcon,
+  PlusIcon,
+  TrashIcon,
+} from "@heroicons/react/24/outline";
+import { Page } from "components/shared/Page";
+import { Button } from "components/ui/Button";
+import { formatBinaryBytes } from "utils/formatStorage";
+import FileGlyph from "app/pages/storage/components/FileGlyph";
+import {
+  isRecordTerminalAndClean,
+  useGlobalUpload,
+} from "./context/uploadContext";
 import UploadSession from "./components/UploadSession";
 
-const button =
-  "rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50";
-
 export default function UploadV2Page() {
-  useDocumentTitle("Upload có thể tiếp tục — V2");
-  const flow = useV2Upload();
-  const { view, file } = flow;
+  const upload = useGlobalUpload();
+  const { view, file } = upload;
   const record = view.record;
-  const terminal = ["COMPLETED", "ABORTED", "EXPIRED", "FAILED"].includes(
-    record?.server_state,
-  );
-  const needsFile =
-    !record?.abort_requested &&
-    (!record?.server_state || record.server_state === "OPEN");
+  const terminalClean = isRecordTerminalAndClean(record);
+  const hasUnfinished = Boolean(record && !terminalClean);
+
   return (
-    <div className="py-4 text-gray-900 dark:text-dark-100">
-      <div className="dark:border-dark-600 dark:bg-dark-800 mx-auto max-w-3xl rounded-2xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8">
-        <Link to="/" className="text-sm text-blue-700 underline">
-          Về kho lưu trữ
+    <Page title="Phiên tải lên — DFS Storage">
+      <div className="max-w-3xl">
+        <Link
+          to="/"
+          className="dark:text-slate-400 dark:hover:text-white inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900"
+        >
+          <ArrowLeftIcon className="size-3.5" />
+          Quay lại Kho tệp
         </Link>
-        <h1 className="mt-5 text-2xl font-semibold">
-          Upload V2 · tiếp tục theo phiên
+
+        <h1 className="dark:text-slate-50 mt-4 text-2xl font-semibold tracking-tight text-slate-900">
+          Phiên tải lên
         </h1>
-        <p className="mt-2 text-sm leading-6 text-gray-600">
-          Chọn nguồn để kiểm tra SHA-256 trước khi tạo hoặc tiếp tục phiên. Sau
-          reload, chọn lại đúng nội dung; tên và kích thước giống nhau chưa đủ.
-          File chỉ hoàn tất sau khi server xác minh toàn bộ bytes.
+        <p className="dark:text-slate-400 mt-1 text-sm text-slate-500">
+          Tính SHA-256 và chia phần trước khi gửi. Khi rớt mạng hoặc tải lại
+          trang, chọn lại đúng tệp để tiếp tục.
         </p>
+
+        {/* Single-level Drop / Picker Surface directly on canvas */}
         <div className="mt-6">
-          <label htmlFor="v2-source" className="mb-2 block text-sm font-medium">
-            File nguồn {record ? "(chọn lại để resume)" : ""}
-          </label>
-          <input
-            id="v2-source"
-            type="file"
+          <button
+            type="button"
             disabled={view.busy}
-            onChange={(event) => flow.setFile(event.target.files?.[0] || null)}
-            className="block w-full rounded-lg border border-gray-300 p-3 text-sm"
-          />
+            onClick={() => upload.openFilePicker()}
+            className="dark:border-white/15 dark:bg-white/[0.03] dark:hover:border-primary-400 hover:border-primary-400 hover:bg-primary-500/[0.05] dark:hover:bg-primary-500/10 flex w-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-[#fafbfc] px-6 py-9 text-center disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <CloudArrowUpIcon className="text-primary-600 dark:text-primary-400 size-8" />
+            <span className="dark:text-slate-100 mt-3 text-sm font-medium text-slate-900">
+              {hasUnfinished
+                ? `Chọn lại tệp “${record.request.original_name}” để tiếp tục`
+                : "Chọn tệp từ máy hoặc kéo thả vào đây"}
+            </span>
+            <span className="dark:text-slate-400 mt-1 text-xs text-slate-500">
+              {hasUnfinished
+                ? "Khớp SHA-256 để nối tiếp các phần đã xác nhận"
+                : "Nhấp để mở trình chọn tệp"}
+            </span>
+          </button>
+
           {file && (
-            <p className="mt-2 text-sm break-all text-gray-600">
-              Đang chọn: {file.name}
-            </p>
+            <div className="dark:border-white/[0.08] mt-3 flex items-center gap-3 border-b border-slate-100 pb-3">
+              <FileGlyph name={file.name} />
+              <div className="min-w-0 flex-1">
+                <p className="dark:text-slate-100 truncate text-sm font-medium text-slate-900">
+                  {file.name}
+                </p>
+                <p className="dark:text-slate-400 text-xs tabular-nums text-slate-500">
+                  {formatBinaryBytes(file.size)}
+                </p>
+              </div>
+            </div>
           )}
         </div>
-        <div className="mt-5 flex flex-wrap gap-2">
-          <button
-            className={`${button} border-blue-700 bg-blue-700 text-white hover:bg-blue-800`}
-            onClick={() => flow.resume()}
-            disabled={view.busy || terminal || (needsFile && !file)}
-          >
-            {record ? "Tiếp tục phiên" : "Kiểm tra và tải lên"}
-          </button>
-          <button className={button} onClick={flow.pause} disabled={!view.busy}>
-            Dừng trên máy này
-          </button>
-          <button
-            className={button}
-            onClick={flow.refresh}
-            disabled={view.busy || !record?.upload_id}
-          >
-            Tra trạng thái
-          </button>
-          <button
-            className={`${button} text-red-700`}
-            onClick={flow.abort}
-            disabled={
-              !record ||
-              (terminal && !record.cleanup_pending) ||
-              view.phase === "aborting"
-            }
-          >
-            Hủy phiên trên server
-          </button>
-          <button
-            className={button}
-            onClick={() => flow.newUpload()}
-            disabled={view.busy || !terminal || record?.cleanup_pending}
-          >
-            Phiên mới
-          </button>
-        </div>
-        <UploadSession view={view} />
-        <p className="mt-5 text-xs leading-5 text-gray-500">
-          Trình duyệt lưu upload ID và key tạo phiên, không lưu bytes file. Dừng
-          chỉ ngừng xử lý tại đây; hủy phiên yêu cầu server cleanup. Màn hình
-          này xử lý một phiên mỗi origin tại một thời điểm.
-        </p>
+
+        {/* Contextual Session Controls */}
+        {record && (
+          <div className="mt-5 flex flex-wrap items-center gap-2">
+            {view.busy ? (
+              <Button
+                type="button"
+                variant="outlined"
+                className="gap-1.5"
+                onClick={() => upload.pause()}
+              >
+                <PauseIcon className="size-4" />
+                Tạm dừng
+              </Button>
+            ) : hasUnfinished ? (
+              file ? (
+                <Button
+                  type="button"
+                  color="primary"
+                  className="gap-1.5"
+                  onClick={() => void upload.resume(file)}
+                >
+                  <PlayIcon className="size-4" />
+                  Tiếp tục phiên
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  color="primary"
+                  className="gap-1.5"
+                  onClick={() => upload.openFilePicker()}
+                >
+                  <ArrowUpTrayIcon className="size-4" />
+                  Chọn lại tệp
+                </Button>
+              )
+            ) : null}
+
+            {record?.upload_id && !view.busy && (
+              <Button
+                type="button"
+                variant="outlined"
+                className="gap-1.5"
+                onClick={() => void upload.refresh()}
+              >
+                <ArrowPathIcon className="size-4" />
+                Kiểm tra trạng thái
+              </Button>
+            )}
+
+            {hasUnfinished && (
+              <Button
+                type="button"
+                color="error"
+                variant="outlined"
+                className="gap-1.5"
+                disabled={view.phase === "aborting"}
+                onClick={() => void upload.abort()}
+              >
+                <TrashIcon className="size-4" />
+                Hủy phiên
+              </Button>
+            )}
+
+            {terminalClean && !view.busy && (
+              <Button
+                type="button"
+                variant="outlined"
+                className="gap-1.5"
+                onClick={() => void upload.newUpload()}
+              >
+                <PlusIcon className="size-4" />
+                Xóa lịch sử phiên
+              </Button>
+            )}
+          </div>
+        )}
+
+        <UploadSession
+          view={view}
+          speedBps={upload.speedBps}
+          totalUploadedBytes={upload.totalUploadedBytes}
+        />
       </div>
-    </div>
+    </Page>
   );
 }

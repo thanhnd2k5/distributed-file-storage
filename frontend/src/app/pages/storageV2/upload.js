@@ -327,6 +327,7 @@ export class UploadController {
         continue; // Never resend while a live/unknown claim still owns the part.
       }
       this.save({ inflight: { index, sha256: sha } });
+      let putFinished = false;
       try {
         const result = await this.api.put(
           this.record.upload_id,
@@ -334,8 +335,13 @@ export class UploadController {
           blob,
           sha,
           signal,
-          ({ loaded }) => this.show({ sent: Math.min(loaded, blob.size) }),
+          ({ loaded }) => {
+            if (!putFinished && !signal.aborted) {
+              this.show({ sent: Math.min(loaded, blob.size) });
+            }
+          },
         );
+        putFinished = true;
         if (
           result.state !== "VERIFIED" ||
           result.index !== index ||
@@ -346,9 +352,27 @@ export class UploadController {
             "Phản hồi part chưa chứng minh confirmation. Hãy tra trạng thái.",
           );
         this.save({ inflight: null, next_retry_at: 0 });
+        this.show({
+          sent: 0,
+          currentPart: null,
+          session: this.view.session
+            ? {
+                ...this.view.session,
+                confirmed_parts: Math.min(
+                  this.view.session.part_count,
+                  (this.view.session.confirmed_parts ?? 0) + 1,
+                ),
+                confirmed_bytes: Math.min(
+                  this.view.session.size_bytes,
+                  (this.view.session.confirmed_bytes ?? 0) + blob.size,
+                ),
+              }
+            : this.view.session,
+        });
         await this.status(signal);
         return;
       } catch (error) {
+        putFinished = true;
         if (signal.aborted) throw error;
         if (error instanceof UploadApiError && error.retryAfterMs) {
           this.save({ next_retry_at: Date.now() + error.retryAfterMs });

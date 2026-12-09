@@ -1,122 +1,224 @@
-import { Table } from "components/ui/Table/Table";
-import { formatTimestampVi } from "utils/formatStorage";
-import SnapshotStatus from "./SnapshotStatus";
+import { useState } from "react";
+import clsx from "clsx";
+import { Link } from "react-router";
+import {
+  CheckCircleIcon,
+  ClockIcon,
+  ExclamationCircleIcon,
+} from "@heroicons/react/24/outline";
+import { Button } from "components/ui/Button";
+import { formatTimestampVi, isUuid } from "utils/formatStorage";
 import StatusBadge from "./StatusBadge";
+import {
+  JOB_KIND_OPTIONS,
+  JOB_STATE_OPTIONS,
+  formatRelativeTimeVi,
+} from "../utils/statusMeta";
 
-const KINDS = ["", "FINALIZE", "RECONCILE", "CLEANUP", "REPAIR", "SCRUB", "HEALTH"];
-const STATES = ["", "READY", "RUNNING", "RETRY", "DEAD", "DONE"];
+const ACTIVE_STATE_OPTIONS = JOB_STATE_OPTIONS.filter(
+  (opt) => opt.value !== "DONE",
+);
+
+const INITIAL_LIMIT = 15;
 
 export default function JobsPanel({ query, filters, setFilter }) {
-  const inputClass =
-    "dark:border-dark-500 dark:bg-dark-800 rounded-md border border-gray-200 bg-transparent px-2.5 py-1 text-sm";
+  const items = query.data?.items || [];
+  const isDoneTab = filters.state === "DONE";
+  const [expanded, setExpanded] = useState(false);
+
+  const visibleItems = expanded ? items : items.slice(0, INITIAL_LIMIT);
+
+  const selectClass =
+    "dark:bg-white/[0.06] dark:text-slate-200 rounded-lg bg-[#e8ecf2] px-2.5 py-1.5 text-xs font-medium text-slate-700 outline-none focus:ring-2 focus:ring-primary-500/30";
 
   return (
-    <section
-      aria-label="Hàng đợi background jobs V2"
-      className="dark:border-dark-600 dark:bg-dark-800 mt-6 rounded-xl border border-gray-200 bg-white p-5"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold">Background Jobs</h2>
-          <p className="dark:text-dark-300 text-xs text-gray-500">
-            Mặc định hiển thị các job chưa hoàn tất (READY, RUNNING, RETRY, DEAD).
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-2 text-sm">
-            Kind
-            <select
-              className={inputClass}
-              value={filters.kind}
-              onChange={(event) => setFilter({ kind: event.target.value })}
+    <section aria-label="Hoạt động xử lý nền" className="mt-10">
+      {/* Header + Toolbar on clean bottom hairline */}
+      <div className="dark:border-white/[0.08] flex flex-col gap-3 border-b border-slate-300/75 pb-3 sm:flex-row sm:items-center sm:justify-between">
+        <h2 className="dark:text-slate-50 text-base font-semibold text-slate-900">
+          Hoạt động xử lý nền
+        </h2>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setExpanded(false);
+                setFilter({ state: "" });
+              }}
+              className={clsx(
+                "rounded-lg px-2.5 py-1.5 text-xs font-medium",
+                !isDoneTab
+                  ? "bg-[#dde2eb] text-slate-900 dark:bg-white/12 dark:text-white"
+                  : "dark:text-slate-400 dark:hover:text-slate-100 text-slate-600 hover:bg-[#e8ecf2] hover:text-slate-900 dark:hover:bg-white/[0.05]",
+              )}
             >
-              <option value="">Tất cả</option>
-              {KINDS.filter(Boolean).map((kind) => (
-                <option key={kind} value={kind}>
-                  {kind}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="flex items-center gap-2 text-sm">
-            State
+              Đang chờ / Chạy
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setExpanded(false);
+                setFilter({ state: "DONE" });
+              }}
+              className={clsx(
+                "rounded-lg px-2.5 py-1.5 text-xs font-medium",
+                isDoneTab
+                  ? "bg-[#dde2eb] text-slate-900 dark:bg-white/12 dark:text-white"
+                  : "dark:text-slate-400 dark:hover:text-slate-100 text-slate-600 hover:bg-[#e8ecf2] hover:text-slate-900 dark:hover:bg-white/[0.05]",
+              )}
+            >
+              Đã hoàn tất
+            </button>
+          </div>
+
+          <select
+            aria-label="Lọc theo loại tác vụ"
+            className={selectClass}
+            value={filters.kind}
+            onChange={(event) => setFilter({ kind: event.target.value })}
+          >
+            {JOB_KIND_OPTIONS.map((opt) => (
+              <option
+                key={opt.value || "all"}
+                value={opt.value}
+                className="dark:bg-[#161b26] dark:text-slate-100"
+              >
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          {!isDoneTab && (
             <select
-              className={inputClass}
+              aria-label="Lọc theo trạng thái tác vụ"
+              className={selectClass}
               value={filters.state}
               onChange={(event) => setFilter({ state: event.target.value })}
             >
-              <option value="">Đang xử lý / chờ / dead</option>
-              {STATES.filter(Boolean).map((state) => (
-                <option key={state} value={state}>
-                  {state}
+              {ACTIVE_STATE_OPTIONS.map((opt) => (
+                <option
+                  key={opt.value || "active"}
+                  value={opt.value}
+                  className="dark:bg-[#161b26] dark:text-slate-100"
+                >
+                  {opt.label}
                 </option>
               ))}
             </select>
-          </label>
+          )}
         </div>
       </div>
 
-      <SnapshotStatus query={query} />
+      {query.isPending && !query.data && (
+        <div className="dark:divide-white/[0.06] divide-y divide-slate-100">
+          {Array.from({ length: 3 }).map((_, idx) => (
+            <div key={idx} className="py-3.5">
+              <div className="dark:bg-white/10 h-10 animate-pulse rounded-lg bg-slate-100" />
+            </div>
+          ))}
+        </div>
+      )}
 
-      {query.data && (
-        <div className="mt-4 overflow-x-auto">
-          <Table className="w-full text-left text-sm">
-            <caption className="sr-only">
-              Danh sách background jobs của Worker V2
-            </caption>
-            <thead>
-              <tr>
-                {[
-                  "Job ID / Target",
-                  "Loại",
-                  "Trạng thái",
-                  "Lượt thử",
-                  "Tạo / Run after",
-                  "Lỗi gần nhất",
-                ].map((label) => (
-                  <th
-                    key={label}
-                    scope="col"
-                    className="px-3 py-3 font-semibold"
-                  >
-                    {label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody className="dark:divide-dark-700 divide-y divide-gray-100">
-              {query.data.items.map((job) => (
-                <tr key={job.job_id}>
-                  <td className="px-3 py-2.5 font-mono text-xs">
-                    <p>{job.job_id}</p>
-                    <p className="dark:text-dark-300 text-gray-500">
-                      Target: {job.target_id}
+      {query.isError && !query.data && (
+        <div
+          role="alert"
+          className="dark:border-red-500/30 dark:bg-red-500/10 mt-4 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:text-red-300"
+        >
+          Không thể tải hàng đợi tác vụ nền: {query.error?.message}
+        </div>
+      )}
+
+      {query.data && items.length === 0 && (
+        <div className="py-10 text-center">
+          <CheckCircleIcon className="mx-auto size-7 text-emerald-500" />
+          <p className="dark:text-slate-200 mt-2 text-sm font-medium text-slate-800">
+            {isDoneTab
+              ? "Chưa có tác vụ hoàn tất khớp bộ lọc"
+              : "Không có tác vụ nền đang chờ"}
+          </p>
+          {!isDoneTab && (
+            <Button
+              type="button"
+              variant="outlined"
+              className="mt-3 text-xs"
+              onClick={() => setFilter({ state: "DONE" })}
+            >
+              Xem lịch sử đã hoàn tất
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* Borderless Hairline List Directly on Canvas */}
+      {query.data && items.length > 0 && (
+        <div>
+          <ul className="dark:divide-white/[0.06] divide-y divide-slate-200/75">
+            {visibleItems.map((job) => {
+              const linkableFile =
+                job.kind === "FINALIZE" && isUuid(job.target_id);
+              return (
+                <li
+                  key={job.job_id}
+                  className="dark:hover:bg-white/[0.02] flex flex-col gap-2 py-3.5 hover:bg-[#eaedf2]/70 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusBadge status={job.kind} />
+                      <StatusBadge status={job.state} dot />
+                      <span className="dark:text-slate-400 text-xs tabular-nums text-slate-500">
+                        Lượt thử: {job.attempts}
+                      </span>
+                    </div>
+                    <p className="dark:text-slate-400 truncate font-mono text-[11px] text-slate-500">
+                      ID: {job.job_id.slice(0, 8)}… · Đối tượng:{" "}
+                      {linkableFile ? (
+                        <Link
+                          to={`/files/${job.target_id}`}
+                          className="text-primary-600 dark:text-primary-400 font-medium underline"
+                        >
+                          {job.target_id.slice(0, 12)}…
+                        </Link>
+                      ) : (
+                        <span>{job.target_id.slice(0, 12)}…</span>
+                      )}
                     </p>
-                  </td>
-                  <td className="px-3 py-2.5">
-                    <StatusBadge status={job.kind} />
-                  </td>
-                  <td className="px-3 py-2.5">
-                    <StatusBadge status={job.state} />
-                  </td>
-                  <td className="px-3 py-2.5 text-xs">{job.attempts}</td>
-                  <td className="px-3 py-2.5 text-xs">
-                    <p>{formatTimestampVi(job.created_at)}</p>
-                    <p className="dark:text-dark-300 text-gray-500">
-                      Chạy từ: {formatTimestampVi(job.run_after)}
-                    </p>
-                  </td>
-                  <td className="px-3 py-2.5 font-mono text-xs text-red-600 dark:text-red-400">
-                    {job.last_error || "—"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </Table>
-          {query.data.items.length === 0 && (
-            <p className="dark:text-dark-300 py-4 text-sm text-gray-500">
-              Không có job phù hợp bộ lọc hiện tại.
-            </p>
+                    {job.last_error && (
+                      <p className="inline-flex items-center gap-1 font-mono text-xs text-red-600 dark:text-red-400">
+                        <ExclamationCircleIcon className="size-3.5 shrink-0" />
+                        {job.last_error}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="dark:text-slate-400 flex shrink-0 items-center gap-1.5 text-xs tabular-nums text-slate-500">
+                    <ClockIcon className="size-3.5" />
+                    <time
+                      dateTime={job.created_at ?? undefined}
+                      title={`Tạo lúc: ${formatTimestampVi(job.created_at)} · Chạy từ: ${formatTimestampVi(job.run_after)}`}
+                    >
+                      {formatRelativeTimeVi(job.created_at)}
+                    </time>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+
+          {items.length > INITIAL_LIMIT && (
+            <div className="dark:border-white/[0.08] flex items-center justify-between border-t border-slate-200 pt-3 text-xs">
+              <span className="dark:text-slate-400 tabular-nums text-slate-500">
+                Hiển thị {visibleItems.length}/{items.length} tác vụ
+              </span>
+              <button
+                type="button"
+                onClick={() => setExpanded((prev) => !prev)}
+                className="text-primary-600 dark:text-primary-400 font-semibold hover:underline"
+              >
+                {expanded ? "Thu gọn" : `Xem tất cả (${items.length})`}
+              </button>
+            </div>
           )}
         </div>
       )}

@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { useStorageConnection } from "./useStorageConnection";
 
 export function useClusterPage() {
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [jobFilters, setJobFilters] = useState({
     kind: "",
     state: "",
@@ -13,12 +14,22 @@ export function useClusterPage() {
     jobFilters,
   });
 
+  const refresh = useCallback(async () => {
+    setManualRefreshing(true);
+    try {
+      await connection.refresh();
+    } finally {
+      setManualRefreshing(false);
+    }
+  }, [connection]);
+
   return {
     connection,
     jobFilters,
     setJobFilter: (patch) =>
       setJobFilters((prev) => ({ ...prev, ...patch })),
-    refresh: () => connection.refresh(),
+    refresh,
+    manualRefreshing,
     fetching:
       connection.cluster.isFetching ||
       connection.nodes.isFetching ||
