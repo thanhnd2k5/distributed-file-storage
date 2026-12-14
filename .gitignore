@@ -15,4 +15,8 @@ deploy/.env.v2-ha
 *.egg-info/
 dist/
 build/
+!report/build/
+report/build/*
+!report/build/bao-cao.docx
+
 
