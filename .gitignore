@@ -18,5 +18,6 @@ build/
 !report/build/
 report/build/*
 !report/build/bao-cao.docx
-
+.agents/
+skills-lock.json
 
