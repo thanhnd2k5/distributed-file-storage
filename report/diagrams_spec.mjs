@@ -169,136 +169,124 @@ function diagramProblemSpace() {
 }
 
 function diagramHld() {
-  const w = 1120;
-  const h = 666;
+  const w = 1180;
+  const h = 496;
 
-  // Planar 3-lane HLD: Control + Metadata on the left, Data + Storage on the right, Worker bridging in between
-  const client = nodeBox(410, 44, 300, 54);       // cx = 560
-  const ingress = nodeBox(375, 126, 370, 58);     // cx = 560, b = 184
+  // Left-to-right planar HLD: zero shared buses, every arrow is 1-to-1 and clearly labeled
+  const client = nodeBox(24, 114, 224, 66);       // cx = 136, b = 180
+  const ingress = nodeBox(24, 244, 224, 66);      // cx = 136, r = 248, cy = 277
 
-  const pubApi = nodeBox(40, 246, 196, 62);       // cx = 138, b = 308
-  const intApi = nodeBox(254, 246, 196, 62);      // cx = 352, r = 450, b = 308
-  const transfer = nodeBox(756, 246, 276, 62);    // cx = 894, l = 756, b = 308
+  const pubApi = nodeBox(342, 92, 246, 66);       // cx = 465, cy = 125, r = 588
+  const intApi = nodeBox(342, 214, 246, 66);      // cx = 465, cy = 247, r = 588, b = 280
+  const transfer = nodeBox(342, 372, 246, 66);    // cx = 465, cy = 405, r = 588
 
-  const worker = nodeBox(416, 378, 246, 62);      // cx = 539, l = 416, r = 662, b = 440
+  const pg = nodeBox(786, 92, 268, 66);           // cx = 920, l = 786, cy = 125, b = 158
+  const worker = nodeBox(786, 234, 268, 64);      // cx = 920, l = 786, t = 234, b = 298
 
-  // Center PostgreSQL cleanly beneath Public API (138) and Internal API (352) -> cx = 245
-  const pg = nodeBox(105, 562, 280, 64);          // x = 105..385, cx = 245, cy = 594
-  const s1 = nodeBox(492, 562, 180, 64);          // cx = 582
-  const s2 = nodeBox(696, 562, 180, 64);          // cx = 786
-  const s3 = nodeBox(900, 562, 180, 64);          // cx = 990
+  const s1 = nodeBox(702, 372, 138, 72);          // cx = 771
+  const s2 = nodeBox(851, 372, 138, 72);          // cx = 920
+  const s3 = nodeBox(1000, 372, 138, 72);         // cx = 1069
+  const storagePool = nodeBox(684, 346, 472, 114); // l = 684, cy = 403
 
-  const ingressSplitY = 205;
-  const grpcBusY = 490;
-
-  const ingLeftPort = port(ingress, "b", 0.22);   // x = 456.4
-  const ingRightPort = port(ingress, "b", 0.78);  // x = 663.6
-  const pgPubRatio = +((pubApi.cx - pg.l) / pg.w).toFixed(4); // aligns straight down at x = 138
-  const pgIntRatio = +((intApi.cx - pg.l) / pg.w).toFixed(4); // aligns straight down at x = 352
+  const ingressViaX = 290;
+  const pubSqlY = 110;
+  const intSqlY = 142;
 
   const body = `
     <text x="${w / 2}" y="22" text-anchor="middle" font-size="16" font-weight="700" fill="#111827">SƠ ĐỒ KIẾN TRÚC TỔNG QUAN (HLD) HỆ THỐNG LƯU TRỮ TỆP PHÂN TÁN</text>
 
-    ${drawGroupBox(24, 222, 442, 108, "CONTROL PLANE", { titleOffsetX: 168 })}
-    ${drawGroupBox(736, 222, 360, 108, "DATA PLANE", { titleOffsetX: 16 })}
-    ${drawGroupBox(398, 354, 282, 104, "XỬ LÝ NỀN", { titleOffsetX: 16 })}
+    ${drawGroupBox(322, 66, 286, 234, "CONTROL PLANE", { titleOffsetX: 16 })}
+    ${drawGroupBox(322, 346, 286, 114, "DATA PLANE", { titleOffsetX: 16 })}
 
-    ${drawGroupBox(24, 536, 394, 108, "CSDL METADATA", { titleOffsetX: 18 })}
-    ${drawGroupBox(474, 536, 622, 108, "LƯU TRỮ VẬT LÝ (ĐA MIỀN)", { titleOffsetX: 128 })}
+    ${drawGroupBox(684, 66, 472, 114, "CSDL METADATA", { titleOffsetX: 16 })}
+    ${drawGroupBox(684, 210, 472, 106, "XỬ LÝ NỀN", { titleOffsetX: 16 })}
+    ${drawGroupBox(storagePool.x, storagePool.y, storagePool.w, storagePool.h, "LƯU TRỮ VẬT LÝ (ĐA MIỀN)", { titleOffsetX: 16 })}
 
     ${connect(client, ingress, { fromSide: "b", toSide: "t", markerStart: "arrow", markerEnd: "arrow" })}
     <text x="${client.cx + 14}" y="${(client.b + ingress.t) / 2}" text-anchor="start" dominant-baseline="central" font-size="12" font-weight="600" fill="#111827">HTTPS</text>
 
-    ${connect(ingress, pubApi, { fromSide: "b", toSide: "t", fromRatio: 0.22, toRatio: 0.5, viaY: ingressSplitY, markerEnd: "arrow" })}
-    ${drawEdgeLabel((ingLeftPort[0] + pubApi.cx) / 2, ingressSplitY, "JSON", { size: 12 })}
+    ${connect(ingress, pubApi, { fromSide: "r", toSide: "l", fromRatio: 0.28, toRatio: 0.5, viaX: ingressViaX, markerEnd: "arrow" })}
+    ${drawEdgeLabel(ingressViaX, 185, "JSON", { size: 12 })}
 
-    ${connect(ingress, transfer, { fromSide: "b", toSide: "t", fromRatio: 0.78, toRatio: 0.5, viaY: ingressSplitY, markerStart: "arrow", markerEnd: "arrow" })}
-    ${drawEdgeLabel((ingRightPort[0] + transfer.cx) / 2, ingressSplitY, "Streaming", { size: 12 })}
+    ${connect(ingress, transfer, { fromSide: "r", toSide: "l", fromRatio: 0.72, toRatio: 0.5, viaX: ingressViaX, markerStart: "arrow", markerEnd: "arrow" })}
+    ${drawEdgeLabel(ingressViaX, 348, "Streaming", { size: 12 })}
 
-    ${connect(intApi, transfer, { fromSide: "r", toSide: "l", dashed: true, markerStart: "arrow", markerEnd: "arrow" })}
-    ${drawEdgeLabel((intApi.r + transfer.l) / 2, intApi.cy - 16, "Nội bộ", { size: 11.8 })}
+    ${connect(intApi, transfer, { fromSide: "b", toSide: "t", dashed: true, markerStart: "arrow", markerEnd: "arrow" })}
+    ${drawEdgeLabel(intApi.cx, 323, "Nội bộ", { size: 11.8 })}
 
-    ${connect(pubApi, pg, { fromSide: "b", toSide: "t", toRatio: pgPubRatio, markerEnd: "arrow" })}
-    ${connect(intApi, pg, { fromSide: "b", toSide: "t", toRatio: pgIntRatio, markerEnd: "arrow" })}
-    ${connect(worker, pg, { fromSide: "b", toSide: "r", fromRatio: 0.12, markerEnd: "arrow" })}
-    ${drawEdgeLabel(pubApi.cx, 490, "SQL", { size: 11.8 })}
-    ${drawEdgeLabel(intApi.cx, 490, "SQL", { size: 11.8 })}
-    ${drawEdgeLabel(port(worker, "b", 0.12)[0], 490, "SQL", { size: 11.8 })}
+    ${polyline([port(pubApi, "r", 0.27), [636, pubSqlY], port(pg, "l", 0.27)], { markerEnd: "arrow" })}
+    ${drawEdgeLabel(646, pubSqlY, "SQL", { size: 11.8 })}
 
-    ${connectBus(
-      [
-        { node: worker, side: "b", ratio: 0.88, markerStart: "arrow" },
-        { node: transfer, side: "b", ratio: 0.5, markerStart: "arrow" },
-      ],
-      [
-        { node: s1, side: "t", ratio: 0.5 },
-        { node: s2, side: "t", ratio: 0.5 },
-        { node: s3, side: "t", ratio: 0.5 },
-      ],
-      grpcBusY
-    )}
-    ${drawEdgeLabel(s2.cx, grpcBusY, "gRPC", { size: 12 })}
+    ${roundedPolyline([port(intApi, "r", 0.5), [646, intApi.cy], [646, intSqlY], port(pg, "l", 0.76)], { r: 8, markerEnd: "arrow" })}
+    ${drawEdgeLabel(646, 195, "SQL", { size: 11.8 })}
 
-    ${drawIconCard(client.x, client.y, client.w, client.h, "monitor", "Client / Trình duyệt", ["Băm trước & tiếp tục tải"])}
-    ${drawIconCard(ingress.x, ingress.y, ingress.w, ingress.h, "network", "Lớp cổng vào (Ingress)", ["Định tuyến & lọc biên"])}
+    ${connect(worker, pg, { fromSide: "t", toSide: "b", markerStart: "arrow", markerEnd: "arrow" })}
+    <text x="${worker.cx + 12}" y="${(pg.b + worker.t) / 2}" text-anchor="start" dominant-baseline="central" font-size="11.8" font-weight="600" fill="#111827">SQL</text>
 
-    ${drawIconCard(pubApi.x, pubApi.y, pubApi.w, pubApi.h, "server", "Public API", ["Điều khiển công khai"], { titleSize: 13 })}
-    ${drawIconCard(intApi.x, intApi.y, intApi.w, intApi.h, "lock", "Internal API", ["Điều phối nội bộ"], { titleSize: 13 })}
+    ${connect(transfer, storagePool, { fromSide: "r", toSide: "l", fromRatio: 0.5, toRatio: 0.517, markerStart: "arrow", markerEnd: "arrow" })}
+    ${drawEdgeLabel((transfer.r + storagePool.l) / 2, transfer.cy - 15, "gRPC", { size: 12 })}
 
-    ${drawIconCard(transfer.x, transfer.y, transfer.w, transfer.h, "arrow-left-right", "Dịch vụ Transfer", ["Truyền dòng (RF = 2)"])}
-    ${drawIconCard(worker.x, worker.y, worker.w, worker.h, "cpu", "Dịch vụ Worker", ["Xác minh & tự sửa"])}
+    ${connect(worker, storagePool, { fromSide: "b", toSide: "t", fromRatio: 0.5, toRatio: 0.5, markerStart: "arrow", markerEnd: "arrow" })}
+    <text x="${worker.cx + 12}" y="${(worker.b + storagePool.t) / 2}" text-anchor="start" dominant-baseline="central" font-size="11.8" font-weight="600" fill="#111827">gRPC</text>
 
-    ${drawIconCard(pg.x, pg.y, pg.w, pg.h, "database", "PostgreSQL", ["Metadata & sổ cái"])}
+    ${drawIconCard(client.x, client.y, client.w, client.h, "monitor", "Client / Trình duyệt", ["Băm trước & tiếp tục tải"], { titleSize: 13 })}
+    ${drawIconCard(ingress.x, ingress.y, ingress.w, ingress.h, "network", "Lớp cổng vào (Ingress)", ["Định tuyến & lọc biên"], { titleSize: 13 })}
 
-    ${drawIconCard(s1.x, s1.y, s1.w, s1.h, "hard-drive", "Storage Node 1", ["Miền lỗi A"], { tileSize: 32, iconSize: 18, titleSize: 13 })}
-    ${drawIconCard(s2.x, s2.y, s2.w, s2.h, "hard-drive", "Storage Node 2", ["Miền lỗi B"], { tileSize: 32, iconSize: 18, titleSize: 13 })}
-    ${drawIconCard(s3.x, s3.y, s3.w, s3.h, "hard-drive", "Storage Node 3", ["Miền lỗi C"], { tileSize: 32, iconSize: 18, titleSize: 13 })}
+    ${drawIconCard(pubApi.x, pubApi.y, pubApi.w, pubApi.h, "server", "Public API (Công khai)", ["Điều khiển qua Ingress"], { titleSize: 13 })}
+    ${drawIconCard(intApi.x, intApi.y, intApi.w, intApi.h, "lock", "Internal API (Private)", ["Nội bộ • chặn tại Ingress"], { titleSize: 13 })}
+
+    ${drawIconCard(transfer.x, transfer.y, transfer.w, transfer.h, "arrow-left-right", "Dịch vụ Transfer", ["Truyền dòng (RF = 2)"], { titleSize: 13 })}
+    ${drawIconCard(worker.x, worker.y, worker.w, worker.h, "cpu", "Dịch vụ Worker", ["Không qua Ingress • tự sửa nền"], { titleSize: 13 })}
+
+    ${drawIconCard(pg.x, pg.y, pg.w, pg.h, "database", "PostgreSQL", ["Metadata & sổ cái"], { titleSize: 13 })}
+
+    ${drawIconCard(s1.x, s1.y, s1.w, s1.h, "hard-drive", "Storage Node 1", ["Miền lỗi A"], { iconPos: "top", tileSize: 28, iconSize: 16, titleSize: 12.2, bodySize: 11.2 })}
+    ${drawIconCard(s2.x, s2.y, s2.w, s2.h, "hard-drive", "Storage Node 2", ["Miền lỗi B"], { iconPos: "top", tileSize: 28, iconSize: 16, titleSize: 12.2, bodySize: 11.2 })}
+    ${drawIconCard(s3.x, s3.y, s3.w, s3.h, "hard-drive", "Storage Node 3", ["Miền lỗi C"], { iconPos: "top", tileSize: 28, iconSize: 16, titleSize: 12.2, bodySize: 11.2 })}
   `;
   return buildSvgDiagram({ name: "hinh-2-1-hld-kien-truc", width: w, height: h, body });
 }
 
 function diagramHaTopology() {
   const w = 1120;
-  const h = 858;
+  const h = 870;
 
-  const edgeLb = nodeBox(380, 42, 360, 54);      // cx = 560
-  const ing1 = nodeBox(180, 122, 340, 56);       // cx = 350
-  const ing2 = nodeBox(600, 122, 340, 56);       // cx = 770
+  const edgeLb = nodeBox(380, 42, 360, 52);      // cx = 560
+  const ing1 = nodeBox(180, 120, 340, 54);       // cx = 350
+  const ing2 = nodeBox(600, 120, 340, 54);       // cx = 770
 
-  // Row 3: Ingress-facing & internal-control services (y = 280..362), Worker bridges below (y = 384..466)
-  const web = nodeBox(42, 280, 160, 82);         // cx = 122
-  const api = nodeBox(222, 280, 166, 82);        // cx = 305
-  const intApi = nodeBox(408, 280, 166, 82);     // cx = 491
-  const transfer = nodeBox(856, 280, 184, 82);   // cx = 948
-  const worker = nodeBox(594, 384, 166, 82);     // cx = 677
+  // Row 3: Public edge-facing services (all receive from Ingress; api cx=350 aligns collinearly with ing1 cx=350)
+  const web = nodeBox(42, 260, 184, 62);         // cx = 134
+  const api = nodeBox(245, 260, 210, 62);        // cx = 350
+  const transfer = nodeBox(842, 260, 232, 62);   // cx = 958
 
-  // Row 4: HA DB routers centered at x = 376 (matching patroni-2 cx = 376); Storage aligns collinearly at cx = 948
-  const rtr1 = nodeBox(108, 554, 250, 58);       // cx = 233 (376 - 143)
-  const rtr2 = nodeBox(394, 554, 250, 58);       // cx = 519 (376 + 143)
-  const storage = nodeBox(798, 554, 300, 64);    // cx = 948, r = 1098
+  // Row 4: Private & Background services (blocked from Ingress)
+  const intApi = nodeBox(434, 396, 212, 62);     // cx = 540, l = 434
+  const worker = nodeBox(674, 396, 218, 62);     // cx = 783, r = 892
 
-  // Row 5: Patroni synchronous cluster (x = 24..728, cx = 376, patroni-2 = Primary sample at cx = 376)
-  const p1 = nodeBox(42, 700, 194, 98);          // cx = 139
-  const p2 = nodeBox(279, 700, 194, 98);         // cx = 376
-  const p3 = nodeBox(516, 700, 194, 98);         // cx = 613, r = 710
-  const wal = nodeBox(798, 717, 300, 64);        // cx = 948, cy = 749 (aligned with patroni cards)
+  // Row 5: DB Router cluster on left (cx = 390), Storage cluster on right
+  const dbRouterBox = nodeBox(120, 514, 540, 98); // x = 120..660, cx = 390
+  const rtr1 = nodeBox(140, 540, 234, 56);       // cx = 257
+  const rtr2 = nodeBox(406, 540, 234, 56);       // cx = 523
+  const storage = nodeBox(810, 532, 286, 66);    // cx = 953, r = 1096
 
-  const clusterCx = 376;
-  const ingressCollectY = 194;
-  const ingressSplitY = 218;
-  const sqlCollectY = 498;
-  const sqlSplitY = 536;
-  const grpcViaY = 516;
-  const primaryBusY = 634;
+  // Row 6: Patroni synchronous cluster centered around x = 390 + WAL volume
+  const p1 = nodeBox(42, 692, 196, 98);          // cx = 140
+  const p2 = nodeBox(292, 692, 196, 98);         // cx = 390
+  const p3 = nodeBox(542, 692, 196, 98);         // cx = 640
+  const wal = nodeBox(810, 708, 286, 66);        // cy = 741
 
-  const workerGrpcX = port(worker, "b", 0.75)[0];
-  const storageLeftGrpcX = port(storage, "t", 0.22)[0];
+  const ingressBusY = 198;
+  const intApiInternalX = port(intApi, "t", 0.35)[0]; // 508.2 — clear left of group box title
+  const transferInternalX = port(transfer, "b", 0.18)[0]; // 883.8
 
   const body = `
     <text x="${w / 2}" y="22" text-anchor="middle" font-size="16" font-weight="700" fill="#111827">KIẾN TRÚC TRIỂN KHAI SẴN SÀNG CAO (PATRONI, ETCD VÀ HAPROXY)</text>
 
-    ${drawGroupBox(24, 254, 1074, 228, "DỊCH VỤ PHI TRẠNG THÁI (×2 THỰC THỂ)", { titleOffsetX: 409 })}
-    ${drawGroupBox(24, 672, 704, 164, "CỤM CSDL ĐỒNG BỘ (PATRONI + PG + ETCD)", { titleOffsetX: 16 })}
+    ${drawGroupBox(24, 236, 1072, 102, "TẦNG BIÊN CÔNG KHAI (×2 THỰC THỂ — TIẾP NHẬN QUA INGRESS)", { titleOffsetX: 392 })}
+    ${drawGroupBox(414, 372, 498, 102, "DỊCH VỤ NỘI BỘ & NỀN (CHẶN TỪ INGRESS)", { titleOffsetX: 152 })}
+    ${drawGroupBox(dbRouterBox.x, dbRouterBox.y, dbRouterBox.w, dbRouterBox.h, "CỤM DB ROUTER (2×HAPROXY)", { titleOffsetX: 16 })}
+    ${drawGroupBox(24, 664, 732, 166, "CỤM CSDL ĐỒNG BỘ (PATRONI + PG + ETCD)", { titleOffsetX: 16 })}
 
     ${connectBus(
       [{ node: edgeLb, side: "b", ratio: 0.5 }],
@@ -306,7 +294,7 @@ function diagramHaTopology() {
         { node: ing1, side: "t", ratio: 0.5 },
         { node: ing2, side: "t", ratio: 0.5 },
       ],
-      110
+      107
     )}
 
     ${connectBus(
@@ -314,85 +302,62 @@ function diagramHaTopology() {
         { node: ing1, side: "b", ratio: 0.5 },
         { node: ing2, side: "b", ratio: 0.5 },
       ],
-      [{ pt: [edgeLb.cx, ingressSplitY], markerEnd: "" }],
-      ingressCollectY
-    )}
-    ${connectBus(
-      [{ pt: [edgeLb.cx, ingressSplitY] }],
       [
         { node: web, side: "t", ratio: 0.5 },
         { node: api, side: "t", ratio: 0.5 },
         { node: transfer, side: "t", ratio: 0.5 },
       ],
-      ingressSplitY,
-      { r: 8 }
+      ingressBusY
     )}
-    ${drawEdgeLabel(web.cx, 236, "Tĩnh", { size: 11.5 })}
-    ${drawEdgeLabel(api.cx, 236, "JSON", { size: 11.5 })}
-    ${drawEdgeLabel(transfer.cx, 236, "Streaming", { size: 11.5 })}
+    ${drawEdgeLabel(web.cx, 217, "Tĩnh", { size: 11.5 })}
+    ${drawEdgeLabel(api.cx, 217, "JSON", { size: 11.5 })}
+    ${drawEdgeLabel(transfer.cx, 217, "Streaming", { size: 11.5 })}
 
-    ${connect(intApi, transfer, { fromSide: "r", toSide: "l", dashed: true, markerStart: "arrow", markerEnd: "arrow" })}
-    ${drawEdgeLabel((intApi.r + transfer.l) / 2, intApi.cy - 16, "Nội bộ", { size: 11.8 })}
+    ${connect(transfer, intApi, { fromSide: "b", toSide: "t", fromRatio: 0.18, toRatio: 0.35, viaY: 354, dashed: true, markerStart: "arrow", markerEnd: "arrow" })}
+    ${drawEdgeLabel((transferInternalX + intApiInternalX) / 2, 354, "Nội bộ", { size: 11.8 })}
 
-    ${connectBus(
-      [
-        { node: api, side: "b", ratio: 0.5 },
-        { node: intApi, side: "b", ratio: 0.5 },
-        { node: worker, side: "b", ratio: 0.25 },
-      ],
-      [{ pt: [clusterCx, sqlSplitY], markerEnd: "" }],
-      sqlCollectY
-    )}
-    ${connectBus(
-      [{ pt: [clusterCx, sqlSplitY] }],
-      [
-        { node: rtr1, side: "t", ratio: 0.5 },
-        { node: rtr2, side: "t", ratio: 0.5 },
-      ],
-      sqlSplitY,
-      { r: 8 }
-    )}
-    ${drawEdgeLabel(clusterCx, (sqlCollectY + sqlSplitY) / 2, "SQL", { size: 12 })}
+    ${connect(api, dbRouterBox, { fromSide: "b", toSide: "t", fromRatio: 0.5, toRatio: 0.4259, markerEnd: "arrow" })}
+    ${drawEdgeLabel(api.cx, 427, "SQL", { size: 12 })}
 
-    ${connect(worker, storage, { fromSide: "b", toSide: "t", fromRatio: 0.75, toRatio: 0.22, viaY: grpcViaY, markerStart: "arrow", markerEnd: "arrow" })}
-    ${drawEdgeLabel((workerGrpcX + storageLeftGrpcX) / 2, grpcViaY, "gRPC", { size: 11.8 })}
+    ${connect(intApi, dbRouterBox, { fromSide: "b", toSide: "t", fromRatio: 0.5, toRatio: 0.7778, markerEnd: "arrow" })}
+    ${drawEdgeLabel(intApi.cx, 494, "SQL", { size: 11.8 })}
 
-    ${connect(transfer, storage, { fromSide: "b", toSide: "t", fromRatio: 0.5, toRatio: 0.5, markerStart: "arrow", markerEnd: "arrow" })}
-    ${drawEdgeLabel(transfer.cx, grpcViaY, "gRPC", { size: 11.8 })}
+    ${roundedPolyline([port(worker, "b", 0.2), [717.6, 568], port(dbRouterBox, "r", 0.55)], { r: 8, markerEnd: "arrow" })}
+    ${drawEdgeLabel(717.6, 520, "SQL", { size: 11.8 })}
 
-    ${connectBus(
-      [
-        { node: rtr1, side: "b", ratio: 0.5 },
-        { node: rtr2, side: "b", ratio: 0.5 },
-      ],
-      [{ node: p2, side: "t", ratio: 0.5 }],
-      primaryBusY
-    )}
-    ${drawEdgeLabel(clusterCx, 652, "Truy vấn Primary", { size: 12 })}
+    ${connect(worker, storage, { fromSide: "b", toSide: "t", fromRatio: 0.8, toRatio: 0.134, markerStart: "arrow", markerEnd: "arrow" })}
+    ${drawEdgeLabel(848.4, 498, "gRPC", { size: 11.8 })}
+
+    ${connect(transfer, storage, { fromSide: "b", toSide: "t", fromRatio: 0.5, toRatio: 0.517, markerStart: "arrow", markerEnd: "arrow" })}
+    ${drawEdgeLabel(transfer.cx, 427, "gRPC", { size: 12 })}
+
+    ${connect(dbRouterBox, p2, { fromSide: "b", toSide: "t", markerEnd: "arrow" })}
+    ${drawEdgeLabel(390, 638, "Truy vấn Primary", { size: 12 })}
 
     ${connect(p1, p2, { fromSide: "r", toSide: "l", dashed: true, markerStart: "arrow", markerEnd: "arrow" })}
     ${connect(p2, p3, { fromSide: "r", toSide: "l", dashed: true, markerStart: "arrow", markerEnd: "arrow" })}
     ${drawEdgeLabel((p1.r + p2.l) / 2, p1.cy - 15, "Sync", { size: 11 })}
     ${drawEdgeLabel((p2.r + p3.l) / 2, p2.cy - 15, "Sync", { size: 11 })}
 
-    ${polyline([[728, wal.cy], [wal.l, wal.cy]], { dashed: true, markerEnd: "arrow" })}
-    ${drawEdgeLabel(763, wal.cy - 16, "WAL", { size: 11.2 })}
+    ${polyline([[756, wal.cy], [wal.l, wal.cy]], { dashed: true, markerEnd: "arrow" })}
+    ${drawEdgeLabel(783, wal.cy - 16, "WAL", { size: 11.2 })}
 
-    <text x="${clusterCx}" y="817" text-anchor="middle" dominant-baseline="central" font-size="11.8" font-weight="600" fill="#111827">HAProxy kiểm tra GET /primary • Nhân bản đồng bộ (RPO = 0) &amp; đồng thuận etcd</text>
+    <text x="390" y="810" text-anchor="middle" dominant-baseline="central" font-size="11.8" font-weight="600" fill="#111827">HAProxy kiểm tra GET /primary • Nhân bản đồng bộ (RPO = 0) &amp; đồng thuận etcd</text>
 
     ${drawIconCard(edgeLb.x, edgeLb.y, edgeLb.w, edgeLb.h, "network", "Cân bằng tải biên (Edge LB)", ["Phân phối TCP tới hai cổng vào"])}
 
     ${drawIconCard(ing1.x, ing1.y, ing1.w, ing1.h, "shield", "Ingress 1 (HAProxy)", ["Kiểm tra nút & định tuyến động"])}
     ${drawIconCard(ing2.x, ing2.y, ing2.w, ing2.h, "shield", "Ingress 2 (HAProxy)", ["Dự phòng nóng & chặn tuyến nội bộ"])}
 
-    ${drawIconCard(web.x, web.y, web.w, web.h, "monitor", "Web (×2)", ["Giao diện tĩnh"], { iconPos: "top", tileSize: 32, iconSize: 18, titleSize: 13 })}
-    ${drawIconCard(api.x, api.y, api.w, api.h, "server", "Public API (×2)", ["Điều khiển"], { iconPos: "top", tileSize: 32, iconSize: 18, titleSize: 13 })}
-    ${drawIconCard(intApi.x, intApi.y, intApi.w, intApi.h, "lock", "Internal API (×2)", ["Nội bộ (chặn biên)"], { iconPos: "top", tileSize: 32, iconSize: 18, titleSize: 13 })}
-    ${drawIconCard(transfer.x, transfer.y, transfer.w, transfer.h, "arrow-left-right", "Transfer (×2)", ["Truyền dòng"], { iconPos: "top", tileSize: 32, iconSize: 18, titleSize: 13 })}
-    ${drawIconCard(worker.x, worker.y, worker.w, worker.h, "cpu", "Worker (×2)", ["Xử lý nền"], { iconPos: "top", tileSize: 32, iconSize: 18, titleSize: 13 })}
+    ${drawIconCard(web.x, web.y, web.w, web.h, "monitor", "Web (×2)", ["Giao diện tĩnh"], { tileSize: 32, iconSize: 18, titleSize: 13 })}
+    ${drawIconCard(api.x, api.y, api.w, api.h, "server", "Public API (×2)", ["Điều khiển công khai"], { tileSize: 32, iconSize: 18, titleSize: 13 })}
+    ${drawIconCard(transfer.x, transfer.y, transfer.w, transfer.h, "arrow-left-right", "Transfer (×2)", ["Truyền dòng (RF = 2)"], { tileSize: 32, iconSize: 18, titleSize: 13 })}
 
-    ${drawIconCard(rtr1.x, rtr1.y, rtr1.w, rtr1.h, "network", "DB Router 1 (HAProxy)", ["Định tuyến Primary"])}
-    ${drawIconCard(rtr2.x, rtr2.y, rtr2.w, rtr2.h, "network", "DB Router 2 (HAProxy)", ["Dự phòng & ngắt phiên cũ"])}
+    ${drawIconCard(intApi.x, intApi.y, intApi.w, intApi.h, "lock", "Internal API (×2)", ["Private • điều phối nội bộ"], { tileSize: 32, iconSize: 18, titleSize: 12.6 })}
+    ${drawIconCard(worker.x, worker.y, worker.w, worker.h, "cpu", "Worker (×2)", ["Xử lý nền & tự sửa"], { tileSize: 32, iconSize: 18, titleSize: 13 })}
+
+    ${drawIconCard(rtr1.x, rtr1.y, rtr1.w, rtr1.h, "network", "DB Router 1 (HAProxy)", ["Định tuyến Primary"], { tileSize: 30, iconSize: 17, titleSize: 12.6, bodySize: 11.2 })}
+    ${drawIconCard(rtr2.x, rtr2.y, rtr2.w, rtr2.h, "network", "DB Router 2 (HAProxy)", ["Dự phòng & ngắt phiên cũ"], { tileSize: 30, iconSize: 17, titleSize: 12.6, bodySize: 11.2 })}
 
     ${drawIconCard(p1.x, p1.y, p1.w, p1.h, "database", "patroni-1 (Miền A)", ["PostgreSQL + etcd", "Sync Standby (lag = 0)"], { iconPos: "top", tileSize: 30, iconSize: 17, titleSize: 12.8, bodySize: 11.4 })}
     ${drawIconCard(p2.x, p2.y, p2.w, p2.h, "database", "patroni-2 (Miền B)", ["PostgreSQL + etcd", "Primary (mẫu) • Đọc/Ghi"], { iconPos: "top", tileSize: 30, iconSize: 17, titleSize: 12.8, bodySize: 11.4 })}
