@@ -1,0 +1,27 @@
+{
+  "school": "HỌC VIỆN CÔNG NGHỆ BƯU CHÍNH VIỄN THÔNG",
+  "faculty": "VIỆN KHOA HỌC KỸ THUẬT BƯU ĐIỆN",
+  "docType": "BÁO CÁO SẢN PHẨM",
+  "courseTitleLines": [
+    "CÁC HỆ THỐNG PHÂN TÁN"
+  ],
+  "topicTitle": "ĐỀ TÀI:\nPHÂN TÍCH, THIẾT KẾ VÀ XÂY DỰNG HỆ THỐNG\nLƯU TRỮ TỆP PHÂN TÁN",
+  "lecturerLabel": "Giảng viên hướng dẫn:",
+  "lecturer": "TS. Nguyễn Khánh Tùng",
+  "courseCodeLabel": "Lớp học phần:",
+  "courseCode": "INT1405-20261-01",
+  "groupLabel": "Nhóm thực hiện:",
+  "group": "",
+  "membersLabel": "Sinh viên thực hiện:",
+  "members": [
+    "Phạm Xuân Kỳ – B23DCCC092",
+    "Phạm Nhật Khánh – B23DCCC088",
+    "Nguyễn Đức Thành – B23DCCC152"
+  ],
+  "locationYear": "Hà Nội – 2026",
+  "tocTitle": "MỤC LỤC",
+  "showCoverBorder": true,
+  "coverBorder": "cover_border.png",
+  "primaryLogo": "logo_ptit.png",
+  "facultyLogo": "logo_ript.png"
+}
