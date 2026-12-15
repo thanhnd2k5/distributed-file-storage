@@ -538,16 +538,24 @@ class OriginNode:
         """W = 2: every chunk must already be on at least 2 of the 3 origin nodes."""
         counts = {digest: int(self.blobs.has(digest)) for digest in hashes}
         self._pin(hashes)
-        request = pb.HasChunksRequest(hashes=hashes)
-        others = [node for node in self.spec.origin_ids() if node != self.id]
-        replies = await asyncio.gather(
-            *(self._quiet_call(node, "Origin/HasChunks", request) for node in others)
-        )
-        for reply in replies:
-            if reply is None:
-                continue
-            for digest, present in zip(hashes, reply.present):
-                counts[digest] += int(present)
+        silent = [node for node in self.spec.origin_ids() if node != self.id]
+        # A busy origin can miss one timeout: ask the silent ones again (each node counts once)
+        # before refusing a manifest the publisher already placed on W nodes.
+        for _ in range(3):
+            short = [digest for digest, count in counts.items() if count < 2]
+            if not short or not silent:
+                break
+            request = pb.HasChunksRequest(hashes=short)
+            replies = await asyncio.gather(*(
+                self._quiet_call(node, "Origin/HasChunks", request, self.timing.rpc_timeout * 2)
+                for node in silent
+            ))
+            for node, reply in zip(list(silent), replies):
+                if reply is None:
+                    continue
+                silent.remove(node)
+                for digest, present in zip(short, reply.present):
+                    counts[digest] += int(present)
         short = [digest for digest, count in counts.items() if count < 2]
         if short:
             raise ValueError(f"{len(short)} chunks are on fewer than 2 origin nodes")

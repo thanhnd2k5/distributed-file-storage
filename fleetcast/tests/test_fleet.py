@@ -337,3 +337,42 @@ def test_rollback_publishes_a_new_version_with_old_files(run):
         assert report.ok(), report.text()  # I1 has no rollback exception any more
 
     run(scenario(), timeout=90)
+
+
+def test_a_resent_approval_is_applied_once(run):
+    """A client that times out resends the same signed approve; both sends must succeed."""
+    async def scenario():
+        cluster = await SimCluster(small_spec()).start()
+        await cluster.wait_leader()
+        package = cluster.demo_package(1, WEIGHTS)
+        await cluster.publish(package)  # uploaded, not approved
+        signed = cluster.operator.sign("approve", {"version": 1, "baseline": 0, "reason": "resent"})
+        leader = cluster.leader()
+        first, second = await asyncio.gather(leader._operator(signed), leader._operator(signed))
+        assert first[1].get("state") == second[1].get("state")
+        assert leader.state.lifecycle(1) in ("approved", "committing", "current")
+        await cluster.stop()
+
+    run(scenario())
+
+
+def test_manifest_check_asks_a_silent_origin_again(run):
+    """W = 2 check: one missed HasChunks reply must not refuse a fully placed manifest."""
+    async def scenario():
+        cluster = await SimCluster(small_spec()).start()
+        await cluster.wait_leader()
+        leader = cluster.leader()
+        real, missed = leader._quiet_call, set()
+
+        async def flaky(dst, method, request, timeout=None):
+            if method == "Origin/HasChunks" and dst not in missed:
+                missed.add(dst)  # every other origin misses its first answer
+                return None
+            return await real(dst, method, request, timeout)
+
+        leader._quiet_call = flaky
+        result = await cluster.publish(cluster.demo_package(1, WEIGHTS), approve=True)
+        assert result.version == 1 and missed
+        await cluster.stop()
+
+    run(scenario())

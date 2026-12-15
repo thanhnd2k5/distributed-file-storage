@@ -351,12 +351,14 @@ async def e3(out: Path, quick: bool) -> dict[str, Any]:
     charts.line_chart(
         out / "e3_delta.svg",
         "E3 · Byte phải tải khi v2 chỉ khác v1 vài khối",
-        f"12 máy · gói {size // MIB} MiB = {total_chunks} khối 64 KiB · v2 đổi thêm prompt.txt",
+        f"Dữ liệu mô phỏng · 12 máy · gói {size // MIB} MiB = {total_chunks} khối 64 KiB · "
+        "k = 0: v2 đã đổi 2 lớp, lời nhắc, bộ đề · thêm k khối trọng số"
+        + (" · đo được trùng khít lý thuyết"
+           if all(r["measured_per_machine"] == r["expected_per_machine"] for r in rows) else ""),
         "số khối trọng số bị đổi", "MiB mỗi máy tải",
         {
             "Đo được": [(r["changed_chunks"], r["measured_per_machine"] / MIB) for r in rows],
-            "Lý thuyết (khối mới × kích thước)": [(r["changed_chunks"], r["expected_per_machine"] / MIB)
-                                                  for r in rows],
+            "Lý thuyết": [(r["changed_chunks"], r["expected_per_machine"] / MIB) for r in rows],
         },
         references=[("cả gói", rows[0]["package_bytes"] / MIB)],
         fmt=lambda v: f"{v:.2g}",
@@ -572,7 +574,7 @@ async def e5(out: Path, quick: bool) -> dict[str, Any]:
     charts.line_chart(
         out / "e5_switch.svg",
         "E5 · Phiên bản trả lời qua từng cổng khi đổi v1 → v2",
-        f"{len(replies)} câu hỏi liên tục · leader Raft bị giết giữa 2PC · "
+        f"Dữ liệu mô phỏng · {len(replies)} câu hỏi liên tục · leader Raft bị giết giữa 2PC · "
         f"{backward_global} câu trả lời lùi bản",
         "giây từ lúc phát v2", "phiên bản trả lời",
         {g: [(t, v) for t, gw, v in replies if gw == g] for g in gateways},

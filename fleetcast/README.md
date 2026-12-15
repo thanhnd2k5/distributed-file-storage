@@ -346,4 +346,32 @@ ant auth login   # or set ANTHROPIC_API_KEY
 
 ## Kết quả thí nghiệm
 
-_Điền sau khi chạy `python -m fleetcast experiment all --out runs`._
+**Dữ liệu mô phỏng.** Toàn bộ số dưới đây đo trên SimNetwork trong một tiến trình (Windows 11,
+Python 3.11), với `python -m fleetcast experiment all --out runs`. Bảng đầy đủ và biểu đồ nằm ở
+[docs/results/summary.md](docs/results/summary.md). Docker và mạng thật chưa được đo.
+
+| Thí nghiệm | Kết quả chính |
+|---|---|
+| E1 · byte ra từ kho gốc (n = 12 / 24 / 48) | Tải thẳng gửi n bản. P2P phẳng gửi 5,6 / 10,5 / 20,2 bản. FleetCast luôn gửi 3 bản (1 bản mỗi phòng) và 0 byte khối giữa các phòng; P2P phẳng có 4,4 / 9,3 / 18,9 bản đi giữa phòng |
+| E2 · thời gian cả đội xong (30 máy, gói 8 MiB) | p50: tải thẳng 49,6 s, P2P phẳng 11,6 s, FleetCast 10,1 s. Khi mỗi phòng chỉ gửi ra 5 MiB/s: P2P phẳng 12,4 s, FleetCast 10,3 s |
+| E3 · v2 chỉ khác vài khối | Byte đo được bằng đúng byte tính trước ở mọi k (0 → 64 khối đổi) |
+| E4 · lỗi giữa lúc phát | 6 trường hợp (không lỗi; giết leader Raft; giết trưởng nhóm; cắt đôi nhóm; cô lập trưởng nhóm; chặn giám khảo 3 s) đều giữ đủ I1–I6. Phát xong sau 3,2–4,7 s, hồi phục sau 0,3–0,9 s |
+| E5 · đổi v1 → v2 qua cổng, giết leader giữa 2PC | 359 câu trả lời: 0 lùi bản, 0 câu v2 trước khi chốt. Leader mới (nhiệm kỳ 2) chốt giao dịch |
+| E6 · thu hồi v3 | Giám khảo đánh trượt v3 ở cổng bắt buộc. 0 câu trả lời v3 tới người dùng. Cờ thu hồi có sau 1,9 s. C2 tắt máy lúc đó, khi bật lại xoá 18 khối chỉ v3 dùng trong 0,03 s |
+| E7 · 5 lỗi cài sẵn | Cả 5 bị bộ kiểm tra bắt (I1, I2, I3, I5, I6). Khi tắt lỗi, cả 5 lần chạy đều sạch |
+| E8 · một máy bỗng chậm (12 máy) | Cả nhóm xong sau: ngẫu nhiên 20 s, ít tải nhất 13,5 s, trọng số cố định 13,4 s, bandit 13,1 s |
+| E9 · giám khảo `rules` trên 20 bản có nhãn | Đúng 19/20: 0 bản hỏng lọt, 1 bản tốt bị đánh trượt oan (bản viết số bằng chữ) |
+
+Đọc số cho đúng:
+
+- Ưu thế của FleetCast so với P2P phẳng nằm ở **byte**: kho gốc chỉ gửi 3 bản, và không có khối nào
+  đi giữa các phòng. Về **thời gian**, FleetCast chỉ nhanh hơn P2P phẳng khoảng 13–17 %.
+- Cả hai cách P2P đều chậm hơn nhiều so với cận dưới lý thuyết (1,5 s và 2,4 s ở E2). Phần chênh
+  chủ yếu đến từ chi phí của trình mô phỏng (một vòng sự kiện Python chạy 30 máy), không phải
+  từ băng thông.
+- `max_s_spec_scale` trong bảng đầy đủ quy đổi thời gian mô phỏng sang cấu hình đề (1 s mô phỏng
+  ≈ 32 s). Đó là phép quy đổi, không phải số đo trên máy thật.
+- E9 chỉ đo giám khảo `rules` offline. Giám khảo Claude chưa được đo (xem mục trên).
+- Có một lần chạy E1 bị `REJECTED` ở P2P phẳng với n = 48. Nguyên nhân: một node kho gốc đang bận
+  nên trả lời `HasChunks` trễ, và leader từ chối ngay. Đã sửa bằng cách hỏi lại node im lặng (test
+  `test_manifest_check_asks_a_silent_origin_again`). Số E1 ở trên lấy từ lần chạy lại.

@@ -133,7 +133,7 @@ chữ ký`, nên lệnh gửi lại hai lần chỉ được áp dụng một l�
 
 | `kind` của tài liệu ký | Việc |
 | --- | --- |
-| `manifest` | Leader hỏi `HasChunks` hai node còn lại; khối nào chưa có trên ít nhất 2/3 node thì từ chối (W = 2). Đủ thì ghi `create_version` |
+| `manifest` | Leader hỏi `HasChunks` hai node còn lại; node nào im thì hỏi lại, tối đa 3 lượt (mỗi node chỉ tính một lần). Khối nào vẫn chưa có trên ít nhất 2/3 node thì từ chối (W = 2). Đủ thì ghi `create_version` |
 | `approve` (`{version, baseline, reason}`) | Duyệt tay. Nếu bản còn ở `uploaded` thì leader ghi `set_trial` trước, sau đó ghi `approve` |
 | `revoke` (`{version, reason}`) | Ghi `revoke`: dựng cờ thu hồi |
 

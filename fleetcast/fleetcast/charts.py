@@ -15,8 +15,9 @@ SERIES = ["#257de0", "#f47230", "#00b894"]  # slots 1-3: validated for every cha
 INK, INK2, GRID, AXIS, SURFACE = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#ffffff"
 FONT = 'font-family="system-ui,-apple-system,Segoe UI,sans-serif"'
 
-W, H = 720, 380
-L, R, T, B = 72, 140, 56, 56
+W, H = 720, 410
+L, R, T, B = 72, 140, 92, 72  # T: title + two subtitle lines + y-axis unit; B: two-line labels
+SUBTITLE_CHARS = 100  # ~6.3 px a character at 12 px: wrap before the right edge
 
 
 def _nice(maximum: float) -> float:
@@ -29,6 +30,32 @@ def _nice(maximum: float) -> float:
     return step * 10
 
 
+def _wrap(text: str, limit: int) -> list[str]:
+    """Split at " · " (or spaces) into lines of at most ``limit`` characters."""
+    sep = " · " if " · " in text else " "
+    lines: list[str] = []
+    line = ""
+    for part in text.split(sep):
+        candidate = f"{line}{sep}{part}" if line else part
+        if line and len(candidate) > limit:
+            lines.append(line)
+            line = part
+        else:
+            line = candidate
+    return [*lines, line]
+
+
+def _ticks(lo: float, hi: float) -> list[float]:
+    """About five round tick values covering [lo, hi]."""
+    step = _nice(hi - lo) if hi > lo else 1.0
+    first = step * int(lo / step + (0.999 if lo > 0 else 0))
+    values, value = [], first
+    while value <= hi + 1e-9:
+        values.append(round(value, 9))
+        value += step
+    return values
+
+
 def _frame(title: str, subtitle: str, x_label: str, y_label: str, y_max: float,
            fmt=lambda v: f"{v:g}") -> tuple[list[str], float]:
     tick = _nice(y_max) if y_max > 0 else 1
@@ -38,8 +65,13 @@ def _frame(title: str, subtitle: str, x_label: str, y_label: str, y_max: float,
         f'{FONT} role="img" aria-label="{escape(title)}">',
         f'<rect width="{W}" height="{H}" fill="{SURFACE}"/>',
         f'<text x="{L}" y="24" font-size="15" font-weight="600" fill="{INK}">{escape(title)}</text>',
-        f'<text x="{L}" y="42" font-size="12" fill="{INK2}">{escape(subtitle)}</text>',
     ]
+    sub = _wrap(subtitle, SUBTITLE_CHARS)
+    if len(sub) > 2:  # keep the layout: a third line joins the second (rarely needed)
+        sub = [sub[0], " · ".join(sub[1:])]
+    for k, line in enumerate(sub):
+        parts.append(f'<text x="{L}" y="{42 + 15 * k}" font-size="12" fill="{INK2}">'
+                     f'{escape(line)}</text>')
     value = 0.0
     while value <= top + 1e-9:
         y = H - B - (value / top) * (H - T - B)
@@ -48,7 +80,7 @@ def _frame(title: str, subtitle: str, x_label: str, y_label: str, y_max: float,
                      f'text-anchor="end" style="font-variant-numeric:tabular-nums">{fmt(value)}</text>')
         value += tick
     parts.append(f'<line x1="{L}" x2="{W - R}" y1="{H - B}" y2="{H - B}" stroke="{AXIS}"/>')
-    parts.append(f'<text x="{W - R}" y="{H - B + 36}" font-size="11" fill="{INK2}" '
+    parts.append(f'<text x="{W - R}" y="{H - B + 52}" font-size="11" fill="{INK2}" '
                  f'text-anchor="end">{escape(x_label)}</text>')
     parts.append(f'<text x="{L}" y="{T - 8}" font-size="11" fill="{INK2}">{escape(y_label)}</text>')
     return parts, top
@@ -59,9 +91,9 @@ def _legend(parts: list[str], names: list[str], colors: list[str]) -> None:
         return  # one series: the title names it
     x = L
     for index, name in enumerate(names):
-        parts.append(f'<rect x="{x}" y="{H - B + 24}" width="10" height="10" rx="2" '
+        parts.append(f'<rect x="{x}" y="{H - B + 40}" width="10" height="10" rx="2" '
                      f'fill="{colors[index]}"/>')
-        parts.append(f'<text x="{x + 14}" y="{H - B + 33}" font-size="11" fill="{INK2}">'
+        parts.append(f'<text x="{x + 14}" y="{H - B + 49}" font-size="11" fill="{INK2}">'
                      f'{escape(name)}</text>')
         x += 24 + 7 * len(name)
 
@@ -89,7 +121,7 @@ def line_chart(path: str | Path, title: str, subtitle: str, x_label: str, y_labe
         return H - B - y / top * plot_h
 
     data_xs = sorted({x for name in names for x, _ in series[name]})
-    ticks = data_xs if len(data_xs) <= 8 else [x_min + x_span * k / 5 for k in range(6)]
+    ticks = data_xs if len(data_xs) <= 8 else [v for v in _ticks(x_min, x_max) if v >= x_min]
     for value in ticks:
         parts.append(f'<text x="{px(value):.1f}" y="{H - B + 16}" font-size="11" fill="{INK2}" '
                      f'text-anchor="middle" style="font-variant-numeric:tabular-nums">'
@@ -98,15 +130,15 @@ def line_chart(path: str | Path, title: str, subtitle: str, x_label: str, y_labe
         parts.append(f'<line x1="{px(value):.1f}" x2="{px(value):.1f}" y1="{T}" y2="{H - B}" '
                      f'stroke="{INK2}" stroke-dasharray="4 4"/>')
         right = px(value) > L + plot_w * 0.7  # near the right edge: put the label on the left
-        parts.append(f'<text x="{px(value) + (-4 if right else 4):.1f}" y="{T + 10 + 13 * k}" '
-                     f'font-size="11" fill="{INK2}" text-anchor="{"end" if right else "start"}">'
+        parts.append(f'<text x="{px(value) + (-4 if right else 4):.1f}" y="{H - B - 8 - 13 * k}" '
+                     f'font-size="11" fill="{INK2}" text-anchor="{"end" if right else "start"}" '
+                     f'stroke="{SURFACE}" stroke-width="3" paint-order="stroke">'
                      f'{escape(label)}</text>')
+    ends = []
     for label, value in references or []:
         parts.append(f'<line x1="{L}" x2="{W - R}" y1="{py(value):.1f}" y2="{py(value):.1f}" '
                      f'stroke="{INK2}" stroke-dasharray="4 4"/>')
-        parts.append(f'<text x="{W - R + 6}" y="{py(value) + 4:.1f}" font-size="11" fill="{INK2}">'
-                     f'{escape(label)}</text>')
-    ends = []
+        ends.append([py(value) + 4, W - R + 6, label, INK2, None])
     for index, name in enumerate(names):
         points = sorted(series[name])
         if not points:
@@ -123,12 +155,16 @@ def line_chart(path: str | Path, title: str, subtitle: str, x_label: str, y_labe
                 parts.append(f'<circle cx="{px(x):.1f}" cy="{py(y):.1f}" r="4" '
                              f'fill="{colors[index]}" stroke="{SURFACE}" stroke-width="2"/>')
         last_x, last_y = points[-1]
-        ends.append([py(last_y) + 4, px(last_x) + 8, name])
-    ends.sort()
-    for k in range(1, len(ends)):  # keep end labels at least 13px apart
+        same = next((e for e in ends if e[3] == INK and e[4] == (last_x, last_y)), None)
+        if same:
+            same[2] = f"{same[2]} = {name}"
+            continue
+        ends.append([py(last_y) + 4, px(last_x) + 8, name, INK, (last_x, last_y)])
+    ends.sort(key=lambda e: e[0])
+    for k in range(1, len(ends)):  # keep right-hand labels at least 13px apart
         ends[k][0] = max(ends[k][0], ends[k - 1][0] + 13)
-    for y, x, name in ends:
-        parts.append(f'<text x="{min(x, W - R + 8):.1f}" y="{y:.1f}" font-size="11" fill="{INK}">'
+    for y, x, name, ink, _ in ends:
+        parts.append(f'<text x="{min(x, W - R + 8):.1f}" y="{y:.1f}" font-size="11" fill="{ink}">'
                      f'{escape(name)}</text>')
     _legend(parts, names, colors)
     parts.append("</svg>")
@@ -161,8 +197,10 @@ def bar_chart(path: str | Path, title: str, subtitle: str, y_label: str,
             )
             parts.append(f'<text x="{x + bar_w / 2:.1f}" y="{y - 5:.1f}" font-size="10" '
                          f'fill="{INK}" text-anchor="middle">{fmt(value)}</text>')
-        parts.append(f'<text x="{L + g * group_w + group_w / 2:.1f}" y="{H - B + 16}" font-size="11" '
-                     f'fill="{INK2}" text-anchor="middle">{escape(group)}</text>')
+        lines = _wrap(group, max(6, int(group_w / 6.5)))[:2]  # category names wrap to 2 lines
+        for k, line in enumerate(lines):
+            parts.append(f'<text x="{L + g * group_w + group_w / 2:.1f}" y="{H - B + 16 + 13 * k}" '
+                         f'font-size="11" fill="{INK2}" text-anchor="middle">{escape(line)}</text>')
     _legend(parts, names, colors)
     parts.append("</svg>")
     Path(path).write_text("\n".join(parts), encoding="utf-8")
