@@ -17,28 +17,35 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from fleetcast import scenarios
 from fleetcast.checker import NAMES, check
 from fleetcast.cluster import SimCluster
 from fleetcast.config import BUG_NAMES, MIB, Bugs, ClusterSpec, demo_spec
 from fleetcast.dashboard.scenes import BUG_LABELS, DEFAULT_BUG, SCENES, stall
+from fleetcast.dashboard.trace import SceneTrace
+from fleetcast.dashboard.uploads import Uploads
 from fleetcast.net.base import NetError, RemoteError, pb
 from fleetcast.origin_client import OriginUnavailable
-from fleetcast.peer import ORIGIN
+from fleetcast.peer import ORIGIN, PUSH
 
 STATIC = Path(__file__).parent / "static"
 FRAME_INTERVAL = 0.2
 SAMPLE_INTERVAL = 0.5
 CHECK_INTERVAL = 2.0
+# Scene pace: factor on the machines' simulated upload rate while a scene runs ("slow": 4x
+# slower, so an audience can follow chunks spreading through the rooms). See SimBackend.set_pace.
+PACES = {"normal": 1.0, "slow": 0.25}
 # Raft commands after which older end-of-run snapshots are stale (current or revocations change).
 VERSION_CHANGES = {"tpc_decide", "verdict", "revoke"}
 NOISY = {
@@ -46,8 +53,19 @@ NOISY = {
     "have_flush", "heartbeat", "raft_append", "pair_collected", "tpc_vote", "tpc_broadcast",
     "gateway_view", "tpc_done",
 }
-SIM_JUDGES = ("rules", "sim")  # the dashboard never switches a sim fleet to the paid Claude judge
+SIM_JUDGES = ("rules", "sim")
 LIVE_JUDGES = ("rules", "claude")
+
+
+def sim_judges() -> tuple[str, ...]:
+    """Judges a sim fleet can switch to. The paid Claude judge is offered only when the operator
+    started the dashboard with a key (ANTHROPIC_API_KEY or ANTHROPIC_API_KEY_FILE): each judged
+    version then costs two Claude calls, and nothing calls Claude until someone picks it."""
+    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY_FILE"):
+        return (*SIM_JUDGES, "claude")
+    return SIM_JUDGES
+
+
 LIVE_ONLY_HINT = "live mode: use `docker compose stop <service>` / `docker compose start <service>`"
 OPERATOR_HINT = ("live mode: operator commands are signed with the operator key on the CLI: "
                  "`fleetcast admin|rollback --operator-key …`")
@@ -123,6 +141,12 @@ def _manifest_body(signed: Any) -> dict[str, Any] | None:
     return signed if isinstance(signed, dict) and "chunks" in signed else None
 
 
+def _kind_of(signed: Any) -> str:
+    """The package kind a (signed) manifest names; ``model`` for manifests without one."""
+    body = _manifest_body(signed) if signed is not None else None
+    return str((body or {}).get("package_kind") or "model")
+
+
 def raft_block(view: dict[str, Any], leader: str | None, term: int) -> dict[str, Any]:
     """The Raft part of a frame, from a state summary (``FleetState.summary()`` shape)."""
     infos = view.get("versions") or {}
@@ -131,7 +155,8 @@ def raft_block(view: dict[str, Any], leader: str | None, term: int) -> dict[str,
     for key, state in lifecycle.items():
         info = infos.get(key) or {}
         versions.append({"version": int(key), "label": info.get("label", f"v{key}"), "state": state,
-                         "state_index": info.get("state_index"), "index": info.get("index")})
+                         "state_index": info.get("state_index"), "index": info.get("index"),
+                         "kind": info.get("kind") or _kind_of(info.get("manifest"))})
     versions.sort(key=lambda v: -v["version"])
     tpc = view.get("tpc") or {}
     txs = [{"txid": txid, "version": tx.get("version"), "state": tx.get("state"),
@@ -173,7 +198,8 @@ def _sim_view(state) -> dict[str, Any]:
         "current_index": state.current_index, "trial": state.trial, "trial_index": state.trial_index,
         "lifecycle": {str(v): info["state"] for v, info in state.versions.items()},
         "versions": {str(v): {"label": info["label"], "index": info["index"],
-                              "state": info["state"], "state_index": info["state_index"]}
+                              "state": info["state"], "state_index": info["state_index"],
+                              "kind": str((state.manifests.get(v) or {}).get("package_kind") or "model")}
                      for v, info in state.versions.items()},
         "deaths": {str(v): d for v, d in state.deaths.items()},
         "approvals": {str(v): a for v, a in state.approvals.items()},
@@ -213,8 +239,11 @@ class Backend:
         self.check_lock = asyncio.Lock()
         self.last_checked_count = -1
         self.scene: dict[str, Any] = {"n": None, "title": "", "status": "idle", "say": "",
-                                      "log": [], "error": "", "result": None}
+                                      "head": "", "log": [], "error": "", "result": None}
         self.scene_task: asyncio.Task | None = None
+        self.uploads = Uploads(sim=self.mode == "sim")
+        self.trace = SceneTrace()  # the running or last scene, for the Demo trace (GET /api/trace)
+        self.pace = "normal"
         self._reset_metrics()
 
     # --------------------------------------------------------- metrics --
@@ -226,8 +255,13 @@ class Backend:
         self.series: deque[list[float]] = deque(maxlen=240)
         self.strip: deque[dict[str, Any]] = deque(maxlen=40)
         self.strip_all: deque[dict[str, Any]] = deque(maxlen=40)
+        # Chunk transfers for the map animation. ``seq`` keeps counting across resets, so a
+        # client that remembers the last seq it drew never replays or skips a transfer.
+        self.flows: deque[dict[str, Any]] = deque(maxlen=400)
+        self.flow_seq = getattr(self, "flow_seq", 0)
         self.raft_seen: set[int] = set()
         self.manifests: dict[int, dict[str, Any]] = {}
+        self.chunk_version: dict[str, int] = {}  # chunk -> the version that introduced it
         self.last_progress: dict[str, dict[str, Any]] = {}
         self.last_log: dict[str, float] = {}
         self.series_t0 = self.now()
@@ -245,6 +279,7 @@ class Backend:
         ev = event.get("ev")
         node = event.get("node", "?")
         self.last_log[node] = event.get("ts", 0)
+        self.trace.on_event(event)  # no-op unless a scene is running
         if ev == "chunk_stored" and event.get("ok", True):
             size = int(event.get("bytes", 0))
             source = event.get("source")
@@ -255,6 +290,11 @@ class Backend:
                 self.upload_bytes += size  # the release upload into the origin (W = 2)
             else:
                 self.p2p_bytes += size
+            kind = {ORIGIN: "origin", "publisher": "upload", PUSH: "push"}.get(source, "peer")
+            self.flow_seq += 1
+            self.flows.append({"seq": self.flow_seq, "t": self.now(), "src": source, "dst": node,
+                               "bytes": size, "kind": kind,
+                               "version": self.version_of(event.get("hash", ""))})
         elif ev == "peer_state":
             self.last_progress[node] = event
         line = {"t": round((event.get("ts", self.epoch0) - self.epoch0) / 1000, 2),
@@ -275,6 +315,14 @@ class Backend:
         cross = self.cross_room_bytes() or 0
         self.series.append([round(self.now() - self.series_t0, 2), round(self.origin_bytes / MIB, 3),
                             round(self.p2p_bytes / MIB, 3), round(cross / MIB, 3)])
+
+    def version_of(self, digest: str) -> int | None:
+        """The version that introduced a chunk (None until its manifest is known)."""
+        if digest not in self.chunk_version and self.manifests:
+            for version in sorted(self.manifests):
+                for chunk in self.manifests[version].get("chunks", []):
+                    self.chunk_version.setdefault(chunk, version)
+        return self.chunk_version.get(digest)
 
     def copies(self) -> list[dict[str, Any]]:
         first: dict[str, int] = {}
@@ -372,11 +420,14 @@ class Backend:
             "invariants": self.invariants,
             "events": list(self.strip),
             "events_all": list(self.strip_all),
+            "flows": list(self.flows)[-200:],
             "scene": self.scene,
+            "trace": self.trace.head(),
             "scenes": {str(n): title for n, (title, _) in SCENES.items()},
             "bug_names": list(BUG_NAMES),
             "bug_labels": {name: BUG_LABELS.get(name, name) for name in BUG_NAMES},
             "bug_default": DEFAULT_BUG,
+            "upload": self.uploads.frame(),
         }
 
     async def start(self) -> None:
@@ -424,6 +475,9 @@ class SimBackend(Backend):
         generation = self.generation
         self.cluster = cluster
         self._reset_metrics()
+        self.trace.new_fleet()
+        if getattr(self, "uploads", None) is not None:
+            self.uploads.last = None  # its version number belonged to the previous fleet
 
         def forward(event: dict[str, Any]) -> None:
             if generation == self.generation:
@@ -466,6 +520,51 @@ class SimBackend(Backend):
             return self.origin_rate
         return self.peer_rate if self.cluster.spec.group_of(node_id) else 0.0
 
+    def set_pace(self, pace: str) -> None:
+        """Scale the machines' upload rate for a scene (``PACES``) or set it back to normal.
+
+        Only the machines' links slow down. The origin link stays at its rate because it also
+        carries the state replies the gateways poll for (> 16 KB, so rate-limited in the
+        simulator): 4x slower, those polls alone fill the origin's queue and the gateways never
+        see the new version. Fleets a scene builds meanwhile get the same rate (``default_spec``
+        and ``rates`` read it); a machine's rate set by hand (a "slow" fault) is left alone.
+        """
+        base = getattr(self, "pace_base", None) or self.peer_rate
+        self.pace_base = base
+        old = self.peer_rate
+        self.peer_rate = base * PACES[pace]
+        self.pace = pace
+        spec, net = self.cluster.spec, self.cluster.net
+        for node in spec.peers():
+            limiter = net.limiters.get(node.id)
+            if limiter is not None and limiter.rate == old:
+                limiter.rate = self.peer_rate
+        if spec.peer_rate == old:  # a restarted machine installs the spec's rate
+            spec.peer_rate = self.peer_rate
+
+    def trace_version(self, digest: str) -> int | None:
+        """``version_of`` that also reads a manifest Raft has just committed (no frame needed)."""
+        version = self.version_of(digest)
+        if version is None and self.cluster.origins:
+            state = self.cluster.state()
+            if any(v not in self.manifests for v in state.manifests):
+                for v, manifest in state.manifests.items():
+                    self.manifests.setdefault(v, manifest)
+                version = self.version_of(digest)
+        return version
+
+    def trace_lane(self, node: str) -> str:
+        """Trace lane of a node: "origin", "room:<group>", "gateway", "judge" or "fleet"."""
+        spec = self.cluster.spec
+        if node in spec.origin_ids():
+            return "origin"
+        group = spec.group_of(node)
+        if group:
+            return f"room:{group}"
+        if any(g.id == node for g in spec.gateways):
+            return "gateway"
+        return "judge" if spec.validator is not None and node == spec.validator.id else "fleet"
+
     def _apply_judge(self, cluster: DashCluster) -> None:
         if cluster.validator is not None and self.judge_kind != cluster.judge.kind:
             cluster.validator.use_judge(self.judge_kind)
@@ -505,16 +604,26 @@ class SimBackend(Backend):
         if self.scene_task and not self.scene_task.done():
             raise HTTPException(409, f"scene {self.scene['n']} is still running")
         title, scene = SCENES[n]
+        pace = options.get("pace") or "normal"
+        if not isinstance(pace, str) or pace not in PACES:
+            raise HTTPException(400, f"unknown pace {pace!r}; use one of {', '.join(PACES)}")
         options = {k: v for k, v in options.items() if k in ("bug",) and v}
         if "bug" in options and options["bug"] not in BUG_NAMES:
             raise HTTPException(400, f"unknown bug {options['bug']!r}")
-        self.scene = {"n": n, "title": title, "status": "running", "say": "", "log": [],
+        self.scene = {"n": n, "title": title, "status": "running", "say": "", "head": "", "log": [],
                       "error": "", "result": None, "started": self.now(), "options": options}
         record = self.scene
+        record["pace"] = pace
+        self.trace.start(n, title, pace, now=self.now, version_of=self.trace_version,
+                         lane_of=self.trace_lane)
+        self.set_pace(pace)
 
-        def say(text: str) -> None:
+        def say(text: str, head: str | None = None) -> None:
+            """Narrate a step: ``text`` is the detail, ``head`` a short headline (optional)."""
             record["say"] = text
-            record["log"].append({"t": self.now(), "text": text})
+            record["head"] = head or ""
+            record["log"].append({"t": self.now(), "text": text, "head": head or ""})
+            self.trace.step(record["log"][-1])  # every step (the log keeps the last 14)
             del record["log"][:-14]
 
         async def run() -> None:
@@ -529,6 +638,8 @@ class SimBackend(Backend):
                 record["error"] = f"{type(exc).__name__}: {exc}"
             finally:
                 record["ended"] = self.now()
+                self.trace.stop(record["status"])
+                self.set_pace("normal")  # also after a failure or a cancel
                 if record["status"] != "cancelled":
                     with suppress(Exception):
                         await self.run_check_now()
@@ -602,9 +713,9 @@ class SimBackend(Backend):
             detail = {"blocked": blocked}
         elif name == "judge":
             kind = body.get("kind") or ""
-            if kind not in SIM_JUDGES:
-                raise HTTPException(400, f"sim mode switches between {', '.join(SIM_JUDGES)}; the Claude "
-                                         "judge runs on a deployed validator with ANTHROPIC_API_KEY_FILE")
+            if kind not in sim_judges():
+                raise HTTPException(400, f"sim mode switches between {', '.join(sim_judges())}; start the "
+                                         "dashboard with ANTHROPIC_API_KEY_FILE to offer the Claude judge")
             if cluster.validator is None:
                 raise HTTPException(409, "no validator running")
             self.judge_kind = kind
@@ -753,10 +864,10 @@ class SimBackend(Backend):
         if validator is not None and spec.validator is not None:
             status = validator.status()
             status.update(id=spec.validator.id, alive=cluster.alive(spec.validator.id),
-                          kinds=list(SIM_JUDGES))
+                          kinds=list(sim_judges()))
             frame["validator"] = status
         else:
-            frame["validator"] = {"id": "validator", "alive": False, "kinds": list(SIM_JUDGES)}
+            frame["validator"] = {"id": "validator", "alive": False, "kinds": list(sim_judges())}
         frame["scale"] = self.scale_note(spec)
         return frame
 
@@ -822,6 +933,8 @@ class LiveBackend(Backend):
                 body = _manifest_body(info.get("manifest"))
                 if body is not None:
                     self.manifests.setdefault(int(version), body)
+                cached = self.manifests.get(int(version)) or body or {}
+                info["kind"] = str(cached.get("package_kind") or "model")
         peer_ids = [p.id for p in self.spec.peers()]
         statuses = await asyncio.gather(*(self._call(p, "Peer/Status", pb.Empty()) for p in peer_ids))
         self.peer_replies = dict(zip(peer_ids, statuses))
@@ -1065,9 +1178,16 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
     async def index() -> FileResponse:
         return FileResponse(STATIC / "index.html", media_type="text/html; charset=utf-8")
 
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
     @app.get("/api/state")
     async def state() -> Response:
         return Response(_json(backend_of().frame()), media_type="application/json")
+
+    @app.get("/api/trace")
+    async def trace(since: int = 0) -> Response:
+        """The running or last scene's trace: records with seq > since, plus every span."""
+        return Response(_json(backend_of().trace.page(since)), media_type="application/json")
 
     @app.post("/api/scene/{n}")
     async def scene(n: int, body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
@@ -1084,6 +1204,25 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
             raise HTTPException(400, "empty question")
         return {"question": question, "replies": await backend_of().ask(question)}
 
+    @app.get("/api/upload")
+    async def upload_status() -> dict[str, Any]:
+        return backend_of().uploads.status()
+
+    @app.put("/api/upload/files/{name}")
+    async def upload_file(name: str, request: Request) -> dict[str, Any]:
+        """Stage one file: the raw request body is its content (no multipart)."""
+        return await backend_of().uploads.put(name, request)
+
+    @app.delete("/api/upload")
+    async def upload_clear() -> dict[str, Any]:
+        return backend_of().uploads.clear()
+
+    @app.post("/api/upload/publish")
+    async def upload_publish(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        """Build a package from the staged files and publish it as the next version (sim)."""
+        backend = backend_of()
+        return await backend.uploads.publish(backend, body or {})
+
     @app.post("/api/reset")
     async def reset(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
         backend = backend_of()
@@ -1091,7 +1230,7 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
             raise HTTPException(400, "reset is a sim-mode action; " + LIVE_ONLY_HINT)
         names = [n for n in (body or {}).get("bugs", []) if n in BUG_NAMES]
         await backend.cancel_scene()
-        backend.scene = {"n": None, "title": "", "status": "idle", "say": "", "log": [],
+        backend.scene = {"n": None, "title": "", "status": "idle", "say": "", "head": "", "log": [],
                          "error": "", "result": None}
         await backend.reset(Bugs.of(*names) if names else Bugs())
         return {"ok": True, "bugs": names}

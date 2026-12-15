@@ -242,6 +242,10 @@ class Grade:
     judge: str
     decided_by: str  # hard_checks | judge
     results: list[CaseResult]
+    kind: str = "model"  # the package kind graded (model | container | images | files)
+    # The dashboard's checklist: [{id, title, pass (None = not graded), why, by}]
+    checks: list[dict] = field(default_factory=list)
+    baseline: int = 0  # review kinds: the current version the diff was made against
 
     def failed(self, limit: int = 20) -> list[dict[str, str]]:
         return [{"id": r.id, "why": r.why} for r in self.results if not r.passed][:limit]

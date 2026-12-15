@@ -1,7 +1,18 @@
 # FleetCast
 
-FleetCast phát một file lớn có phiên bản tới cả đội máy chủ theo kiểu ngang hàng. Trong demo, file
-đó là một mô hình AI: trọng số, lời nhắc, bảng giá và bộ câu hỏi chấm.
+FleetCast phát hành phiên bản mới của một **mô hình AI** tới cả đội máy chủ suy luận. Một gói
+phiên bản gồm trọng số, lời nhắc, bảng giá và bộ câu hỏi chấm. Bài toán có bốn yêu cầu:
+
+1. **Tiết kiệm băng thông.** Kho gốc chỉ gửi khoảng 1 bản cho mỗi phòng máy; máy trong phòng chia
+   khối cho nhau (P2P).
+2. **Thử trước khi phát.** Bản mới chạy ở một phòng thử. Giám khảo AI (Claude) hỏi 20 câu cố định
+   và chấm trước khi bản đó được lên cả đội.
+3. **Đổi đồng loạt.** Cả đội chuyển cùng lúc qua rào sẵn sàng (2PC); người dùng không bao giờ thấy
+   lẫn phiên bản.
+4. **Thu hồi được.** Bản hỏng bị cờ thu hồi xoá khỏi mọi máy, kể cả máy đang tắt lúc đó.
+
+Lõi phân phối không phụ thuộc nội dung gói, nên cũng chạy được với file lớn bất kỳ. Khi đó khâu
+chấm bằng AI được thay bằng duyệt tay (`publish --approve`).
 
 Đây là dự án môn Các hệ thống phân tán (van Steen & Tanenbaum, *Distributed Systems* bản 4).
 Toàn bộ nằm trong thư mục này, tách khỏi DFS V1 của repo. Raft, hàng rào 2PC, chia khối và bandit
@@ -126,18 +137,44 @@ python -m fleetcast dashboard --mode sim                     # http://127.0.0.1:
 - Giám khảo mặc định của `SimCluster` là `sim` (tên `sim-remote`): một giám khảo ở xa được giả lập
   bằng bộ luật, nên không cần mạng hay khóa API, mà nút "chặn mạng giám khảo" vẫn có tác dụng.
 
-**Đã chạy** (Python 3.11, Windows, simulator và gRPC trên 127.0.0.1):
+**Dashboard.** Thanh bên trái có các tab Tổng quan, Demo, Phát hành, Tải lên, Bất biến, Sự cố,
+Băng thông, Nhật ký. Trang tĩnh (ES module thuần, không CDN, không bước build) nằm trong
+`fleetcast/dashboard/static/`.
+
+- **Demo**: chọn cảnh 1–9, chọn tốc độ rồi bấm Chạy.
+  - "Chậm" giảm tốc độ tải của các máy 4 lần (cảnh 1: 8 s → 26 s).
+  - Bản đồ vẽ từng khối bay theo màu phiên bản, sóng chuyển phiên bản khi chốt, và sóng đỏ khi thu
+    hồi. Cột "Các bước" luôn hiện tiêu đề ngắn của từng bước.
+  - Dưới bản đồ, tab "Dấu vết" là biểu đồ thời gian. Mỗi phần có một làn riêng:
+
+    | Làn | Hiện gì |
+    | --- | --- |
+    | Raft | mốc #chỉ số |
+    | Kho gốc | lượt gửi khối |
+    | Từng phòng | một thanh cho mỗi máy |
+    | Giám khảo | từ lúc chấm tới phán quyết |
+    | Rào 2PC | từ lúc mở rào tới lúc chốt |
+    | Gateway | các lượt trả lời |
+
+    Bấm vào một thanh để xem sự kiện thật của nó và làm nổi các máy liên quan. Tab "Nhật ký" là
+    danh sách sự kiện của cảnh.
+  - Hết cảnh có thể "Xem lại" ở 0.25×–2×. Bật "Dừng ở mỗi bước" thì lượt xem lại dừng ở từng bước;
+    bấm → hoặc Space để đi tiếp.
+  - "Trình chiếu" ẩn thanh bên và thanh trên; bấm Esc để thoát.
+  - Nút ✱ trên thanh trên bật hoặc tắt hiệu ứng chuyển động.
+- **Tải lên**: tự tải file của bạn rồi xem giám khảo kiểm (xem
+  [Ba loại gói ngoài mô hình](#ba-loại-gói-ngoài-mô-hình)).
+- Dữ liệu dấu vết của cảnh nằm ở `GET /api/trace?since=<seq>` (`fleetcast/dashboard/trace.py`).
+
+**Đã chạy** (Python 3.11, Windows, simulator và gRPC trên 127.0.0.1), lần cuối 2026-12-16:
 
 | Test | Kết quả |
 | --- | --- |
-| `tests/test_units.py`, `tests/test_sim_net.py` | đạt |
-| `tests/test_judge.py` | 27 test đạt |
-| `tests/test_checker.py` (ma trận 5 lỗi cài sẵn) | đạt |
-| `tests/test_raft.py` | 4/4 đạt, ba lần liên tiếp |
-| `tests/test_fleet.py` | 14 test đạt; hai test sửa sau cùng chạy riêng từng test |
-| `tests/test_grpc_cluster.py` | đạt |
+| `python -m pytest -q tests/` (toàn bộ 89 test) | 88 đạt. Test hỏng: `test_raft.py::test_partitioned_leader_cannot_confirm_reads_or_commit` (phía đa số chưa bầu xong leader trong 15 s lúc máy đang bận chạy dashboard, trình duyệt và agent khác). Chạy lại `tests/test_raft.py`: 4/4 đạt. |
+| `tests/test_dashboard.py` + `tests/test_kinds.py` sau các sửa cuối (cảnh 8/9, tải lên) | 23 đạt |
 
-Chưa chạy: thí nghiệm, Docker, Claude API thật.
+Chưa chạy lại ở lần này: Docker. Claude API thật chỉ chạy trong E9 và một lần tải ảnh qua dashboard
+(xem [Giám khảo](#giám-khảo) và [Ba loại gói ngoài mô hình](#ba-loại-gói-ngoài-mô-hình)).
 
 ## Chạy gRPC thật trên một máy
 
@@ -327,9 +364,10 @@ lỗi.
   nào, đánh trượt oan 1 bản (bản tốt có 5 con số viết bằng chữ).
   - Đây là **cận trên lạc quan**: bộ nhãn và bộ luật do cùng một nhóm viết.
   - Chạy lại: `python -m fleetcast judge-accuracy` hoặc `python -m fleetcast.judge_eval`.
-- **Độ đúng của Claude chưa đo.** Lệnh đo là `python -m fleetcast.judge_eval --judge claude`:
-  2 lượt gọi cho mỗi bản, 40 lượt tất cả, **có tính phí**. Người dùng quyết định trước khi chạy.
-  Claude API chưa từng được gọi thật trong dự án này.
+- **Độ đúng của Claude (đo thật, `python -m fleetcast.judge_eval --judge claude`).** Đúng 20/20 bản
+  có nhãn: 0 bản hỏng lọt, 0 bản tốt bị đánh trượt oan (bộ luật offline: 19/20). 6 bản hỏng bị loại
+  bởi kiểm cứng trước khi tới AI. Bộ nhãn nhỏ và do cùng nhóm viết, nên đây là cận trên lạc quan.
+  Kết quả: [docs/results/e9_claude_judge_accuracy.csv](docs/results/e9_claude_judge_accuracy.csv).
 
 **Đăng nhập Claude API** (chỉ cần khi dùng `claude`). Credentials do SDK `anthropic` tự tìm; khóa
 không bao giờ được ghi vào code, repo hay log:
@@ -338,11 +376,78 @@ không bao giờ được ghi vào code, repo hay log:
 ant auth login   # or set ANTHROPIC_API_KEY
 ```
 
+- Dashboard mô phỏng chỉ hiện lựa chọn giám khảo "Claude · tính phí" khi được chạy với khóa:
+  `ANTHROPIC_API_KEY_FILE=deploy/keys/anthropic_api_key python -m fleetcast dashboard --mode sim`.
+  Mỗi phiên bản được chấm tốn 2 lượt gọi (`claude-haiku-5-5`, khoảng 8 s). Giám khảo Claude được
+  chờ ít nhất 60 s mỗi lượt chấm, dù mô phỏng chạy nhanh; nếu lượt chấm hỏng thì đợi 30 s mới thử lại.
+  Lần đo thật (cảnh 2, v2 đúng): đạt 20/20.
 - Trong Docker, đặt khóa vào file `deploy/keys/anthropic_api_key`; compose đưa nó cho validator
   qua `ANTHROPIC_API_KEY_FILE`.
 - Lưu ý khi dùng Claude Code: nếu Claude Code báo phiên `/login` của chính nó sắp hết hạn hoặc đã
   hết hạn, hãy chạy `/login` trước. Nếu không, Claude Code có thể tự chuyển sang dùng đăng nhập
   `ant auth login` này mà không hỏi.
+
+## Ba loại gói ngoài mô hình
+
+Lõi phân phối (khối, P2P, Raft, 2PC, cờ thu hồi) không đọc nội dung gói. Một file
+`fleetcast.json` ở gốc gói nêu loại: `model` (mặc định khi không có file), `container`, `images`
+hoặc `files`. Validator đọc file đó qua origin rồi chọn cách chấm. Chính sách kiểm nằm trong code
+validator, không nằm trong gói, nên gói xấu không tự nới luật cho mình được. Máy chủ ứng dụng chạy
+gói không phải mô hình chỉ trả lời "`<loại> vN đang chạy`".
+
+Với ba loại mới, validator không hỏi phòng thử. Nó đọc chính các file của gói và của bản hiện
+hành (nếu cùng loại) để so, rồi chấm hai tầng: **kiểm cứng** bằng code (trượt là `fail` luôn,
+không gọi AI), sau đó **giám khảo** chấm một bảng kiểm cố định, mục nào cũng phải đạt. Claude chấm
+hai lần, lần hai đảo thứ tự; một mục chỉ đạt khi cả hai lần đạt.
+
+| Loại | Kiểm cứng (luật, không AI) | Giám khảo chấm |
+| --- | --- | --- |
+| `container`: `image/manifest.json`, `image/config.json`, các lớp | digest từng lớp khớp sha256; config đọc được; linux/amd64; không chạy bằng root; không lộ khóa trong `Env` (`AKIA…`, `sk-…`, `PASSWORD=`, khóa riêng); số lớp và cỡ | thay đổi khớp ghi chú; không có bước build nguy hiểm (`curl \| sh`, `chmod 777`, tắt TLS, `sudo`); không mở cổng hay quyền mà ghi chú không nói; không giấu bí mật (base64, khóa trong lịch sử); không bật debug; có healthcheck hợp lý |
+| `images`: `images/catalog.json` và ảnh PNG/JPEG/WebP | ảnh hợp lệ (PNG giải mã đủ, kiểm CRC; JPEG/WebP kiểm phần đầu), đúng cỡ, không trống, đủ file | từng ảnh có đúng mô tả không (tối đa 8 ảnh mỗi lượt) |
+| `files`: mọi file khác | cỡ, UTF-8/JSON hợp lệ, không lộ khóa | khớp ghi chú, không bí mật, không tắt TLS/xác thực, không bật debug, không có gì hỏng |
+
+**Luật bắt được gì, cái gì chỉ Claude bắt.** Bộ luật `rules` bắt được mẫu rõ: root, khóa trong
+`Env`, `curl | sh`, cổng mới không có trong ghi chú, chuỗi base64 giải ra mật khẩu. Nó không hiểu
+nghĩa: một cờ debug nó không có trong danh sách (`GIN_MODE=debug`) hay ghi chú nói ngược với bản
+build ("gỡ cổng 9090" trong khi bản build mở 9090) đều lọt. Với ảnh, bộ luật **không nhìn được
+ảnh**: một PNG hợp lệ nhưng sai món hàng luôn lọt; chỉ giám khảo xem ảnh (Claude vision) bắt được.
+Giám khảo `sim` của simulator đọc lại được hình vẽ demo (đếm hình, đoán dạng và màu), không đọc
+được ảnh thật.
+
+E9 cho hai loại mới (`python -m fleetcast.judge_eval --kind container|images|all`):
+
+| Bộ nhãn | `rules` | `claude` (Haiku 5.5, đo thật) |
+| --- | --- | --- |
+| container, 12 bản (4 tốt, 8 xấu; 2 bản xấu bị kiểm cứng chặn) | 10/12: lọt `c-debug` và `c-ghi-chu-lech` | 12/12, 20 lần gọi (đo 2 lần, cả hai 12/12). Bắt cả `c-debug` (GIN_MODE=debug) và `c-ghi-chu-lech` (ghi chú nói gỡ 9090, build lại mở) |
+| images, 8 bản (3 tốt, 5 xấu; 1 bản bị kiểm cứng chặn) | 4/8: lọt cả 4 ảnh sai (tráo ảnh, sai màu, sai số lượng, sai hình) | **8/8** ở bản cuối (14 lần gọi): 0 lọt, 0 trượt oan. Các lần trước 6/8, 6/8, 7/8 (xem dưới) |
+
+Bộ nhãn nhỏ và do cùng nhóm viết với bộ luật, nên số của `rules` là cận trên lạc quan.
+
+Claude sai ở đâu (bộ ảnh), và đã sửa thế nào. Lần đo 1 (6/8): `i-dien-dat-khac` bị đánh trượt oan
+vì hai lần chấm không khớp; `i-doi-ten` không có phán quyết vì một lần chấm trả về id mục lạ. Sửa:
+schema ghim id bằng `enum`. Lần đo 2 (6/8): Haiku đánh "không đạt" cho ảnh mà chính lời giải thích
+của nó nói là khớp ("khớp … nhưng cần kiểm tra lại"). Nguyên nhân: structured output viết theo thứ
+tự schema, `pass` đứng trước `why` nên mô hình quyết trước rồi mới nhìn. Sửa: mỗi mục ghi
+`evidence` (thấy gì: hình, số lượng, màu) trước `pass`, và prompt nói rõ không có lựa chọn "cần
+kiểm tra tay". Lần đo 3 (7/8): còn 1 bản tốt bị trượt oan. Sửa: chấm ảnh ở `effort: medium` (các
+loại khác vẫn `low`). Lần đo 4: **8/8**; đo lại container với schema mới: vẫn 12/12. Quy tắc "mục
+chỉ đạt khi cả hai lần chấm đạt" giữ 0 bản xấu lọt ở mọi lần đo. Bảng đầy đủ:
+[container](docs/results/e9_container_claude_judge_accuracy.csv),
+[ảnh, lần cuối](docs/results/e9_images_claude_judge_accuracy.csv),
+[ảnh, lần 3](docs/results/e9_images_claude_judge_accuracy_run3.csv),
+[ảnh, lần 1](docs/results/e9_images_claude_judge_accuracy_run1.csv). Tổng cộng 96 lần gọi Claude
+(Haiku 5.5, vài cent).
+
+**Cảnh demo.** Cảnh 8: ảnh container `shop-api`, v2 tốt lên hiện hành, v3 có `curl | sh` và cổng
+22 bị thu hồi. Cảnh 9: bộ ảnh sản phẩm, v2 thêm 2 sản phẩm, v3 tráo ảnh hai sản phẩm (PNG vẫn
+hợp lệ nên mọi kiểm cứng đều đạt) và bị giám khảo nhìn ảnh đánh trượt.
+
+**Tải lên từ dashboard (chỉ sim).** Gửi từng file bằng `PUT /api/upload/files/{tên}` (thân là byte
+của file; tối đa 32 MB một file, 64 MB một lần), rồi `POST /api/upload/publish` với
+`{notes, descriptions?: {file: mô tả}}`. Một file `docker save` thành gói `container`, toàn ảnh
+thành gói `images` (cần mô tả từng ảnh), còn lại thành gói `files`. Gói thành bản kế tiếp và đi qua
+phòng thử, validator với giám khảo đang chọn. Chi tiết ở [docs/contract.md](docs/contract.md),
+mục 12.
 
 ## Kết quả thí nghiệm
 
@@ -360,7 +465,8 @@ Python 3.11), với `python -m fleetcast experiment all --out runs`. Bảng đ�
 | E6 · thu hồi v3 | Giám khảo đánh trượt v3 ở cổng bắt buộc. 0 câu trả lời v3 tới người dùng. Cờ thu hồi có sau 1,9 s. C2 tắt máy lúc đó, khi bật lại xoá 18 khối chỉ v3 dùng trong 0,03 s |
 | E7 · 5 lỗi cài sẵn | Cả 5 bị bộ kiểm tra bắt (I1, I2, I3, I5, I6). Khi tắt lỗi, cả 5 lần chạy đều sạch |
 | E8 · một máy bỗng chậm (12 máy) | Cả nhóm xong sau: ngẫu nhiên 20 s, ít tải nhất 13,5 s, trọng số cố định 13,4 s, bandit 13,1 s |
-| E9 · giám khảo `rules` trên 20 bản có nhãn | Đúng 19/20: 0 bản hỏng lọt, 1 bản tốt bị đánh trượt oan (bản viết số bằng chữ) |
+| E9 · giám khảo trên 20 bản có nhãn | `rules` đúng 19/20 (1 bản tốt bị đánh trượt oan: bản viết số bằng chữ). `claude` (Haiku 5.5, đo thật) đúng 20/20 |
+| E9 · container (12 bản) và bộ ảnh (8 bản) | Container: `rules` 10/12, `claude` 12/12. Ảnh: `rules` 4/8 (lọt cả 4 ảnh sai), `claude` 8/8 (sau 2 lần sửa prompt/schema, xem trên) |
 
 Đọc số cho đúng:
 
@@ -371,7 +477,7 @@ Python 3.11), với `python -m fleetcast experiment all --out runs`. Bảng đ�
   từ băng thông.
 - `max_s_spec_scale` trong bảng đầy đủ quy đổi thời gian mô phỏng sang cấu hình đề (1 s mô phỏng
   ≈ 32 s). Đó là phép quy đổi, không phải số đo trên máy thật.
-- E9 chỉ đo giám khảo `rules` offline. Giám khảo Claude chưa được đo (xem mục trên).
+- E9 với Claude là số đo thật qua API, các thí nghiệm khác là mô phỏng.
 - Có một lần chạy E1 bị `REJECTED` ở P2P phẳng với n = 48. Nguyên nhân: một node kho gốc đang bận
   nên trả lời `HasChunks` trễ, và leader từ chối ngay. Đã sửa bằng cách hỏi lại node im lặng (test
   `test_manifest_check_asks_a_silent_origin_again`). Số E1 ở trên lấy từ lần chạy lại.

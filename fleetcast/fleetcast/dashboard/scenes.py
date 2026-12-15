@@ -1,7 +1,9 @@
 """The demo scenes, narrated in Vietnamese for the dashboard banner.
 
 Each scene is a coroutine ``scene(stage, say, **options)``: ``stage.cluster`` is
-the running SimCluster and ``say(text)`` updates the narration. A scene checks
+the running SimCluster and ``say(text, head=...)`` updates the narration: ``text``
+is the detail, ``head`` a short headline (at most ~45 characters) for the
+demo, readable at a glance. A scene checks
 its own starting point and, if the fleet is not where the story needs it,
 resets and fast-forwards first, so every scene can be run on its own.
 
@@ -27,12 +29,12 @@ from fleetcast import scenarios
 from fleetcast.checker import FAULT_EVENTS, check
 from fleetcast.cluster import CLIENT
 from fleetcast.config import BUG_NAMES, MIB, Bugs
-from fleetcast.demo_data import QUESTIONS
+from fleetcast.demo_data import QUESTIONS, release_notes
 from fleetcast.net.base import NetError, RemoteError
 from fleetcast.peer import ORIGIN
 from fleetcast.publisher import upload_chunks
 
-Say = Callable[[str], None]
+Say = Callable[..., None]  # say(text, head=None)
 
 DEFAULT_BUG = "ignore_death_cert" if "ignore_death_cert" in BUG_NAMES else BUG_NAMES[0]
 BUG_LABELS = {
@@ -134,12 +136,20 @@ def _clean(stage) -> bool:
     return state is not None and not state.quarantined
 
 
-def _at(stage, current: int, newest: int) -> bool:
+def fleet_kind(cluster) -> str:
+    """The package kind of the fleet's current version (``model`` before any release)."""
+    state = _state(cluster)
+    if state is None or not state.current:
+        return "model"
+    return str((state.manifests.get(state.current) or {}).get("package_kind") or "model")
+
+
+def _at(stage, current: int, newest: int, kind: str = "model") -> bool:
     state = _state(stage.cluster)
     if state is None or not _clean(stage):
         return False
     return (state.current == current and state.latest_version() == newest
-            and not state.in_flight())
+            and not state.in_flight() and fleet_kind(stage.cluster) == kind)
 
 
 def _abort_reason(cluster, index: int) -> str:
@@ -281,7 +291,8 @@ def _everyone_on(cluster, version: int) -> Callable[[], bool]:
 
 async def fast_forward(stage, say: Say, current: int) -> None:
     """Fresh fleet brought to ``current`` (1 or 2) quickly: rate limits off meanwhile."""
-    say(f"Dựng lại sân khấu: đội máy mới, đưa nhanh lên v{current}…")
+    say(f"Dựng lại sân khấu: đội máy mới, đưa nhanh lên v{current}…",
+        head=f"Dựng lại đội máy, lên nhanh v{current}")
     await stage.reset()
     cluster = stage.cluster
     stage.rates(False)
@@ -313,47 +324,62 @@ def _verdict_line(decided: dict[str, Any]) -> str:
     return f"Giám khảo {decided['judge']} chấm {word}: {reason}"
 
 
+def _verdict_head(decided: dict[str, Any]) -> str:
+    word = "đạt" if decided["verdict"] == "pass" else "trượt"
+    score = f"{decided.get('passed', 0)}/{decided.get('total', 0)}"
+    if decided.get("decided_by") == "hard_checks":
+        return f"Kiểm cứng: {word} ({score})"
+    return f"Giám khảo chấm {score} {word}"
+
+
 # ------------------------------------------------------------------ scenes --
 async def scene_1(stage, say: Say, **_: Any) -> dict[str, Any]:
     """First release v1: Raft assigns room leaders; the origin sends about one copy per room."""
     state = _state(stage.cluster)
     if state is None or state.versions or not _clean(stage):
-        say("Khởi động đội máy mới: 3 nút origin chạy Raft; 3 phòng A/B/C, mỗi phòng 4 máy.")
+        say("Khởi động đội máy mới: 3 nút origin chạy Raft; 3 phòng A/B/C, mỗi phòng 4 máy.",
+            head="Khởi động đội máy mới")
         await stage.reset()
     cluster = stage.cluster
     leader = await cluster.wait_leader()
-    say(f"Raft bầu {leader.id} làm leader (nhiệm kỳ {leader.raft.term}).")
+    say(f"Raft bầu {leader.id} làm leader (nhiệm kỳ {leader.raft.term}).",
+        head=f"Raft bầu leader {leader.id}")
     await cluster.wait_groups()
     groups = cluster.state().groups
     rooms = ", ".join(f"{g} → {info['leader']} (Raft #{info['index']})"
                       for g, info in sorted(groups.items()))
     say("Không bầu cử trong phòng: leader Raft nghe nhịp tim từng máy rồi ghi danh sách máy sống "
         f"và trưởng phòng vào log: {rooms}. Máy chạy trợ lý ({', '.join(_app_hosts(cluster))}) "
-        "không làm trưởng phòng.")
+        "không làm trưởng phòng.",
+        head="Trưởng phòng: " + ", ".join(info["leader"] for _, info in sorted(groups.items())))
     package = cluster.demo_package(1, stage.weights)
     size = package.manifest["total_bytes"]
     chunk_kb = cluster.spec.chunk_size // 1024
     say(f"Phát hành v1: {len(set(package.hashes))} khối × {chunk_kb} KB = {_mb(size)}. Mỗi khối lên "
-        "2/3 nút origin (W=2); manifest ký bằng khóa operator. Bản đầu tiên duyệt tay (chưa có gì để so).")
+        "2/3 nút origin (W=2); manifest ký bằng khóa operator. Bản đầu tiên duyệt tay (chưa có gì để so).",
+        head=f"Phát hành v1 · {len(set(package.hashes))} khối · {_mb(size)}")
     await cluster.publish(package, approve=True, notes="first release")
     say("Trưởng phòng kéo mỗi khối từ origin một lần rồi đẩy lần lượt cho từng máy trong phòng; "
-        "các máy đổi khối cho nhau (hiếm nhất trước, tối đa 8 song song).")
+        "các máy đổi khối cho nhau (hiếm nhất trước, tối đa 8 song song).",
+        head="Trưởng phòng kéo khối, máy đổi cho nhau")
     await cluster.wait_active(1, timeout=60)
     await cluster.wait_gateways(1)
     state = cluster.state()
     sent, xroom = origin_bytes(cluster), cross_room(cluster)
     path = lifecycle_path(cluster, 1)
-    say(f"Vòng đời v1 trong Raft: {path}.")
+    say(f"Vòng đời v1 trong Raft: {path}.", head=f"Chốt v1 ở Raft #{state.current_index}")
     if STATE_NAMES["abort"] in path:
         timing = cluster.spec.timing_profile()
         say(f"Rào bị HỦY vì có máy {timing.prepare_window:g} s không tải thêm được khối nào; "
-            f"mở lại sau {timing.tpc_retry_backoff:g} s.")
+            f"mở lại sau {timing.tpc_retry_backoff:g} s.", head="Rào 2PC bị hủy, mở lại")
     else:
         say("Rào sẵn sàng mở ngay khi duyệt, lúc nhiều máy còn đang tải: máy nào báo số khối "
-            "còn tăng thì leader chờ tiếp, không đổ lỗi; cả đội xong thì chốt một lần.")
+            "còn tăng thì leader chờ tiếp, không đổ lỗi; cả đội xong thì chốt một lần.",
+            head="Rào 2PC chờ máy còn tải")
     say(f"Cả {len(cluster.peers)} máy chạy v1. Origin gửi {sent / size:.2f}× cỡ gói "
         f"(≈ 1 bản mỗi phòng); giữa các phòng {xroom / size:.2f}×; "
-        f"{_mb(peer_bytes(cluster))} còn lại đi giữa các máy trong phòng.")
+        f"{_mb(peer_bytes(cluster))} còn lại đi giữa các máy trong phòng.",
+        head=f"{len(cluster.peers)} máy chạy v1 · origin {sent / size:.2f}× gói")
     await settle(cluster)
     return {"version": 1, "commit_index": state.current_index, "bytes": size,
             "origin_copies": round(sent / size, 2), "cross_room_copies": round(xroom / size, 2),
@@ -370,7 +396,8 @@ async def scene_2(stage, say: Say, **_: Any) -> dict[str, Any]:
     fresh = new_chunks(cluster, package)
     fresh_bytes = _size(package, fresh)
     say(f"Phát hành v2 (lớp 2 và 5 tinh chỉnh, trả lời tiếng Việt): {len(fresh)}/{len(set(package.hashes))} "
-        f"khối mới = {_mb(fresh_bytes)}. Raft chỉ cho một phiên bản đang bay mỗi lúc.")
+        f"khối mới = {_mb(fresh_bytes)}. Raft chỉ cho một phiên bản đang bay mỗi lúc.",
+        head=f"Phát hành v2 · {len(fresh)} khối mới")
     await cluster.publish(package, notes="v2: answers in Vietnamese")
     trial_room = cluster.spec.trial_group
     hosts = ", ".join(_app_hosts(cluster, trial_room))
@@ -387,26 +414,29 @@ async def scene_2(stage, say: Say, **_: Any) -> dict[str, Any]:
             told.add("trial")
             say(f"v2 vào phòng thử {trial_room} (Raft #{state.trial_index}): {hosts} nạp v2 cạnh v1. "
                 "Gateway sao chép câu hỏi thật sang đó (shadow) chỉ để đếm và kiểm khói; câu hỏi của "
-                "người dùng không được gửi cho giám khảo.")
+                "người dùng không được gửi cho giám khảo.", head=f"v2 vào phòng thử {trial_room}")
         evals = status.get("eval", {}).get("2", {})
         if evals.get("stage") in ("judging", "judged", "decided") and "eval" not in told:
             told.add("eval")
             say(f"Validator hỏi bản thử {evals.get('total', 0)} câu của bộ đề cố định trong gói "
-                "(eval/cases.json); chấm: kiểm cứng trước, rồi chấm 2 lần đảo thứ tự, ngưỡng 80%.")
+                "(eval/cases.json); chấm: kiểm cứng trước, rồi chấm 2 lần đảo thứ tự, ngưỡng 80%.",
+                head=f"Validator hỏi {evals.get('total', 0)} câu cố định")
         decided = status.get("decided", {}).get("2")
         if decided and "verdict" not in told:
             told.add("verdict")
-            say(_verdict_line(decided) + ". Validator ký phán quyết bằng khóa riêng của nó.")
+            say(_verdict_line(decided) + ". Validator ký phán quyết bằng khóa riêng của nó.",
+                head=_verdict_head(decided))
         tx = state.open_tx(2)
         if tx and "tpc" not in told:
             told.add("tpc")
             say(f"Leader Raft mở rào sẵn sàng {tx['txid']} (Raft #{tx['start_index']}) với "
                 f"{len(tx['participants'])} máy: máy chưa đủ khối trả lời 'chưa sẵn sàng' và tải ngay; "
-                "chỉ khi tất cả 'sẵn sàng' mới chốt.")
+                "chỉ khi tất cả 'sẵn sàng' mới chốt.", head=f"Rào 2PC mở · {len(tx['participants'])} máy")
         if life == "current" and "commit" not in told:
             told.add("commit")
             say(f"Điểm chốt duy nhất: lệnh tpc_decide ở Raft #{state.current_index} vừa ghi quyết định "
-                "vừa đặt v2 làm hiện hành; leader gửi lại quyết định tới khi mọi máy xác nhận.")
+                "vừa đặt v2 làm hiện hành; leader gửi lại quyết định tới khi mọi máy xác nhận.",
+                head=f"Chốt v2 ở Raft #{state.current_index}")
 
     await traffic.until(_everyone_on(cluster, 2), 50, tick)
     tick()
@@ -415,11 +445,11 @@ async def scene_2(stage, say: Say, **_: Any) -> dict[str, Any]:
     delta = origin_bytes(cluster) - before
     xdelta = cross_room(cluster) - xbefore
     blocked = blocked_replies(cluster) - blocked_before
-    say(f"Vòng đời v2: {lifecycle_path(cluster, 2)}.")
+    say(f"Vòng đời v2: {lifecycle_path(cluster, 2)}.", head="Vòng đời v2 trong Raft")
     say(f"Cả đội lên v2. {traffic.replies} câu trả lời trong lúc chuyển (3 phiên, mỗi phiên đi qua "
         f"cả 2 gateway): {traffic.mixed} lần một phiên thấy bản cũ sau bản mới; gateway chặn {blocked} "
         f"câu sai bản. Origin gửi thêm {_mb(delta)} = {delta / max(fresh_bytes, 1):.2f}× phần đổi; "
-        f"giữa các phòng {_mb(xdelta)}.")
+        f"giữa các phòng {_mb(xdelta)}.", head=f"Cả đội lên v2 · {traffic.mixed} lần lẫn bản")
     await settle(cluster)
     return {"replies": traffic.replies, "mixed": traffic.mixed, "blocked": blocked,
             "new_bytes": fresh_bytes, "origin_delta_bytes": delta, "cross_room_delta_bytes": xdelta,
@@ -434,12 +464,12 @@ async def scene_3(stage, say: Say, **_: Any) -> dict[str, Any]:
     cluster = stage.cluster
     off = "C2"
     await cluster.kill(off)
-    say(f"Tắt máy {off}: nó sẽ lỡ toàn bộ v3.")
+    say(f"Tắt máy {off}: nó sẽ lỡ toàn bộ v3.", head=f"Tắt {off} trước khi phát hành v3")
     package = cluster.demo_package(3, stage.weights)
     v3_only = set(new_chunks(cluster, package))
     await cluster.publish(package, notes="v3 build")
     say(f"Phát hành v3 (lớp 7 hỏng có chủ đích). v3 vào phòng thử {cluster.spec.trial_group}; "
-        "validator hỏi bộ đề cố định.")
+        "validator hỏi bộ đề cố định.", head="Phát hành v3 (cố ý hỏng)")
     traffic = Traffic(cluster)
     told: set[str] = set()
 
@@ -447,28 +477,31 @@ async def scene_3(stage, say: Say, **_: Any) -> dict[str, Any]:
         decided = (cluster.validator.status() if cluster.validator else {}).get("decided", {}).get("3")
         if decided and "verdict" not in told:
             told.add("verdict")
-            say(_verdict_line(decided) + ".")
+            say(_verdict_line(decided) + ".", head=_verdict_head(decided))
 
     await traffic.until(lambda: 3 in cluster.state().deaths, 50, tick)
     tick()
     death = cluster.state().deaths[3]
     say(f"Raft ghi cờ thu hồi v3 tại #{death['index']} (do {death['by']}). Yêu cầu nào bắt đầu từ chỉ số "
-        "này trở đi không được phục vụ v3; máy nhận cờ gỡ v3 và xóa các khối chỉ v3 dùng.")
+        "này trở đi không được phục vụ v3; máy nhận cờ gỡ v3 và xóa các khối chỉ v3 dùng.",
+        head=f"Cờ thu hồi v3 ở Raft #{death['index']}")
     await cluster.wait_for(
         lambda: all(3 not in p.app.loaded() for p in cluster.peers.values() if p.app),
         20, "trial unload")
     say(f"{', '.join(_app_hosts(cluster, cluster.spec.trial_group))} đã gỡ v3; người dùng vẫn chỉ thấy v2 "
-        f"({traffic.by_version.get(3, 0)} câu trả lời v3 cho người dùng).")
+        f"({traffic.by_version.get(3, 0)} câu trả lời v3 cho người dùng).",
+        head=f"Phòng thử gỡ v3 · {traffic.by_version.get(3, 0)} câu v3")
     mark = len(cluster.events())
     await cluster.restart(off)
-    say(f"{off} bật lại và hỏi leader Raft (anti-entropy)…")
+    say(f"{off} bật lại và hỏi leader Raft (anti-entropy)…", head=f"{off} bật lại, hỏi leader Raft")
     await cluster.wait_for(
         lambda: off in cluster.peers and 3 in cluster.peers[off].dead and cluster.peers[off].active == 2,
         30, f"{off} catch-up")
     await asyncio.sleep(0.5)
     fetched = sum(1 for e in cluster.events()[mark:]
                   if e["ev"] == "chunk_stored" and e["node"] == off and e.get("hash") in v3_only)
-    say(f"{off} thấy cờ thu hồi v3 và ở lại v2; nó tải {fetched} khối của v3.")
+    say(f"{off} thấy cờ thu hồi v3 và ở lại v2; nó tải {fetched} khối của v3.",
+        head=f"{off} ở lại v2 · tải {fetched} khối v3")
     await settle(cluster)
     return {"revoked": 3, "revocation_index": death["index"], "by": death["by"],
             "replies": traffic.replies, "mixed": traffic.mixed,
@@ -484,7 +517,8 @@ def _room_leader(cluster, room: str) -> tuple[str, int]:
 async def scene_4(stage, say: Say, **_: Any) -> dict[str, Any]:
     """Room leader killed mid-transfer: Raft names a new one (higher index), the transfer goes on."""
     room = "B"
-    say(f"Đội máy mới; phát hành v1 rồi tắt trưởng phòng {room} giữa lúc đang tải.")
+    say(f"Đội máy mới; phát hành v1 rồi tắt trưởng phòng {room} giữa lúc đang tải.",
+        head=f"Sắp tắt trưởng phòng {room} giữa chừng")
     await stage.reset()
     cluster = stage.cluster
     await cluster.wait_leader()
@@ -496,26 +530,29 @@ async def scene_4(stage, say: Say, **_: Any) -> dict[str, Any]:
     await cluster.wait_for(lambda: _progress(cluster.peers[old], 1) >= 0.25, 40, f"{old} at 25%")
     pct = round(_progress(cluster.peers[old], 1) * 100)
     await cluster.kill(old)
-    say(f"{old} (trưởng phòng {room}, giao ở Raft #{old_index}) bị tắt khi mới có {pct}% của v1.")
+    say(f"{old} (trưởng phòng {room}, giao ở Raft #{old_index}) bị tắt khi mới có {pct}% của v1.",
+        head=f"Tắt {old} ở {pct}% v1")
     await cluster.wait_for(lambda: _room_leader(cluster, room)[0] not in ("", old), 20,
                            f"a new room-{room} leader")
     new, new_index = _room_leader(cluster, room)
     say(f"Leader Raft không còn nghe nhịp tim của {old} → ghi lệnh members ở Raft #{new_index}: "
         f"trưởng phòng {room} = {new}. Máy chỉ theo phân công có chỉ số Raft cao hơn cái đã biết; "
-        "không có bầu cử trong phòng.")
+        "không có bầu cử trong phòng.", head=f"Raft #{new_index}: trưởng {room} = {new}")
     await cluster.wait_active(1, timeout=60)
-    say(f"Phòng {room} tải xong v1 mà không cần {old}.")
+    say(f"Phòng {room} tải xong v1 mà không cần {old}.", head=f"Phòng {room} xong v1 không cần {old}")
     await cluster.restart(old)
-    say(f"{old} bật lại với ổ đĩa cũ (nhớ phân công #{old_index} và {pct}% v1)…")
+    say(f"{old} bật lại với ổ đĩa cũ (nhớ phân công #{old_index} và {pct}% v1)…",
+        head=f"{old} bật lại với ổ đĩa cũ")
     await cluster.wait_for(
         lambda: old in cluster.peers and cluster.peers[old].active == 1
         and cluster.peers[old].leader == _room_leader(cluster, room)[0], 30, f"{old} caught up")
     peer = cluster.peers[old]
     say(f"{old} nhận phân công mới hơn (Raft #{peer.assign_index} > #{old_index}) nên theo {peer.leader} "
-        "thay vì giành lại, rồi tải bù phần thiếu trong phòng.")
+        "thay vì giành lại, rồi tải bù phần thiếu trong phòng.",
+        head=f"{old} theo {peer.leader} (#{peer.assign_index})")
     copies, xroom = origin_bytes(cluster) / size, cross_room(cluster) / size
     say(f"Origin đã gửi {copies:.2f}× cỡ gói cho 3 phòng (phần {old} chưa kịp chia phải kéo lại); "
-        f"giữa các phòng {xroom:.2f}×.")
+        f"giữa các phòng {xroom:.2f}×.", head=f"Origin gửi {copies:.2f}× cỡ gói")
     await settle(cluster)
     return {"killed": old, "killed_at_percent": pct, "old_assign_index": old_index,
             "new_leader": new, "new_assign_index": new_index,
@@ -534,9 +571,10 @@ async def scene_5(stage, say: Say, **_: Any) -> dict[str, Any]:
     stuck = "C1"
     stall(cluster, stuck, True)
     say(f"Làm kẹt {stuck}: máy vẫn sống, vẫn gửi nhịp tim nhưng không tải được khối nào "
-        "(lỗi đĩa giả lập trong code).")
+        "(lỗi đĩa giả lập trong code).", head=f"Làm kẹt {stuck}")
     await cluster.publish(cluster.demo_package(2, stage.weights), notes="v2: answers in Vietnamese")
-    say("Phát hành v2; chờ giám khảo duyệt và leader Raft mở rào sẵn sàng…")
+    say("Phát hành v2; chờ giám khảo duyệt và leader Raft mở rào sẵn sàng…",
+        head="Phát hành v2, chờ duyệt")
     traffic = Traffic(cluster)
     await traffic.until(lambda: _state(cluster) is not None and _state(cluster).open_tx(2) is not None, 50)
     leader = cluster.leader()
@@ -544,10 +582,11 @@ async def scene_5(stage, say: Say, **_: Any) -> dict[str, Any]:
     killed = leader.id
     await cluster.kill(killed)
     say(f"Rào {tx['txid']} (Raft #{tx['start_index']}) đang chờ {len(tx['participants'])} máy: "
-        f"tắt leader Raft {killed} ngay giữa rào.")
+        f"tắt leader Raft {killed} ngay giữa rào.", head=f"Tắt leader Raft {killed} giữa rào")
     new = await cluster.wait_leader()
     say(f"{new.id} lên leader (nhiệm kỳ {new.raft.term}). Lệnh mở rào nằm trong log đã nhân bản nên "
-        "leader mới hỏi lại 'sẵn sàng?' cho cùng giao dịch thay vì để nó treo.")
+        "leader mới hỏi lại 'sẵn sàng?' cho cùng giao dịch thay vì để nó treo.",
+        head=f"{new.id} lên leader, hỏi lại rào")
     told: set[str] = set()
     aborts = 0
 
@@ -567,13 +606,15 @@ async def scene_5(stage, say: Say, **_: Any) -> dict[str, Any]:
                 if stuck in state.quarantined:
                     line += (f" → đủ {k} lần: Raft cách ly {stuck} (#{state.quarantined[stuck]}); "
                              "rào sau không chờ nó.")
+                    head = f"Hủy rào lần {aborts} · cách ly {stuck}"
                 else:
                     line += f"; thử lại sau {timing.tpc_retry_backoff:g} s."
-                say(line)
+                    head = f"Hủy rào lần {aborts} · {stuck} kẹt"
+                say(line, head=head)
             else:
                 missing = "" if stuck in t["participants"] else f" (không có {stuck})"
                 say(f"Rào {txid} gồm {len(t['participants'])} máy{missing} → CHỐT v2 tại Raft "
-                    f"#{t['decision_index']}.")
+                    f"#{t['decision_index']}.", head=f"Chốt v2 ở Raft #{t['decision_index']}")
 
     await traffic.until(lambda: _state(cluster).lifecycle(2) == "current", 50, tick)
     tick()
@@ -581,13 +622,15 @@ async def scene_5(stage, say: Say, **_: Any) -> dict[str, Any]:
     await traffic.until(lambda: all(cluster.peers[p].active == 2 for p in others if p in cluster.peers), 20)
     quarantined_at = cluster.state().quarantined.get(stuck)
     stall(cluster, stuck, False)
-    say(f"Gỡ kẹt {stuck}: nó tải bù v2 trong phòng {cluster.spec.group_of(stuck)}…")
+    say(f"Gỡ kẹt {stuck}: nó tải bù v2 trong phòng {cluster.spec.group_of(stuck)}…",
+        head=f"Gỡ kẹt {stuck}, tải bù v2")
     await traffic.until(lambda: stuck not in cluster.state().quarantined
                         and cluster.peers[stuck].active == 2, 30, tick)
     say(f"{stuck} đã chạy v2 (bản chốt sau lúc bị cách ly) → leader Raft gỡ cách ly. "
-        f"Người dùng: {traffic.replies} câu trả lời, {traffic.mixed} lần thấy bản cũ sau bản mới.")
+        f"Người dùng: {traffic.replies} câu trả lời, {traffic.mixed} lần thấy bản cũ sau bản mới.",
+        head=f"{stuck} lên v2, gỡ cách ly")
     await cluster.restart(killed)
-    say(f"{killed} bật lại làm follower và bắt kịp log Raft.")
+    say(f"{killed} bật lại làm follower và bắt kịp log Raft.", head=f"{killed} bật lại làm follower")
     await settle(cluster)
     state = cluster.state()
     return {"killed": killed, "new_leader": new.id, "aborts": aborts, "quarantined_at": quarantined_at,
@@ -601,7 +644,8 @@ async def scene_6(stage, say: Say, bug: str = DEFAULT_BUG, **_: Any) -> dict[str
         raise ValueError(f"unknown bug {bug!r}; choose one of {sorted(scenarios.TRIGGERS)}")
     trigger, invariant = scenarios.TRIGGERS[bug]
     label = BUG_LABELS.get(bug, bug)
-    say(f"Khởi động lại đội máy với lỗi '{bug}' ({label}); bộ kiểm tra phải bắt được {invariant}.")
+    say(f"Khởi động lại đội máy với lỗi '{bug}' ({label}); bộ kiểm tra phải bắt được {invariant}.",
+        head=f"Cài lỗi {bug}")
     await stage.shutdown()
     timed_out = False
     try:
@@ -613,15 +657,15 @@ async def scene_6(stage, say: Say, bug: str = DEFAULT_BUG, **_: Any) -> dict[str
             raise
         timed_out = True
         say("Kịch bản kích lỗi không xong trong giới hạn thời gian (lỗi làm đội máy kẹt); "
-            "chấm trên những gì đã xảy ra.")
+            "chấm trên những gì đã xảy ra.", head="Kịch bản kích lỗi quá giờ")
         await cluster.snapshot_all()
         report = check(cluster.events(), cluster.spec.trial_group)
     caught = not report.ok(invariant)
     first = next((f.message for f in report.findings if f.invariant == invariant), "")
     if caught:
-        say(f"Bắt được: {invariant} VI PHẠM — {first}")
+        say(f"Bắt được: {invariant} VI PHẠM — {first}", head=f"Bắt được: {invariant} vi phạm")
     else:
-        say(f"KHÔNG bắt được lỗi {bug} qua {invariant}.")
+        say(f"KHÔNG bắt được lỗi {bug} qua {invariant}.", head=f"Không bắt được qua {invariant}")
     return {"bug": bug, "invariant": invariant, "caught": caught, "message": first,
             "failed": sorted({f.invariant for f in report.findings}), "trigger_timed_out": timed_out}
 
@@ -648,7 +692,7 @@ async def scene_7(stage, say: Say, **_: Any) -> dict[str, Any]:
     total = len(set(package.hashes))
     say(f"Gói v2: {total} khối ({_mb(package.manifest['total_bytes'])}). {total - len(need)} khối đã có "
         f"trên ≥ 2 nút origin (dùng chung với v1); cần gửi {len(need)} khối = {_mb(need_bytes)}, "
-        "mỗi khối 2 bản (W=2).")
+        "mỗi khối 2 bản (W=2).", head=f"Gói v2 · cần gửi {len(need)} khối")
     rate = max(need_bytes * 2 / 4.0, 128 * 1024)  # the whole upload would take about 4 s
     net.set_rate(CLIENT, rate)
     start = net.bytes_out[CLIENT]
@@ -670,8 +714,9 @@ async def scene_7(stage, say: Say, **_: Any) -> dict[str, Any]:
         latest = cluster.state().latest_version()
         say(f"Đứt kết nối của người phát hành giữa chừng: {ready1}/{len(need)} khối đủ 2 bản "
             f"({placed1 - placed0} bản khối, {_mb(first_bytes)} đã gửi). Raft chưa ghi gì về v2 "
-            f"(bản mới nhất vẫn là v{latest}).")
-        say("Chạy lại lệnh phát hành: trước hết hỏi từng nút origin 'đã có khối nào?' (HasChunks)…")
+            f"(bản mới nhất vẫn là v{latest}).", head=f"Đứt giữa chừng · {ready1}/{len(need)} khối đủ")
+        say("Chạy lại lệnh phát hành: trước hết hỏi từng nút origin 'đã có khối nào?' (HasChunks)…",
+            head="Chạy lại: hỏi origin đã có khối nào")
         result = await cluster.publish(package, notes="v2: answers in Vietnamese")
         second_bytes = net.bytes_out[CLIENT] - start - first_bytes
     finally:
@@ -682,19 +727,225 @@ async def scene_7(stage, say: Say, **_: Any) -> dict[str, Any]:
                   else f"so với {wanted} bản cần có")
     say(f"Lần 2 bỏ qua {result.skipped_chunks} khối đã đủ W=2, chỉ gửi {result.sent_chunks} bản khối "
         f"còn thiếu ({_mb(result.sent_bytes)}). Cộng hai lần: {placed} bản khối, {total_line}. "
-        f"Raft ghi v2 tại #{result.raft_index}.")
-    say("Gói đầy đủ đi tiếp như mọi bản: phòng thử → giám khảo → rào sẵn sàng → chốt.")
+        f"Raft ghi v2 tại #{result.raft_index}.", head=f"Lần 2 chỉ gửi {result.sent_chunks} bản khối")
+    say("Gói đầy đủ đi tiếp như mọi bản: phòng thử → giám khảo → rào sẵn sàng → chốt.",
+        head="v2 đi tiếp: thử → chấm → chốt")
     traffic = Traffic(cluster)
     await traffic.until(_everyone_on(cluster, 2), 50)
     await cluster.wait_gateways(2)
     state = cluster.state()
-    say(f"Cả đội chạy v2 (chốt ở Raft #{state.current_index}): các khối tải lên hai lần ghép lại đúng hash.")
+    say(f"Cả đội chạy v2 (chốt ở Raft #{state.current_index}): các khối tải lên hai lần ghép lại đúng hash.",
+        head=f"Chốt v2 ở Raft #{state.current_index}")
     await settle(cluster)
     return {"chunks": total, "needed": len(need), "first_ready": ready1, "first_bytes": first_bytes,
             "resumed_sent_chunks": result.sent_chunks, "resumed_skipped": result.skipped_chunks,
             "second_bytes": second_bytes, "copies_placed": placed2 - placed0,
             "copies_needed": 2 * len(need), "raft_index": result.raft_index,
             "commit_index": state.current_index}
+
+
+# ------------------------------------------------- other package kinds --
+KIND_NAMES = {"container": "ảnh container shop-api", "images": "bộ ảnh sản phẩm"}
+
+
+async def kind_forward(stage, say: Say, kind: str, size: int) -> None:
+    """Fresh fleet whose v1 is a ``kind`` package, approved by hand (nothing to compare it with)."""
+    say(f"Dựng đội máy mới chạy {KIND_NAMES[kind]}: v1 duyệt tay vì chưa có bản nào để so. "
+        "Lõi phân phối (khối, P2P, Raft, 2PC, thu hồi) không đổi: nó không đọc nội dung gói.",
+        head=f"Đội máy mới · {kind} v1 duyệt tay")
+    await stage.reset()
+    cluster = stage.cluster
+    stage.rates(False)
+    try:
+        await cluster.wait_leader()
+        await cluster.wait_groups()
+        await cluster.publish(cluster.demo_package(1, size, kind=kind), approve=True,
+                              notes=release_notes(kind, 1))
+        await cluster.wait_active(1, timeout=40)
+        await cluster.wait_gateways(1)
+    finally:
+        stage.rates(True)
+
+
+def _checks_line(checks: list[dict[str, Any]], by: str) -> tuple[int, int, list[dict[str, Any]]]:
+    graded = [c for c in checks if c.get("by") == by and c.get("pass") is not None]
+    return sum(1 for c in graded if c["pass"]), len(graded), [c for c in graded if not c["pass"]]
+
+
+def _failed_items(decided: dict[str, Any], limit: int = 3) -> str:
+    bad = [c for c in decided.get("checks", []) if c.get("pass") is False]
+    return "; ".join(f"{c['title']} ({c['why']})" for c in bad[:limit])
+
+
+async def _kind_release(stage, say: Say, kind: str, version: int, size: int, timeout: float,
+                        explain: Callable[[dict[str, Any]], tuple[str, str]]) -> dict[str, Any]:
+    """Publish ``version`` of a ``kind`` package and narrate trial, review and outcome."""
+    cluster = stage.cluster
+    package = cluster.demo_package(version, size, kind=kind)
+    fresh = new_chunks(cluster, package)
+    notes = release_notes(kind, version)
+    say(f"Phát hành v{version}: {len(fresh)}/{len(set(package.hashes))} khối mới = "
+        f"{_mb(_size(package, fresh))}. Ghi chú phát hành: “{notes}”",
+        head=f"Phát hành v{version} · {len(fresh)} khối mới")
+    await cluster.publish(package, notes=notes)
+    trial_room = cluster.spec.trial_group
+    traffic = Traffic(cluster)
+    told: set[str] = set()
+    key = str(version)
+
+    def tick() -> None:
+        state = _state(cluster)
+        if state is None:
+            return
+        status = cluster.validator.status() if cluster.validator else {}
+        life = state.lifecycle(version)
+        if life and life != "uploaded" and "trial" not in told:
+            told.add("trial")
+            say(f"v{version} vào phòng thử {trial_room}. Validator không hỏi câu nào: nó đọc chính gói "
+                "từ origin (băm lại từng khối) cùng bản hiện hành để so, rồi kiểm theo chính sách "
+                "nằm trong code của nó, không lấy từ gói.", head=f"v{version} vào phòng thử {trial_room}")
+        checks = status.get("eval", {}).get(key, {}).get("checks", [])
+        if checks and "hard" not in told:
+            ok, total, bad = _checks_line(checks, "hard_checks")
+            if total:
+                told.add("hard")
+                detail = "; ".join(f"{c['title']}: {c['why']}" for c in (bad or [
+                    c for c in checks if c.get("by") == "hard_checks"])[:3])
+                say(f"Kiểm cứng (luật trong code, không AI) {ok}/{total} đạt — {detail}.",
+                    head=f"Kiểm cứng {ok}/{total} đạt")
+        decided = status.get("decided", {}).get(key)
+        if decided and "verdict" not in told:
+            told.add("verdict")
+            text, head = explain(decided)
+            say(text, head=head)
+        tx = state.open_tx(version)
+        if tx and "tpc" not in told:
+            told.add("tpc")
+            say(f"Đạt → leader Raft mở rào sẵn sàng {tx['txid']} với {len(tx['participants'])} máy, như "
+                "với mô hình.", head=f"Rào 2PC mở · {len(tx['participants'])} máy")
+
+    def finished() -> bool:
+        state = _state(cluster)
+        if state is None:
+            return False
+        if version in state.deaths:
+            return True
+        return state.lifecycle(version) == "current" and _everyone_on(cluster, version)()
+
+    await traffic.until(finished, timeout, tick)
+    tick()
+    state = cluster.state()
+    decided = (cluster.validator.status() if cluster.validator else {}).get("decided", {}).get(key, {})
+    result = {"version": version, "verdict": decided.get("verdict"), "judge": decided.get("judge"),
+              "decided_by": decided.get("decided_by"), "checks": decided.get("checks", []),
+              "replies": traffic.replies, "mixed": traffic.mixed,
+              "user_replies": traffic.by_version.get(version, 0)}
+    if version in state.deaths:
+        death = state.deaths[version]
+        await cluster.wait_for(
+            lambda: all(version not in p.app.loaded() for p in cluster.peers.values() if p.app),
+            20, "trial unload")
+        await cluster.wait_for(lambda: revocation_done(cluster, version), 20, f"v{version} chunks dropped")
+        say(f"Raft ghi cờ thu hồi v{version} tại #{death['index']}; phòng thử gỡ v{version} và mọi máy xóa "
+            f"các khối chỉ v{version} dùng. Người dùng chỉ "
+            f"thấy v{state.current} ({traffic.by_version.get(version, 0)} câu trả lời v{version}).",
+            head=f"Cờ thu hồi v{version} ở Raft #{death['index']}")
+        result.update(revoked=True, revocation_index=death["index"])
+    else:
+        await cluster.wait_gateways(version)
+        reply = await cluster.ask("Bản nào đang chạy?", gateway=sorted(cluster.gateways)[0], session="s0")
+        say(f"Cả {len(cluster.peers)} máy lên v{version} (chốt ở Raft #{state.current_index}). Máy chủ "
+            f"ứng dụng trả lời: “{reply.answer}”.", head=f"Chốt v{version} ở Raft #{state.current_index}")
+        result.update(revoked=False, commit_index=state.current_index, answer=reply.answer)
+    # A fail verdict can reach Raft (and revoke) before the validator's own status shows it:
+    # read the verdict again once the release has played out.
+    decided = (cluster.validator.status() if cluster.validator else {}).get("decided", {}).get(key, {})
+    if decided:
+        result.update(verdict=decided.get("verdict"), judge=decided.get("judge"),
+                      decided_by=decided.get("decided_by"), checks=decided.get("checks", []))
+    return result
+
+
+def revocation_done(cluster, version: int) -> bool:
+    """Every running machine has the flag and no longer holds a chunk only ``version`` used
+    (what the I3 end-state check looks at), nor a chunk of a version it does not know."""
+    for peer in cluster.peers.values():
+        if version not in peer.dead:
+            return False
+        known = {**peer.dead_manifests, **peer.manifests}
+        held = set(peer.blobs.hashes())
+        accounted: set[str] = set()
+        for manifest in known.values():
+            accounted.update(manifest["chunks"])
+        if held - accounted:
+            return False
+        if version in known:
+            others: set[str] = set()
+            for other, manifest in known.items():
+                if other != version and other not in peer.dead:
+                    others.update(manifest["chunks"])
+            if (set(known[version]["chunks"]) - others) & held:
+                return False
+    return True
+
+
+def _review_explain(decided: dict[str, Any]) -> tuple[str, str]:
+    """Narration of a review verdict: which judge, how many items, what failed."""
+    passed, total = decided.get("passed", 0), decided.get("total", 0)
+    judge = decided.get("judge", "?")
+    if decided["verdict"] == "pass":
+        return (f"Giám khảo {judge} chấm bảng kiểm: {passed}/{total} mục đạt (cần đạt tất cả; mỗi mục "
+                "chấm 2 lần đảo thứ tự, cả 2 lần phải đạt). Validator ký phán quyết ĐẠT.",
+                _verdict_head(decided))
+    who = "Kiểm cứng" if decided.get("decided_by") == "hard_checks" else f"Giám khảo {judge}"
+    return (f"{who} chấm TRƯỢT ({passed}/{total} mục đạt): {_failed_items(decided)}.",
+            _verdict_head(decided))
+
+
+async def scene_8(stage, say: Say, **_: Any) -> dict[str, Any]:
+    """Container image: the good update becomes current; the update with a curl | sh step and
+    an unexplained SSH port is revoked."""
+    size = max(stage.weights // 2, 256 * 1024)
+    if not _at(stage, current=1, newest=1, kind="container"):
+        await kind_forward(stage, say, "container", size)
+    timeout = max(60.0, stage.cluster.validator._judge_limit() + 40 if stage.cluster.validator else 60.0)
+    say("Gói loại container: image/manifest.json (digest từng lớp), image/config.json (user, cổng, "
+        "Env, healthcheck, lịch sử build) và các lớp .tar.gz. Bảng kiểm: khớp ghi chú, không bước "
+        "build nguy hiểm, không mở cổng/quyền ngoài ghi chú, không giấu bí mật, không bật debug, "
+        "có healthcheck.", head="Gói container: config + 3 lớp")
+    good = await _kind_release(stage, say, "container", 2, size, timeout, _review_explain)
+    bad = await _kind_release(stage, say, "container", 3, size, timeout, _review_explain)
+    if stage.cluster.judge.kind != "claude":
+        say("Ở bản giả lập, giám khảo sim-remote dùng luật regex cho container: nó bắt được curl | sh "
+            "và cổng 22, nhưng một bí mật mã hóa khéo hay ghi chú nói sai ý thì cần Claude (đo ở E9).",
+            head="Luật regex bắt được, Claude bắt sâu hơn")
+    await settle(stage.cluster)
+    return {"kind": "container", "good": good, "bad": bad}
+
+
+async def scene_9(stage, say: Say, **_: Any) -> dict[str, Any]:
+    """Image bundle: the judge looks at the pictures. v2 adds two products; v3 swaps two
+    pictures (valid PNGs, wrong things), which only a judge that sees can catch."""
+    if not _at(stage, current=1, newest=1, kind="images"):
+        await kind_forward(stage, say, "images", stage.weights)
+    validator = stage.cluster.validator
+    timeout = max(60.0, validator._judge_limit() + 40 if validator else 60.0)
+    say("Gói loại images: images/catalog.json (SKU, tên, mô tả) và ảnh PNG. Kiểm cứng: ảnh hợp lệ, "
+        "đúng cỡ, không trống, đủ file. Giám khảo nhìn từng ảnh (tối đa 8 ảnh mỗi lượt, ảnh mới/đổi "
+        "trước) và trả lời: ảnh có đúng như mô tả không?", head="Gói images: danh mục + ảnh PNG")
+    good = await _kind_release(stage, say, "images", 2, stage.weights, timeout, _review_explain)
+    bad = await _kind_release(stage, say, "images", 3, stage.weights, timeout, _review_explain)
+    kind = stage.cluster.judge.kind
+    if bad.get("revoked"):
+        say("Ảnh tráo vẫn là PNG hợp lệ nên mọi kiểm cứng đều đạt; chỉ giám khảo nhìn được ảnh mới thấy "
+            "sai. Giám khảo luật (rules) không nhìn ảnh: với nó v3 sẽ lọt."
+            + (" Ở đây sim-remote đọc lại hình vẽ demo; ảnh thật cần Claude vision." if kind != "claude"
+               else ""), head="Chỉ giám khảo nhìn ảnh mới bắt được")
+    else:
+        say(f"v3 tráo ảnh nhưng vẫn lọt: giám khảo {kind} không nhìn ảnh, kiểm cứng chỉ thấy PNG hợp "
+            "lệ. Đây đúng là chỗ cần giám khảo nhìn được ảnh.", head="Ảnh tráo lọt: luật không nhìn ảnh")
+    await settle(stage.cluster)
+    return {"kind": "images", "good": good, "bad": bad}
 
 
 SCENES: dict[int, tuple[str, Callable[..., Any]]] = {
@@ -705,4 +956,6 @@ SCENES: dict[int, tuple[str, Callable[..., Any]]] = {
     5: ("Rào 2PC: leader chết, máy kẹt bị cách ly", scene_5),
     6: ("Cài lỗi: bộ kiểm tra bắt", scene_6),
     7: ("Tải lên đứt giữa chừng, chạy tiếp", scene_7),
+    8: ("Ảnh container: bản tốt lên, bản có bước nguy hiểm bị thu hồi", scene_8),
+    9: ("Bộ ảnh: giám khảo nhìn ảnh", scene_9),
 }

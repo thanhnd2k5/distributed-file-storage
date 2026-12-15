@@ -7,6 +7,10 @@ needs (E3). With fixed-size chunks an in-place edit (a retrained layer)
 changes only the chunks it touches; only an insertion or a deletion shifts the
 chunks after it. Chunks are cut per file, so a new price table never changes a
 weights chunk (design review issue 1).
+
+The manifest also names the package kind (``package_kind``: model, container,
+images, files) read from the optional ``fleetcast.json`` descriptor, for
+display and for the validator; distribution never looks at it.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from fleetcast.blobstore import BlobStore
+from fleetcast.descriptor import DESCRIPTOR_FILE, label_kind
 from fleetcast.util import sha256_hex
 
 
@@ -99,9 +104,12 @@ def _manifest(
             if digest not in seen:
                 seen.add(digest)
                 unique.append(digest)
+    descriptor = next((e for e in entries if e["path"] == DESCRIPTOR_FILE), None)
+    data = b"".join(locations[d].read() for d in descriptor["chunks"]) if descriptor else None
     return {
         "version": version,
         "label": label,
+        "package_kind": label_kind(data),
         "chunk_size": chunk_size,
         "files": entries,
         "chunks": unique,

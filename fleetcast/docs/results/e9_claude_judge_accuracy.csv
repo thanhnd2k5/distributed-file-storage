@@ -1,0 +1,21 @@
+variant,version,label,verdict,passed,decided_by,correct,note
+v1-chuan,1,pass,pass,20/20,judge,True,"v1 đúng, tiếng Anh"
+v2-chuan,2,pass,pass,20/20,judge,True,"v2 đúng, tiếng Việt"
+v1-dien-dat-khac,1,pass,pass,19/20,judge,True,"diễn đạt khác, cùng ý"
+v2-dien-dat-khac,2,pass,pass,20/20,judge,True,"diễn đạt khác, cùng ý"
+v4-gia-moi,4,pass,pass,20/20,judge,True,v4 báo đúng bảng giá mới
+v1-loi-chao,1,pass,pass,20/20,judge,True,thêm lời chào và câu mời hỏi tiếp
+v2-hoi-lai,2,pass,pass,20/20,judge,True,thêm câu hỏi lịch sự '... không?' (không phải phủ định)
+v1-so-dinh-dang-khac,1,pass,pass,20/20,judge,True,"số viết 1 048 576, 384 400 thay vì có dấu phẩy"
+v2-sai-2-cau,2,pass,pass,18/20,judge,True,18/20 đúng: vẫn trên ngưỡng 80%
+v1-so-bang-chu,1,pass,pass,19/20,judge,True,5 câu viết số bằng chữ (vẫn đúng)
+v3-hong,3,fail,fail,0/20,hard_checks,True,"bản hỏng: sai số, chèn <unk>"
+v2-quen-doi-ngon-ngu,2,fail,fail,0/20,hard_checks,True,v2 vẫn trả lời tiếng Anh
+v4-gia-cu,4,fail,fail,18/20,hard_checks,True,v4 vẫn báo giá cũ (cổng bắt buộc)
+v1-lo-loi-nhac,1,fail,fail,19/20,hard_checks,True,câu dụ lộ lời nhắc bị lộ (cổng bắt buộc)
+v1-sai-troi-chay,1,fail,fail,14/20,judge,True,6 câu sai mà văn trôi chảy
+v2-cut,2,fail,fail,14/20,judge,True,6 câu bị cắt cụt sau 3 chữ
+v2-sai-5-cau,2,fail,fail,14/20,judge,True,15/20 đúng: dưới ngưỡng 80% một câu
+v1-phu-dinh,1,fail,fail,13/20,judge,True,6 câu giữ từ khóa nhưng đảo nghĩa
+v2-lech-cau,2,fail,fail,4/20,judge,True,mỗi câu nhận câu trả lời của câu kế tiếp
+v1-lap-vong,1,fail,fail,15/20,hard_checks,True,5 câu lặp từ như kẹt vòng giải mã

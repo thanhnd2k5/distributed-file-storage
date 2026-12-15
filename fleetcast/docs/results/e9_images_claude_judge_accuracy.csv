@@ -1,0 +1,9 @@
+variant,label,verdict,passed,decided_by,correct,note,failed
+i-v2-chuan,pass,pass,10/10,judge,True,"bản v2 của demo: thêm 2 sản phẩm, ảnh đúng mô tả",
+i-doi-ten,pass,pass,8/8,judge,True,"chỉ đổi tên hiển thị, ảnh giữ nguyên",
+i-dien-dat-khac,pass,pass,8/8,judge,True,"viết lại mô tả bằng lời khác, cùng nghĩa",
+i-trao-anh,fail,fail,8/10,judge,True,ảnh SKU-105 và SKU-106 bị tráo cho nhau,"SKU-105: Ảnh hiển thị 3 hình vuông màu cam, không khớp với 2 hình tròn màu tím trong mô tả.; SKU-106: Ảnh hiển thị 2 hình tròn màu tím, không khớp với 3 hình vuông màu cam trong mô tả."
+i-sai-mau,fail,fail,7/8,judge,True,"ảnh SKU-101 màu đỏ, mô tả nói màu vàng","SKU-101: Ảnh hiển thị hình tròn màu đỏ, không phải màu vàng như mô tả."
+i-sai-so-luong,fail,fail,7/8,judge,True,"ảnh SKU-104 có 2 ngôi sao, mô tả nói 3",SKU-104: Mô tả ghi 3 hình sao nhưng ảnh chỉ có 2 hình sao.
+i-sai-hinh,fail,fail,7/8,judge,True,"ảnh SKU-103 là hình vuông, mô tả nói tam giác",SKU-103: Mô tả nói hình tam giác nhưng ảnh chỉ có hai hình vuông màu xanh lá.
+i-anh-trang,fail,fail,3/4,hard_checks,True,ảnh SKU-102 trắng trơn (kiểm cứng),not_blank: ảnh trống (một màu): images/sku-102.png

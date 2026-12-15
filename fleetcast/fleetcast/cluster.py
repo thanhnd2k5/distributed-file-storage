@@ -224,11 +224,12 @@ class SimCluster:
         )
 
     # ------------------------------------------------------------ releases --
-    def demo_package(self, version: int, weights_size: int = 512 * 1024) -> Package:
+    def demo_package(self, version: int, weights_size: int = 512 * 1024,
+                     kind: str = "model") -> Package:
         from fleetcast.demo_data import demo_files
 
         return package_from_bytes(version, f"v{version}",
-                                  demo_files(version, weights_size, self.spec.chunk_size),
+                                  demo_files(version, weights_size, self.spec.chunk_size, kind),
                                   self.spec.chunk_size)
 
     async def publish(self, package: Package, approve: bool = False, notes: str = "") -> PublishResult:

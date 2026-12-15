@@ -10,6 +10,10 @@ application is an assistant. On ``load`` it reads its version's package:
   build. The check reads the whole file once, in a worker thread so the event
   loop keeps serving heartbeats (N8).
 
+A package whose ``fleetcast.json`` descriptor names another kind (container,
+images, files) is not an assistant: the app only records the kind and replies
+"<kind> vN đang chạy" (the core is content-agnostic; the app is the plug-in).
+
 ``MockAssistant`` answers deterministically (no model; tests and the
 simulator). ``LlamaCppAssistant`` sends the same prompt and price table to a
 llama.cpp server (temperature 0, fixed seed). One process serves both the
@@ -35,6 +39,7 @@ from fleetcast.demo_data import (
     price_question,
     weights_state,
 )
+from fleetcast.descriptor import DESCRIPTOR_FILE, label_kind
 from fleetcast.evalset import parse_prompt
 
 Reader = Callable[[str], bytes]
@@ -47,6 +52,7 @@ class Loaded:
     prompt: dict[str, str]
     prices: dict[str, int] = field(default_factory=dict)
     weights: str = "unknown"  # ok | bad | unknown
+    kind: str = "model"  # the package kind from fleetcast.json
 
     @property
     def lang(self) -> str:
@@ -73,6 +79,11 @@ class App(ABC):
         return {v: loaded.prompt for v, loaded in self.versions.items()}
 
     async def load(self, version: int, read: Reader) -> None:
+        descriptor = _optional(read, DESCRIPTOR_FILE)
+        kind = label_kind(descriptor)
+        if kind != "model":
+            self.versions[version] = Loaded({}, kind=kind)
+            return
         prompt = parse_prompt(read("model/prompt.txt").decode("utf-8"))
         prices_raw = _optional(read, "data/prices.json")
         prices = {str(k): int(v) for k, v in json.loads(prices_raw).items()} if prices_raw else {}
@@ -88,6 +99,11 @@ class App(ABC):
 
     @abstractmethod
     async def handle(self, question: str, version: int) -> str: ...
+
+    def other_kind(self, version: int) -> str | None:
+        """The reply for a version that is not a model package, else None."""
+        loaded = self.versions[version]
+        return None if loaded.kind == "model" else f"{loaded.kind} v{version} đang chạy"
 
 
 def _normalise(text: str) -> str:
@@ -109,6 +125,8 @@ def _break(answer: str) -> str:
 
 class MockAssistant(App):
     async def handle(self, question: str, version: int) -> str:
+        if (reply := self.other_kind(version)) is not None:
+            return reply
         loaded = self.versions[version]
         lang = loaded.lang if loaded.lang in ("en", "vi") else "en"
         key = _normalise(question)
@@ -146,6 +164,8 @@ class LlamaCppAssistant(App):
         return system
 
     async def handle(self, question: str, version: int) -> str:
+        if (reply := self.other_kind(version)) is not None:
+            return reply
         import httpx
 
         body = {

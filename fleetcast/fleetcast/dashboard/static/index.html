@@ -3,733 +3,93 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>FleetCast · bảng điều khiển</title>
-<style>
-  :root {
-    color-scheme: dark;
-    --page: #0b0b0b; --surface: #191919; --raised: #222222;
-    --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
-    --border: rgba(255, 255, 255, 0.10);
-    --v1: #338ced; --v2: #e76624; --v3: #00a888;
-    --s-origin: #d28e05; --s-p2p: #e24d8b; --s-xroom: #9887ef;
-    --good: #0aac23; --warn: #fbb315; --bad: #dc3c3d;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--page); color: var(--ink);
-         font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 12px 14px 4px; }
-  .brand { font-size: 16px; font-weight: 650; letter-spacing: .2px; }
-  .chip { display: inline-block; padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px;
-          font-size: 11px; color: var(--ink2); margin-left: 6px; font-weight: 500; }
-  #raftline { color: var(--ink); }
-  #raftline b { font-weight: 600; }
-  #conn { margin-left: auto; color: var(--ink2); }
-  #scale { padding: 0 14px 10px; font-size: 12px; color: var(--ink2); }
-  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; min-width: 0; }
-  h2 { font-size: 13px; font-weight: 600; margin: 0 0 8px; }
-  h3 { font-size: 12px; font-weight: 600; margin: 10px 0 4px; color: var(--ink2); }
-  .grid { display: grid; gap: 12px; padding: 0 14px 14px;
-          grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 400px;
-          grid-template-areas: "scene scene side" "map map side" "life bw side" "faults events events"; }
-  #p-scene { grid-area: scene; } #p-map { grid-area: map; } .side { grid-area: side; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-  #p-life { grid-area: life; } #p-bw { grid-area: bw; position: relative; } #p-faults { grid-area: faults; } #p-events { grid-area: events; }
-  @media (max-width: 1200px) {
-    .grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "scene" "map" "side" "life" "bw" "faults" "events"; }
-  }
-  button { background: var(--raised); color: var(--ink); border: 1px solid var(--border); border-radius: 6px;
-           padding: 5px 10px; font: inherit; cursor: pointer; }
-  button:hover:not(:disabled) { background: var(--grid); }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  button.primary { border-color: rgba(255,255,255,0.28); }
-  select, input[type=text] { background: var(--page); color: var(--ink); border: 1px solid var(--border);
-                             border-radius: 6px; padding: 5px 8px; font: inherit; }
-  input[type=text] { width: 100%; }
-  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
-  .row .lbl { color: var(--ink2); font-size: 12px; min-width: 92px; }
-  .muted { color: var(--ink2); }
-  .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; }
-  .ic { display: inline-block; min-width: 1.1em; text-align: center; font-weight: 700; }
-  .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); } .idle { color: var(--ink2); }
-  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
-  .hint { font-size: 12px; color: var(--ink2); margin: 4px 0 0; }
-
-  /* scene bar */
-  #scenes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  #scenes button.on { border-color: var(--ink); }
-  #banner { margin-top: 10px; min-height: 44px; }
-  #banner .title { font-weight: 600; }
-  #banner ol { margin: 6px 0 0; padding-left: 18px; }
-  #banner li { color: var(--ink2); }
-  #banner li:last-child { color: var(--ink); }
-
-  /* map */
-  svg text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
-  .t-id { fill: var(--ink); font-weight: 600; font-size: 13px; }
-  .t-sm { fill: var(--ink); font-size: 11px; }
-  .t-mu { fill: var(--ink2); font-size: 11px; }
-  .t-ax { fill: var(--ink2); font-size: 11px; font-variant-numeric: tabular-nums; }
-  .t-v { fill: #ffffff; font-size: 13px; font-weight: 700; }
-  .f-good { fill: var(--good); font-weight: 700; } .f-bad { fill: var(--bad); font-weight: 700; } .f-warn { fill: var(--warn); font-weight: 700; }
-  #legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink2); font-size: 12px; margin-top: 6px; }
-
-  /* invariants */
-  #inv { list-style: none; margin: 0; padding: 0; }
-  #inv li { display: grid; grid-template-columns: 20px 26px 1fr auto; gap: 6px; align-items: baseline;
-            padding: 5px 6px; border-radius: 6px; }
-  #inv li.fail { cursor: pointer; }
-  #inv li.fail:hover, #inv li.sel { background: var(--raised); }
-  #inv .st { font-size: 12px; color: var(--ink2); text-align: right; white-space: nowrap; }
-  #invdetail { margin-top: 6px; }
-  #invdetail .v { border-top: 1px solid var(--border); padding: 6px 0; }
-  #invdetail pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-all; color: var(--ink2);
-                   max-height: 160px; overflow: auto; background: var(--page); padding: 6px; border-radius: 6px; }
-
-  /* judge + ask */
-  .jrow { border-top: 1px solid var(--border); padding: 6px 0; }
-  .jrow:first-child { border-top: 0; }
-  #answers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
-  .ans { background: var(--page); border: 1px solid var(--border); border-radius: 6px; padding: 8px; min-height: 64px; }
-  .ans .h { font-weight: 600; margin-bottom: 4px; }
-
-  /* tables */
-  table { border-collapse: collapse; width: 100%; font-size: 12px; }
-  th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
-  th { color: var(--ink2); font-weight: 500; }
-  td.n, th.n { text-align: right; }
-  details { margin-top: 6px; color: var(--ink2); }
-  tr.cur td { background: var(--raised); }
-
-  /* bandwidth */
-  #bwhead { font-size: 12px; margin-bottom: 6px; }
-  #bwhead b { font-weight: 600; }
-  #bwlegend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--ink2); font-size: 12px; margin-bottom: 4px; }
-  #bwtip { position: absolute; pointer-events: none; background: var(--page); border: 1px solid var(--border);
-           border-radius: 6px; padding: 6px 8px; font-size: 12px; display: none; white-space: nowrap; }
-
-  /* events */
-  #events { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow: auto; }
-  #events li { padding: 2px 0; border-bottom: 1px solid #222; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #events .t { color: var(--ink2); display: inline-block; width: 64px; text-align: right; margin-right: 10px; }
-
-  #toast { position: fixed; right: 16px; bottom: 16px; max-width: 460px; background: var(--raised);
-           border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; display: none; }
-</style>
-</head>
-<body>
-<header>
-  <div class="brand">FleetCast <span class="chip" id="mode">…</span></div>
-  <div id="raftline" class="muted">Đang kết nối…</div>
-  <div id="conn"><span class="ic idle">○</span> chưa kết nối</div>
-</header>
-<div id="scale"></div>
-
-<main class="grid">
-  <section class="panel" id="p-scene" aria-label="Cảnh demo">
-    <div id="scenes"></div>
-    <div id="banner" class="muted">Chọn một cảnh để chạy. Mỗi cảnh tự dựng lại điểm xuất phát nếu cần.</div>
-  </section>
-
-  <section class="panel" id="p-map">
-    <h2>Bản đồ cụm</h2>
-    <svg id="map" viewBox="0 0 960 444" width="100%" role="img" aria-label="Bản đồ cụm FleetCast"></svg>
-    <div id="legend"></div>
-  </section>
-
-  <div class="side">
-    <section class="panel" id="p-inv">
-      <h2>Bất biến I1–I6</h2>
-      <ul id="inv"></ul>
-      <div class="row" style="margin-top:8px;margin-bottom:0">
-        <button id="btn-check" title="Mọi máy ghi trạng thái cuối (snapshot), rồi chạy bộ kiểm tra">Chụp trạng thái + kiểm tra</button>
-        <span id="invmeta" class="muted" style="font-size:12px"></span>
-      </div>
-      <div id="invdetail"></div>
-    </section>
-
-    <section class="panel" id="p-judge">
-      <h2>Giám khảo</h2>
-      <div class="row"><span id="judgehead" class="muted"></span></div>
-      <div class="row">
-        <select id="judgekind" aria-label="Loại giám khảo"></select>
-        <button id="btn-judgekind">Đổi giám khảo</button>
-        <button id="btn-judge" style="margin-left:auto">Chặn mạng giám khảo</button>
-      </div>
-      <div id="judge"></div>
-      <p class="hint">Giám khảo chỉ chấm bộ đề cố định trong gói (eval/cases.json). Câu hỏi thật của người dùng (shadow) chỉ được đếm và kiểm khói, không gửi cho giám khảo.</p>
-    </section>
-
-    <section class="panel" id="p-ask">
-      <h2>Hỏi cùng một câu ở cả 3 phòng</h2>
-      <form id="askform" class="row" style="flex-wrap:nowrap">
-        <input type="text" id="question" value="What is the capital of Vietnam?" aria-label="Câu hỏi">
-        <button class="primary" type="submit">Hỏi</button>
-      </form>
-      <div id="answers"></div>
-    </section>
-  </div>
-
-  <section class="panel" id="p-life">
-    <h2>Vòng đời phiên bản (log Raft)</h2>
-    <table id="life"></table>
-    <div id="commit" class="hint"></div>
-    <h3>Trưởng phòng do Raft giao</h3>
-    <table id="rooms"></table>
-    <h3>Rào sẵn sàng (2PC) và cách ly</h3>
-    <div id="tpc" style="font-size:12px"></div>
-  </section>
-
-  <section class="panel" id="p-bw">
-    <h2>Băng thông (MB cộng dồn)</h2>
-    <div id="bwhead"></div>
-    <div id="bwlegend"></div>
-    <svg id="bw" viewBox="0 0 560 210" width="100%" role="img" aria-label="Byte từ origin, trong phòng và giữa các phòng theo thời gian"></svg>
-    <div id="bwtip"></div>
-    <h2 style="margin-top:8px">Số bản origin đã gửi cho phần mới của mỗi phiên bản</h2>
-    <table id="copies"></table>
-    <details><summary>Bảng số liệu băng thông</summary><table id="bwtable"></table></details>
-  </section>
-
-  <section class="panel" id="p-faults">
-    <h2>Gây lỗi và lệnh quản trị</h2>
-    <div class="row">
-      <span class="lbl">Máy</span>
-      <select id="node" aria-label="Máy"></select>
-      <button data-sim id="btn-kill">Tắt</button>
-      <button data-sim id="btn-restart">Bật lại</button>
-      <button id="btn-slow">Làm chậm</button>
-      <button id="btn-unslow">Bỏ chậm</button>
-      <button data-sim id="btn-stall" title="Máy vẫn sống và gửi nhịp tim nhưng không tải được khối nào">Làm kẹt tải</button>
-      <button data-sim id="btn-unstall">Gỡ kẹt</button>
-    </div>
-    <div class="row">
-      <span class="lbl">Phòng</span>
-      <select id="room" aria-label="Phòng"><option>A</option><option>B</option><option>C</option></select>
-      <button id="btn-split" title="Nửa đầu phòng không nói chuyện được với nửa sau (bảng chặn trong code)">Chia đôi phòng</button>
-      <button id="btn-heal">Nối lại mạng</button>
-      <button id="btn-corrupt">Làm hỏng khối kế tiếp từ trưởng phòng</button>
-    </div>
-    <div class="row">
-      <span class="lbl">Origin</span>
-      <button data-sim id="btn-killraft">Tắt leader Raft</button>
-    </div>
-    <div class="row">
-      <span class="lbl">Quản trị viên</span>
-      <button data-sim id="btn-rollback" title="Phát hành bản mới (số lớn hơn) mang tệp của bản trước; ký bằng khóa operator">Quay lại bản trước</button>
-      <button data-sim id="btn-revoke" title="Ghi cờ thu hồi cho phiên bản đang bay; ký bằng khóa operator">Thu hồi bản đang bay</button>
-    </div>
-    <div class="row">
-      <span class="lbl">Làm lại</span>
-      <select id="resetbug" aria-label="Lỗi cài sẵn khi làm lại"><option value="">không cài lỗi</option></select>
-      <button data-sim id="btn-reset">Làm lại từ đầu</button>
-    </div>
-    <p class="hint" id="faulthint"></p>
-  </section>
-
-  <section class="panel" id="p-events">
-    <div class="row" style="justify-content:space-between;margin-bottom:4px">
-      <h2 style="margin:0">Sự kiện (mới nhất trên cùng)</h2>
-      <label class="muted"><input type="checkbox" id="allevents"> kèm lưu lượng khối</label>
-    </div>
-    <ol id="events" class="mono"></ol>
-  </section>
-</main>
-<div id="toast" role="status"></div>
-
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23338ced' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='1.8'/%3E%3Cpath d='M8.6 8.6a4.8 4.8 0 0 0 0 6.8M15.4 8.6a4.8 4.8 0 0 1 0 6.8M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8'/%3E%3C/svg%3E">
 <script>
-"use strict";
-const VC = {1: "#338ced", 2: "#e76624", 3: "#00a888"};
-const vc = (v) => VC[v] || "#6b6b6b";
-const SERIES = [
-  {i: 1, color: "#d28e05", name: "Origin → máy"},
-  {i: 2, color: "#e24d8b", name: "Máy ↔ máy"},
-  {i: 3, color: "#9887ef", name: "Giữa các phòng"},
-];
-const STATE_VI = {uploaded: "đã tải lên", trial: "đang thử", approved: "đã duyệt", committing: "đang chốt",
-                  current: "hiện hành", retired: "đã thay", dead: "đã thu hồi"};
-const STAGE_VI = {waiting: "chờ", asking: "đang hỏi bản thử", judging: "đang chấm", judged: "đã chấm",
-                  decided: "đã gửi phán quyết", no_verdict: "chưa có phán quyết"};
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-const $ = (id) => document.getElementById(id);
-let F = null;
-let selectedInv = null;
-let hoverT = null;
-let lastNodes = "";
-let lastDetail = "";
-let lastScenes = "";
-let lastKinds = "";
-
-/* ------------------------------------------------------------ network */
-function connect() {
-  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
-  ws.onopen = () => { $("conn").innerHTML = '<span class="ic good">●</span> đã kết nối'; };
-  ws.onmessage = (e) => {
-    try { F = JSON.parse(e.data); render(F); } catch (err) { console.error(err); }
-  };
-  ws.onclose = () => {
-    $("conn").innerHTML = '<span class="ic warn">⚠</span> mất kết nối, thử lại…';
-    setTimeout(connect, 1000);
-  };
-  ws.onerror = () => ws.close();
-}
-
-let toastTimer = null;
-function toast(text, bad) {
-  const el = $("toast");
-  el.innerHTML = (bad ? '<span class="ic bad">✕</span> ' : '<span class="ic good">✓</span> ') + esc(text);
-  el.style.display = "block";
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.style.display = "none"; }, 4500);
-}
-
-async function post(url, body) {
-  try {
-    const res = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"},
-                                  body: JSON.stringify(body || {})});
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) { toast(data.detail || res.statusText, true); return null; }
-    return data;
-  } catch (err) { toast(String(err), true); return null; }
-}
-
-async function act(name, body, done) {
-  const data = await post("/api/action/" + name, body);
-  if (data) toast(done ? done(data) : name + (data.node ? " → " + data.node : "") + " xong");
-}
-
-/* -------------------------------------------------------------- render */
-function render(f) {
-  renderHeader(f);
-  renderScenes(f);
-  renderMap(f);
-  renderLife(f);
-  renderInv(f);
-  renderJudge(f);
-  renderBw(f);
-  renderEvents(f);
-  syncControls(f);
-}
-
-function swv(v) { return `<span class="sw" style="background:${vc(v)}"></span>v${v}`; }
-
-function renderHeader(f) {
-  $("mode").textContent = f.mode === "sim" ? "mô phỏng" : "cụm thật";
-  const r = f.raft || {};
-  const parts = [];
-  parts.push("Hiện hành <b>" + (r.current ? swv(r.current) : "—") + "</b>" + (r.current ? ` (Raft #${r.current_index})` : ""));
-  parts.push("Thử <b>" + (r.trial ? swv(r.trial) : "—") + "</b>");
-  if (r.deaths && r.deaths.length) parts.push("Thu hồi " + r.deaths.map((d) => `v${d.version} (#${d.index})`).join(", "));
-  parts.push("Leader Raft " + (r.leader ? `<b>${esc(r.leader)}</b> (nhiệm kỳ ${r.term})` : '<span class="ic warn">⚠</span> chưa có'));
-  if (r.open_tx) parts.push(`Rào 2PC đang mở cho v${r.open_tx.version}`);
-  if (r.quarantined && r.quarantined.length) parts.push('<span class="ic warn">⛔</span> cách ly ' + r.quarantined.map((q) => esc(q.node)).join(", "));
-  if (f.bugs && f.bugs.length) parts.push(`<span class="ic warn">⚠</span> lỗi cài sẵn: ${esc(f.bugs.join(", "))}`);
-  $("raftline").innerHTML = parts.join(" · ");
-  const s = f.scale || {};
-  $("scale").textContent = f.mode === "sim"
-    ? `Bản thu nhỏ của bài toán thật: ${s.machines} máy trong ${s.rooms} phòng, gói ${s.package_mb ? s.package_mb + " MB" : "vài MB"} chia khối ${s.chunk_kb} KB (bài toán thật: tệp mô hình cỡ GB, khối 8 MB, nhiều máy hơn). Chậm, mất mạng và chia đôi phòng được mô phỏng trong code (giới hạn tốc độ kiểu token bucket, độ trễ, bảng chặn), không phải trên mạng vật lý.`
-    : `Cụm thật: ${s.machines} máy trong ${s.rooms} phòng, khối ${s.chunk_kb} KB. Chậm và chặn mạng vẫn được giả lập trong code qua Control/SetFault (bảng chặn, token bucket), không phải tc/iptables.`;
-}
-
-function renderScenes(f) {
-  const key = JSON.stringify([f.scenes, f.bug_names, f.mode]);
-  if (key !== lastScenes) {
-    lastScenes = key;
-    const labels = f.bug_labels || {};
-    let h = "";
-    for (const [n, title] of Object.entries(f.scenes || {})) {
-      h += `<button data-scene="${n}" ${f.mode === "sim" ? "" : "disabled"}>${n} · ${esc(title)}</button>`;
-      if (n === "6") {
-        h += '<select id="bug" aria-label="Lỗi cho cảnh 6">' +
-             (f.bug_names || []).map((b) => `<option value="${esc(b)}" ${b === f.bug_default ? "selected" : ""}>${esc(b)} — ${esc(labels[b] || "")}</option>`).join("") +
-             "</select>";
-      }
-    }
-    if (f.mode !== "sim") h += '<span class="hint">Cảnh demo chỉ chạy ở chế độ mô phỏng.</span>';
-    $("scenes").innerHTML = h;
-    document.querySelectorAll("[data-scene]").forEach((b) => {
-      b.onclick = async () => {
-        const n = b.dataset.scene;
-        const body = n === "6" ? {bug: $("bug").value} : {};
-        const data = await post("/api/scene/" + n, body);
-        if (data) toast("Bắt đầu cảnh " + n);
-      };
-    });
-    $("resetbug").innerHTML = '<option value="">không cài lỗi</option>' +
-      (f.bug_names || []).map((b) => `<option value="${esc(b)}">cài lỗi ${esc(b)}</option>`).join("");
-  }
-  const s = f.scene || {};
-  document.querySelectorAll("[data-scene]").forEach((b) => {
-    b.classList.toggle("on", String(s.n) === b.dataset.scene && s.status === "running");
-    b.disabled = f.mode !== "sim" || s.status === "running";
-  });
-  if (!s.n) return;
-  let state = "";
-  if (s.status === "running") state = '<span class="ic idle">⏳</span> đang chạy';
-  else if (s.status === "done") state = '<span class="ic good">✓</span> xong';
-  else if (s.status === "failed") state = '<span class="ic bad">✕</span> lỗi';
-  else state = '<span class="ic idle">○</span> ' + esc(s.status);
-  const end = s.ended ?? f.t;
-  let h = `<div><span class="title">Cảnh ${s.n} · ${esc(s.title)}</span> — ${state} (${(end - (s.started || 0)).toFixed(1)} s)</div>`;
-  if (s.log && s.log.length) h += "<ol>" + s.log.slice(-8).map((l) => `<li>${esc(l.text)}</li>`).join("") + "</ol>";
-  if (s.error) h += `<div><span class="ic bad">✕</span> ${esc(s.error)}</div>`;
-  $("banner").innerHTML = h;
-  $("banner").classList.remove("muted");
-}
-
-function downloading(p) {
-  let best = null;
-  for (const [v, pr] of Object.entries(p.progress || {})) {
-    const ver = +v;
-    if ((p.dead || []).includes(ver)) continue;
-    if (pr[0] < pr[1] && (best === null || ver > best.v)) best = {v: ver, held: pr[0], total: pr[1]};
-  }
-  return best;
-}
-
-function machineCard(p, x, y) {
-  const w = 135, h = 92, v = p.active || 0, down = !p.alive;
-  let s = `<g opacity="${down ? 0.55 : 1}"><title>${esc(p.id)}: v${v}${down ? " (tắt)" : ""}${p.assign_index ? " · phân công Raft #" + p.assign_index : ""}</title>`;
-  s += `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="#0b0b0b" stroke="${p.quarantined ? "#fbb315" : "rgba(255,255,255,0.14)"}" ${down ? 'stroke-dasharray="4 3"' : ""}/>`;
-  s += `<path d="M${x + 8},${y} H${x + 36} V${y + h} H${x + 8} Q${x},${y + h} ${x},${y + h - 8} V${y + 8} Q${x},${y} ${x + 8},${y} Z" fill="${v ? vc(v) : "#303030"}"/>`;
-  s += `<text x="${x + 18}" y="${y + h / 2 + 5}" text-anchor="middle" class="t-v">${v ? "v" + v : "—"}</text>`;
-  const tx = x + 44;
-  s += `<text x="${tx}" y="${y + 17}" class="t-id">${esc(p.id)}</text>`;
-  if (p.alive && p.leader === p.id) s += `<text x="${x + w - 8}" y="${y + 17}" text-anchor="end" class="t-sm">♛ #${p.assign_index}</text>`;
-  let status;
-  if (down) status = '<tspan class="f-bad">✕</tspan> tắt';
-  else if (p.quarantined) status = '<tspan class="f-warn">⛔</tspan> bị cách ly';
-  else if (p.stalled) status = '<tspan class="f-warn">⚠</tspan> kẹt tải';
-  else if (p.cut) status = '<tspan class="f-warn">⚠</tspan> cắt mạng';
-  else if (p.slow) status = '<tspan class="f-warn">⚠</tspan> chậm';
-  else if (p.leader === p.id) status = "trưởng phòng";
-  else status = p.leader ? `theo ${esc(p.leader)} · #${p.assign_index}` : "chưa có trưởng";
-  s += `<text x="${tx}" y="${y + 32}" class="${down || p.cut || p.slow || p.stalled || p.quarantined ? "t-sm" : "t-mu"}">${status}</text>`;
-  const d = p.alive ? downloading(p) : null;
-  if (d) {
-    const pct = d.total ? d.held / d.total : 0;
-    s += `<rect x="${tx}" y="${y + 40}" width="84" height="4" rx="2" fill="#303030"/>`;
-    s += `<rect x="${tx}" y="${y + 40}" width="${Math.max(2, 84 * pct).toFixed(1)}" height="4" rx="2" fill="${vc(d.v)}"/>`;
-    s += `<text x="${tx}" y="${y + 58}" class="t-sm">↓ v${d.v} ${Math.round(pct * 100)}%</text>`;
-  } else if (p.alive) {
-    const have = Object.entries(p.progress || {}).filter(([v2, pr]) => pr[0] >= pr[1] && !(p.dead || []).includes(+v2)).map(([v2]) => "v" + v2);
-    if (have.length) s += `<text x="${tx}" y="${y + 58}" class="t-mu">có ${have.join(" ")}</text>`;
-  }
-  if (p.app) {
-    const loaded = (p.loaded || []).map((lv) => "v" + lv + (lv > (p.active || 0) ? "(thử)" : "")).join(" ");
-    s += `<text x="${tx}" y="${y + 72}" class="t-mu">app ${loaded || "—"}</text>`;
-  }
-  if ((p.dead || []).length) s += `<text x="${tx}" y="${y + 86}" class="t-mu">thu hồi ${p.dead.map((dv) => "v" + dv).join(" ")}</text>`;
-  return s + "</g>";
-}
-
-function renderMap(f) {
-  const W = 960;
-  const r = f.raft || {};
-  let s = "";
-  s += '<text x="16" y="22" class="t-mu">Origin · Raft</text>';
-  const ow = 170, oh = 60, og = 24, ox0 = (W - (3 * ow + 2 * og)) / 2;
-  (f.origins || []).forEach((o, i) => {
-    const x = ox0 + i * (ow + og), y = 28;
-    s += `<g opacity="${o.alive ? 1 : 0.55}"><rect x="${x}" y="${y}" width="${ow}" height="${oh}" rx="8" fill="#0b0b0b" stroke="${o.leader ? "#efefef" : "rgba(255,255,255,0.14)"}" stroke-width="${o.leader ? 2 : 1}" ${o.alive ? "" : 'stroke-dasharray="4 3"'}/>`;
-    s += `<text x="${x + 12}" y="${y + 20}" class="t-id">${esc(o.id)}</text>`;
-    const role = !o.alive ? '<tspan class="f-bad">✕</tspan> tắt' : (o.leader ? "★ leader" : esc(o.role)) + ` · nhiệm kỳ ${o.term}`;
-    s += `<text x="${x + 12}" y="${y + 37}" class="t-sm">${role}</text>`;
-    s += `<text x="${x + 12}" y="${y + 52}" class="t-mu">commit #${o.commit}</text></g>`;
-  });
-  const rooms = {};
-  (f.peers || []).forEach((p) => { (rooms[p.group] = rooms[p.group] || []).push(p); });
-  const assigned = {};
-  (r.rooms || []).forEach((x) => { assigned[x.room] = x; });
-  const names = Object.keys(rooms).sort();
-  const cw = 300, gap = 20, rx0 = (W - (names.length * cw + (names.length - 1) * gap)) / 2, ry = 116;
-  names.forEach((room, ri) => {
-    const x0 = rx0 + ri * (cw + gap);
-    const members = rooms[room];
-    const a = assigned[room];
-    s += `<line x1="${W / 2}" y1="${28 + oh}" x2="${x0 + cw / 2}" y2="${ry}" stroke="#303030"/>`;
-    s += `<rect x="${x0}" y="${ry}" width="${cw}" height="236" rx="10" fill="#191919" stroke="rgba(255,255,255,0.10)"/>`;
-    s += `<text x="${x0 + 12}" y="${ry + 20}" class="t-id">Phòng ${esc(room)}${room === f.trial_group ? " · phòng thử" : ""}</text>`;
-    s += `<text x="${x0 + cw - 12}" y="${ry + 20}" text-anchor="end" class="t-sm">${a && a.leader ? `♛ ${esc(a.leader)} · Raft #${a.index}` : '<tspan class="f-warn">⚠</tspan> chưa có trưởng phòng'}</text>`;
-    members.forEach((p, i) => {
-      s += machineCard(p, x0 + 10 + (i % 2) * 145, ry + 32 + Math.floor(i / 2) * 102);
-    });
-  });
-  const boxes = [];
-  (f.gateways || []).forEach((g) => {
-    let l2, l3;
-    if (g.alive === null || g.alive === undefined) {
-      l2 = "trạng thái qua log";
-      l3 = g.last_log_s != null ? `log ${g.last_log_s}s trước` : "chưa có log";
-    } else if (!g.alive) { l2 = '<tspan class="f-bad">✕</tspan> tắt'; l3 = ""; }
-    else {
-      l2 = `phục vụ ${g.current ? "v" + g.current + " (#" + g.current_index + ")" : "—"} · ${g.ready} máy sẵn`;
-      l3 = g.trial ? `shadow sang v${g.trial} (phòng ${esc(f.trial_group)})` : `${g.delivered} câu đã trả lời`;
-    }
-    boxes.push({id: g.id, l2, l3, alive: g.alive !== false});
-  });
-  const val = f.validator || {};
-  boxes.push({
-    id: val.id || "validator",
-    l2: val.alive === false ? '<tspan class="f-bad">✕</tspan> không trả lời' : `giám khảo ${esc(val.judge || "?")}`,
-    l3: val.blocked ? '<tspan class="f-warn">⚠</tspan> mạng tới giám khảo bị chặn' : (val.alive === false ? "" : '<tspan class="f-good">✓</tspan> mạng thông'),
-    alive: val.alive !== false,
-  });
-  const bw = 230, bg = 20, bx0 = (W - (boxes.length * bw + (boxes.length - 1) * bg)) / 2, by = 372;
-  s += `<text x="16" y="${by - 6}" class="t-mu">Gateway · Validator</text>`;
-  boxes.forEach((b, i) => {
-    const x = bx0 + i * (bw + bg);
-    s += `<g opacity="${b.alive ? 1 : 0.55}"><rect x="${x}" y="${by}" width="${bw}" height="62" rx="8" fill="#0b0b0b" stroke="rgba(255,255,255,0.14)" ${b.alive ? "" : 'stroke-dasharray="4 3"'}/>`;
-    s += `<text x="${x + 12}" y="${by + 20}" class="t-id">${esc(b.id)}</text>`;
-    s += `<text x="${x + 12}" y="${by + 37}" class="t-sm">${b.l2}</text>`;
-    s += `<text x="${x + 12}" y="${by + 53}" class="t-mu">${b.l3}</text></g>`;
-  });
-  $("map").innerHTML = s;
-  $("legend").innerHTML =
-    [1, 2, 3].map((v) => `<span>${swv(v)}</span>`).join("") +
-    '<span>♛ trưởng phòng · #n = chỉ số Raft của lệnh giao</span><span>↓ đang tải</span>' +
-    '<span><span class="ic bad">✕</span> tắt</span><span><span class="ic warn">⛔</span> bị Raft cách ly</span>' +
-    '<span><span class="ic warn">⚠</span> cắt mạng / chậm / kẹt tải</span>';
-}
-
-function renderLife(f) {
-  const r = f.raft || {};
-  const V = r.versions || [];
-  $("life").innerHTML = V.length
-    ? '<tr><th>Phiên bản</th><th>Trạng thái</th><th class="n">từ Raft #</th><th class="n">tạo ở #</th></tr>' +
-      V.map((v) => `<tr class="${v.state === "current" ? "cur" : ""}"><td>${swv(v.version)} <span class="muted">${esc(v.label !== "v" + v.version ? v.label : "")}</span></td>` +
-        `<td>${v.state === "dead" ? '<span class="ic bad">✕</span> ' : v.state === "current" ? '<span class="ic good">✓</span> ' : ""}${esc(STATE_VI[v.state] || v.state)}</td>` +
-        `<td class="n">${v.state_index ?? "—"}</td><td class="n">${v.index ?? "—"}</td></tr>`).join("")
-    : '<tr><td class="muted">Chưa có phiên bản nào trong log Raft.</td></tr>';
-  const deaths = (r.deaths || []).map((d) => `v${d.version} thu hồi ở #${d.index} (${esc(d.by)})`);
-  $("commit").innerHTML = (r.current
-    ? `Điểm chốt: v${r.current} thành hiện hành ở Raft #${r.current_index} — một lệnh duy nhất vừa ghi quyết định 2PC vừa đổi bản hiện hành.`
-    : "Chưa có bản hiện hành.") + (deaths.length ? "<br>" + deaths.join(" · ") : "") +
-    (r.history && r.history.length ? `<br>Thứ tự lên hiện hành: ${r.history.map((v) => "v" + v).join(" → ")}` : "");
-  const R = r.rooms || [];
-  $("rooms").innerHTML = R.length
-    ? '<tr><th>Phòng</th><th>Trưởng phòng</th><th class="n">giao ở Raft #</th><th class="n">máy sống</th></tr>' +
-      R.map((x) => `<tr><td>${esc(x.room)}${x.room === f.trial_group ? " (thử)" : ""}</td><td>${x.leader ? "♛ " + esc(x.leader) : '<span class="ic warn">⚠</span> chưa có'}</td><td class="n">${x.index}</td><td class="n">${x.live}</td></tr>`).join("")
-    : '<tr><td class="muted">Raft chưa ghi danh sách phòng.</td></tr>';
-  const parts = [];
-  if (r.open_tx) parts.push(`<span class="ic idle">⏳</span> ${esc(r.open_tx.txid)} cho v${r.open_tx.version}: chờ ${r.open_tx.participants} máy sẵn sàng (mở ở #${r.open_tx.start_index})`);
-  if (r.last_tx) {
-    const t = r.last_tx;
-    parts.push((t.state === "commit" ? '<span class="ic good">✓</span> CHỐT ' : '<span class="ic bad">✕</span> HỦY ') +
-      `${esc(t.txid)} cho v${t.version} ở #${t.decision_index} (${t.participants} máy)` + (t.reason ? ` — ${esc(t.reason)}` : ""));
-  }
-  const strikes = Object.entries(r.strikes || {}).filter(([, n]) => n > 0);
-  if (strikes.length) parts.push("Lỗi rào: " + strikes.map(([n, k]) => `${esc(n)} ×${k}`).join(", "));
-  parts.push((r.quarantined || []).length
-    ? '<span class="ic warn">⛔</span> Cách ly: ' + r.quarantined.map((q) => `${esc(q.node)} (từ #${q.index})`).join(", ") + " — rào sau không chờ máy này; gỡ khi nó chạy bản chốt sau đó."
-    : '<span class="muted">Không máy nào bị cách ly.</span>');
-  $("tpc").innerHTML = parts.map((p) => `<div>${p}</div>`).join("");
-}
-
-function renderInv(f) {
-  const inv = f.invariants || {items: []};
-  let h = "";
-  for (const it of inv.items) {
-    const icon = it.state === "pass" ? '<span class="ic good">✓</span>' : it.state === "fail" ? '<span class="ic bad">✕</span>' : '<span class="ic idle">○</span>';
-    const label = it.state === "pass" ? `ĐẠT · ${it.checked} lần kiểm` : it.state === "fail" ? `VI PHẠM · ${it.count}` : "chưa có dữ liệu";
-    h += `<li class="${it.state === "fail" ? "fail" : ""} ${selectedInv === it.id ? "sel" : ""}" data-inv="${it.id}">${icon}<b>${it.id}</b><span>${esc(it.title)}</span><span class="st">${label}</span></li>`;
-  }
-  $("inv").innerHTML = h;
-  document.querySelectorAll("#inv li.fail").forEach((li) => {
-    li.onclick = () => { selectedInv = selectedInv === li.dataset.inv ? null : li.dataset.inv; renderInv(F); };
-  });
-  $("invmeta").textContent = inv.updated != null
-    ? `kiểm lúc ${inv.updated.toFixed(0)} s · ${inv.events} sự kiện · ${inv.snapshots} snapshot` +
-      (inv.settle_window ? ` · I4 chỉ xét ${inv.settle_window} s sau lỗi cuối` : "")
-    : "chưa kiểm";
-  const sel = inv.items.find((it) => it.id === selectedInv && it.state === "fail");
-  const key = sel ? JSON.stringify(sel.violations) : "";
-  if (key === lastDetail) return;
-  lastDetail = key;
-  if (!sel) { $("invdetail").innerHTML = ""; return; }
-  $("invdetail").innerHTML = sel.violations.map((v) =>
-    `<div class="v"><span class="ic bad">✕</span> ${esc(v.message)}<pre class="mono">${esc(JSON.stringify(v.event, null, 1))}</pre></div>`).join("") +
-    (sel.count > sel.violations.length ? `<div class="muted">… và ${sel.count - sel.violations.length} vi phạm khác</div>` : "");
-}
-
-function renderJudge(f) {
-  const j = f.validator || {};
-  $("judgehead").innerHTML = j.alive === false
-    ? '<span class="ic bad">✕</span> validator không trả lời'
-    : `đang dùng <b>${esc(j.judge || "?")}</b>${j.remote ? " (qua mạng)" : " (chạy tại chỗ)"} · ` +
-      (j.blocked ? '<span class="ic warn">⚠</span> mạng tới giám khảo bị chặn' : '<span class="ic good">✓</span> mạng thông') +
-      (j.signs === false ? ' · <span class="ic warn">⚠</span> chưa có khóa validator' : "");
-  const kinds = j.kinds || [];
-  const kkey = kinds.join(",") + "|" + (j.judge_kind || "");
-  if (kkey !== lastKinds) {
-    lastKinds = kkey;
-    $("judgekind").innerHTML = kinds.map((k) => `<option value="${esc(k)}" ${k === j.judge_kind ? "selected" : ""}>${esc(k)}${k === "claude" ? " (gọi API, tính phí)" : k === "sim" ? " (giả lập giám khảo từ xa)" : " (luật, offline)"}</option>`).join("");
-  }
-  $("btn-judge").textContent = j.blocked ? "Bỏ chặn giám khảo" : "Chặn mạng giám khảo";
-  $("btn-judge").dataset.blocked = j.blocked ? "1" : "";
-  const versions = new Set([...Object.keys(j.eval || {}), ...Object.keys(j.decided || {}), ...Object.keys(j.errors || {}), ...Object.keys(j.shadow || {})]);
-  const rows = [...versions].map(Number).sort((a, b) => b - a);
-  if (!rows.length) { $("judge").innerHTML = '<div class="muted">Chưa có bản thử nào được chấm.</div>'; return; }
-  $("judge").innerHTML = rows.map((v) => {
-    const ev = (j.eval || {})[v] || {};
-    const sh = (j.shadow || {})[v];
-    const d = (j.decided || {})[v];
-    const err = (j.errors || {})[v];
-    let verdict = `<span class="ic idle">…</span> ${esc(STAGE_VI[ev.stage] || ev.stage || "chờ")}`;
-    if (d) verdict = d.verdict === "pass" ? '<span class="ic good">✓</span> ĐẠT' : '<span class="ic bad">✕</span> TRƯỢT';
-    const score = d && d.total ? ` · ${d.passed}/${d.total} câu` + (d.decided_by === "hard_checks" ? " (dừng ở kiểm cứng)" : "") : "";
-    const asked = ev.total ? ` · đã hỏi ${ev.answered}/${ev.total} câu` : "";
-    return `<div class="jrow"><div>${swv(v)} · ${verdict}${score}${d ? ` · <span class="muted">${esc(d.judge)}</span>` : asked}</div>` +
-      (d ? `<div class="muted">${esc(d.reason)}</div>` : "") +
-      (sh ? `<div class="muted">shadow: ${sh.count} câu thật được sao chép, ${sh.smoke_fail} lỗi kiểm khói</div>` : "") +
-      (err && !d ? `<div><span class="ic warn">⚠</span> ${esc(err)}</div>` : "") + "</div>";
-  }).join("");
-}
-
-function niceStep(raw) {
-  const pow = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-9))));
-  for (const m of [1, 2, 2.5, 5, 10]) if (m * pow >= raw) return m * pow;
-  return 10 * pow;
-}
-
-function spreadLabels(ys, minGap) {
-  const order = ys.map((y, i) => ({y, i})).sort((a, b) => a.y - b.y);
-  for (let k = 1; k < order.length; k++) {
-    if (order[k].y - order[k - 1].y < minGap) order[k].y = order[k - 1].y + minGap;
-  }
-  const out = [];
-  order.forEach((o) => { out[o.i] = o.y; });
-  return out;
-}
-
-function renderBw(f) {
-  const B = f.bandwidth || {series: [], copies: []};
-  const S = B.series || [];
-  const measured = B.cross_room_mb !== null && B.cross_room_mb !== undefined;
-  const series = SERIES.filter((x) => x.i !== 3 || measured);
-  const times = (n) => (n === null || n === undefined ? "" : ` = <b>${n.toFixed(2)}×</b> cỡ gói`);
-  $("bwhead").innerHTML = (B.package_mb ? `Gói mới nhất ${B.package_mb.toFixed(2)} MB. ` : "") +
-    `Origin → máy <b>${B.origin_mb.toFixed(2)} MB</b>${times(B.origin_files)} · máy ↔ máy ${B.p2p_mb.toFixed(2)} MB · ` +
-    (measured ? `giữa các phòng <b>${B.cross_room_mb.toFixed(2)} MB</b>${times(B.cross_room_files)}` : "giữa các phòng: chỉ đo được trong mô phỏng") +
-    ` · tải lên origin (W=2) ${B.upload_mb.toFixed(2)} MB`;
-  $("bwlegend").innerHTML = series.map((x) => `<span><span class="sw" style="background:${x.color}"></span>${x.name}</span>`).join("");
-  const W = 560, H = 210, L = 48, R = 132, T = 12, Bm = 28;
-  let s = "";
-  if (S.length < 2) {
-    s = `<text x="${L}" y="${H / 2}" class="t-mu">Chưa có dữ liệu.</text>`;
-  } else {
-    const x0 = S[0][0], x1 = S[S.length - 1][0];
-    const ymax = Math.max(1, ...S.map((r) => Math.max(...series.map((x) => r[x.i] || 0))));
-    const step = niceStep(ymax / 4), top = Math.ceil(ymax / step) * step;
-    const px = (t) => L + (t - x0) / ((x1 - x0) || 1) * (W - L - R);
-    const py = (v) => H - Bm - v / top * (H - T - Bm);
-    for (let v = 0; v <= top + 1e-9; v += step) {
-      s += `<line x1="${L}" x2="${W - R}" y1="${py(v).toFixed(1)}" y2="${py(v).toFixed(1)}" stroke="${v === 0 ? "#474747" : "#303030"}" stroke-width="1"/>`;
-      s += `<text x="${L - 6}" y="${(py(v) + 4).toFixed(1)}" text-anchor="end" class="t-ax">${+v.toFixed(2)}</text>`;
-    }
-    for (let k = 0; k <= 4; k++) {
-      const t = x0 + (x1 - x0) * k / 4;
-      s += `<text x="${px(t).toFixed(1)}" y="${H - 10}" text-anchor="middle" class="t-ax">${t.toFixed(0)}s</text>`;
-    }
-    series.forEach((x) => {
-      s += `<polyline points="${S.map((r) => px(r[0]).toFixed(1) + "," + py(r[x.i] || 0).toFixed(1)).join(" ")}" fill="none" stroke="${x.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
-    });
-    const last = S[S.length - 1];
-    const ys = spreadLabels(series.map((x) => py(last[x.i] || 0) + 4), 14);
-    series.forEach((x, k) => {
-      s += `<text x="${W - R + 8}" y="${ys[k].toFixed(1)}" class="t-sm">${x.name} ${(last[x.i] || 0).toFixed(1)}</text>`;
-    });
-    if (hoverT !== null) {
-      let best = 0;
-      S.forEach((r, i) => { if (Math.abs(r[0] - hoverT) < Math.abs(S[best][0] - hoverT)) best = i; });
-      const r = S[best], x = px(r[0]);
-      s += `<line x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${T}" y2="${H - Bm}" stroke="#9c9c9c" stroke-width="1"/>`;
-      series.forEach((sr) => {
-        s += `<circle cx="${x.toFixed(1)}" cy="${py(r[sr.i] || 0).toFixed(1)}" r="4" fill="${sr.color}" stroke="#191919" stroke-width="2"/>`;
-      });
-      const tip = $("bwtip");
-      tip.innerHTML = `<b>${r[0].toFixed(1)} s</b>` + series.map((sr) => `<br><span class="sw" style="background:${sr.color}"></span>${sr.name} ${(r[sr.i] || 0).toFixed(2)} MB`).join("");
-      const svg = $("bw"), box = svg.getBoundingClientRect(), panel = $("p-bw").getBoundingClientRect();
-      const sx = box.width / W;
-      tip.style.left = (box.left - panel.left + x * sx + 12) + "px";
-      tip.style.top = (box.top - panel.top + 16) + "px";
-      tip.style.display = "block";
-    }
-    $("bw").dataset.x0 = x0; $("bw").dataset.x1 = x1;
-  }
-  $("bw").innerHTML = s;
-  if (hoverT === null) $("bwtip").style.display = "none";
-  const C = B.copies || [];
-  $("copies").innerHTML = C.length
-    ? '<tr><th>Phiên bản</th><th class="n">Khối mới</th><th class="n">Dung lượng mới</th><th class="n">Origin gửi</th><th class="n">Số bản</th></tr>' +
-      C.map((c) => `<tr><td>${swv(c.version)}</td><td class="n">${c.new_chunks}</td><td class="n">${(c.new_bytes / 1048576).toFixed(2)} MB</td><td class="n">${(c.origin_bytes / 1048576).toFixed(2)} MB</td><td class="n"><b>${c.copies.toFixed(2)}</b></td></tr>`).join("")
-    : '<tr><td class="muted">Chưa phát hành phiên bản nào.</td></tr>';
-  $("bwtable").innerHTML = '<tr><th class="n">t (s)</th>' + series.map((x) => `<th class="n">${x.name} (MB)</th>`).join("") + "</tr>" +
-    S.slice(-12).reverse().map((r) => `<tr><td class="n">${r[0].toFixed(1)}</td>` + series.map((x) => `<td class="n">${(r[x.i] || 0).toFixed(2)}</td>`).join("") + "</tr>").join("");
-}
-
-function renderEvents(f) {
-  const list = $("allevents").checked ? f.events_all : f.events;
-  $("events").innerHTML = (list || []).map((e) => `<li title="${esc(e.text)}"><span class="t">${e.t.toFixed(2)}s</span>${esc(e.text)}</li>`).join("");
-}
-
-function syncControls(f) {
-  const ids = [...(f.origins || []).map((o) => o.id), ...(f.peers || []).map((p) => p.id), ...(f.gateways || []).map((g) => g.id)];
-  const key = ids.join(",");
-  if (key !== lastNodes) {
-    lastNodes = key;
-    const keep = $("node").value;
-    $("node").innerHTML = ids.map((id) => `<option ${id === keep ? "selected" : ""}>${esc(id)}</option>`).join("");
-  }
-  const sim = f.mode === "sim";
-  document.querySelectorAll("[data-sim]").forEach((b) => { b.disabled = !sim; });
-  $("faulthint").textContent = sim
-    ? "Tắt/bật lại giữ nguyên ổ đĩa của máy (như container giữ volume). Chậm, kẹt tải và chia đôi phòng là lỗi giả lập trong code. Lệnh quản trị được ký bằng khóa operator như CLI."
-    : "Cụm thật: tắt/bật máy bằng docker compose stop/start <service>; lệnh quản trị bằng CLI với --operator-key. Ở đây: làm chậm, chia đôi phòng/nối lại (bảng chặn trong code), làm hỏng khối, đổi và chặn giám khảo (Control/SetFault).";
-}
-
-/* ------------------------------------------------------------- wiring */
-$("btn-kill").onclick = () => act("kill", {node: $("node").value});
-$("btn-restart").onclick = () => act("restart", {node: $("node").value});
-$("btn-slow").onclick = () => act("slow", {node: $("node").value, on: true});
-$("btn-unslow").onclick = () => act("slow", {node: $("node").value, on: false});
-$("btn-stall").onclick = () => act("stall", {node: $("node").value, on: true});
-$("btn-unstall").onclick = () => act("stall", {node: $("node").value, on: false});
-$("btn-split").onclick = () => act("split", {room: $("room").value}, (d) => `Chia đôi phòng ${d.room}: ${d.side.join(", ")} | ${d.others.join(", ")}`);
-$("btn-heal").onclick = () => act("heal", {}, () => "Đã nối lại mạng");
-$("btn-killraft").onclick = () => act("kill_raft_leader", {});
-$("btn-corrupt").onclick = () => act("corrupt", {room: $("room").value});
-$("btn-check").onclick = () => act("check", {});
-$("btn-judge").onclick = () => act("block_judge", {blocked: !$("btn-judge").dataset.blocked});
-$("btn-judgekind").onclick = () => act("judge", {kind: $("judgekind").value}, (d) => "Giám khảo: " + d.judge);
-$("btn-rollback").onclick = () => act("rollback", {}, (d) => `Quay lại tệp của v${d.to}: phát hành v${d.version} (Raft #${d.raft_index})`);
-$("btn-revoke").onclick = () => act("revoke", {}, (d) => `Đã ghi cờ thu hồi v${d.version}`);
-$("btn-reset").onclick = async () => {
-  const bug = $("resetbug").value;
-  const data = await post("/api/reset", {bugs: bug ? [bug] : []});
-  if (data) toast("Đã dựng lại đội máy" + (bug ? " với lỗi " + bug : ""));
-};
-$("askform").onsubmit = async (e) => {
-  e.preventDefault();
-  const q = $("question").value.trim();
-  if (!q) return;
-  $("answers").innerHTML = '<div class="muted">Đang hỏi…</div>';
-  const data = await post("/api/ask", {question: q});
-  if (!data) { $("answers").innerHTML = ""; return; }
-  $("answers").innerHTML = data.replies.map((r) => `<div class="ans"><div class="h">Phòng ${esc(r.room)} ${r.version ? "· " + swv(r.version) : ""}</div>` +
-    (r.error ? `<div><span class="ic warn">⚠</span> ${esc(r.error)}</div>` : `<div>${esc(r.answer)}</div><div class="muted" style="font-size:12px">bởi ${esc(r.served_by)} qua ${esc(r.gateway)} · Raft #${r.raft_index}</div>`) + "</div>").join("");
-};
-$("allevents").onchange = () => F && renderEvents(F);
-$("bw").addEventListener("mousemove", (e) => {
-  const svg = $("bw"), box = svg.getBoundingClientRect();
-  const x0 = +svg.dataset.x0, x1 = +svg.dataset.x1;
-  if (!isFinite(x0) || !isFinite(x1)) return;
-  const vx = (e.clientX - box.left) / box.width * 560;
-  const frac = (vx - 48) / (560 - 48 - 132);
-  hoverT = frac < 0 || frac > 1 ? null : x0 + frac * (x1 - x0);
-  if (F) renderBw(F);
-});
-$("bw").addEventListener("mouseleave", () => { hoverT = null; if (F) renderBw(F); });
-
-connect();
+  // Hiệu ứng: "full" by default (the demo is about motion); the top-bar toggle stores the choice.
+  document.documentElement.dataset.motion = localStorage.getItem("fc-motion") || "full";
 </script>
+<link rel="stylesheet" href="/static/css/app.css">
+<script type="module" src="/static/js/main.js"></script>
+</head>
+<body data-conn="connecting">
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <a class="brand-link" href="#/overview" aria-label="FleetCast, về Tổng quan">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1.8"/><path d="M8.6 8.6a4.8 4.8 0 0 0 0 6.8M15.4 8.6a4.8 4.8 0 0 1 0 6.8M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>
+        </span>
+        <span class="brand-name">FleetCast</span>
+      </a>
+      <span class="badge" id="tb-mode" data-tip-pos="bottom">…</span>
+    </div>
+
+    <div class="topbar-status">
+      <a class="chip chip--live" id="tb-scene" href="#/demo" data-tip-pos="bottom" hidden><span class="chip-text"></span></a>
+      <span class="chip chip--version" id="tb-version" data-tip-pos="bottom" data-tip="Bản hiện hành: đã chốt qua Raft">
+        <span class="chip-dot" aria-hidden="true"></span>
+        <span class="chip-text">Hiện hành <b>—</b></span>
+      </span>
+      <span class="chip" id="tb-leader" data-tip-pos="bottom-end" data-tip="Leader Raft của kho gốc · nhiệm kỳ">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17.5 3 7.5l5 4 4-6.5 4 6.5 5-4-1 10z"/><path d="M5 20.5h14"/></svg>
+        <span class="chip-text">—</span>
+      </span>
+      <button class="btn btn--ghost btn--sm btn--icon" id="tb-motion" type="button" aria-pressed="true"
+              data-tip="Hiệu ứng chuyển động" data-tip-pos="bottom-end" aria-label="Bật/tắt hiệu ứng">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="2.5"/></svg>
+      </button>
+      <span class="topbar-sep" aria-hidden="true"></span>
+      <span class="conn" id="tb-conn" role="status" aria-live="polite" data-tip-pos="bottom-end">
+        <span class="status-dot status-dot--warning" aria-hidden="true"></span>
+        <span class="conn-label">Đang kết nối</span>
+      </span>
+    </div>
+  </header>
+
+  <aside class="sidebar">
+    <nav class="nav" aria-label="Màn hình">
+      <a class="nav-item" href="#/overview" data-route="overview" data-label="Tổng quan">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="8" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="5" rx="1.5"/><rect x="13.5" y="11.5" width="7" height="9" rx="1.5"/><rect x="3.5" y="14.5" width="7" height="6" rx="1.5"/></svg>
+        <span class="nav-label">Tổng quan</span>
+      </a>
+      <a class="nav-item" href="#/demo" data-route="demo" data-label="Demo">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M10.2 8.6v6.8l5.4-3.4z"/></svg>
+        <span class="nav-label">Demo</span>
+      </a>
+      <a class="nav-item" href="#/releases" data-route="releases" data-label="Phát hành">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 7.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg>
+        <span class="nav-label">Phát hành</span>
+      </a>
+      <a class="nav-item" href="#/upload" data-route="upload" data-label="Tải lên">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4.5M7.5 9 12 4.5 16.5 9"/><path d="M4.5 14.5v4a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-4"/></svg>
+        <span class="nav-label">Tải lên</span>
+      </a>
+      <a class="nav-item" href="#/invariants" data-route="invariants" data-label="Bất biến">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 19 6v5.2c0 4.3-2.9 8.1-7 9.8-4.1-1.7-7-5.5-7-9.8V6z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg>
+        <span class="nav-label">Bất biến</span>
+      </a>
+      <a class="nav-item" href="#/faults" data-route="faults" data-label="Sự cố">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12z"/></svg>
+        <span class="nav-label">Sự cố</span>
+      </a>
+      <a class="nav-item" href="#/bandwidth" data-route="bandwidth" data-label="Băng thông">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h3.5l2.5-6.5 4.5 13 2.8-6.5H21"/></svg>
+        <span class="nav-label">Băng thông</span>
+      </a>
+      <a class="nav-item" href="#/logs" data-route="logs" data-label="Nhật ký">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><path d="M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01" stroke-width="2.6"/></svg>
+        <span class="nav-label">Nhật ký</span>
+      </a>
+    </nav>
+    <div class="sidebar-foot" id="sb-foot"></div>
+  </aside>
+
+  <main id="view" class="main" tabindex="-1" aria-live="off"></main>
+</div>
+
+<div id="toasts" class="toast-host" aria-live="polite"></div>
 </body>
 </html>

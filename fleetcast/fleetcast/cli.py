@@ -120,11 +120,11 @@ def cmd_demo_package(args: argparse.Namespace) -> int:
     # Layers line up with the cluster's chunks, so a retrained layer changes whole chunks.
     chunk = _spec(args.spec).chunk_size if args.spec else ClusterSpec.__dataclass_fields__[
         "chunk_size"].default
-    for rel, data in demo_files(args.version, int(args.weights_mb * MIB), chunk).items():
+    for rel, data in demo_files(args.version, int(args.weights_mb * MIB), chunk, args.kind).items():
         path = out / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-    print(f"demo package v{args.version} -> {out}")
+    print(f"demo package v{args.version} ({args.kind}) -> {out}")
     return 0
 
 
@@ -329,6 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True)
     p.add_argument("--weights-mb", type=float, default=64)
     p.add_argument("--spec", help="cluster spec: align layers to its chunk_size (default 8 MiB)")
+    p.add_argument("--kind", default="model", choices=["model", "container", "images"],
+                   help="package kind (container: --weights-mb of layers; images: a few PNGs)")
     p.set_defaults(func=cmd_demo_package)
 
     p = sub.add_parser("publish", help="upload a directory as a new version")

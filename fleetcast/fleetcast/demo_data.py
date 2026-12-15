@@ -378,8 +378,24 @@ def weights_blob(size: int, seed: str = "fleetcast-demo-weights") -> bytes:
     return _stream(seed, size)
 
 
-def demo_files(version: int, weights_size: int, chunk_size: int | None = None) -> dict[str, bytes]:
-    """The release package for ``version`` (see the module docstring)."""
+def demo_files(version: int, weights_size: int, chunk_size: int | None = None,
+               kind: str = "model") -> dict[str, bytes]:
+    """The release package for ``version`` (see the module docstring).
+
+    ``kind`` picks the package kind: ``model`` (this module, no descriptor, as
+    before descriptors existed), ``container`` (:mod:`fleetcast.container`, about
+    ``weights_size`` bytes of layers) or ``images`` (:mod:`fleetcast.imageset`).
+    """
+    if kind == "container":
+        from fleetcast.container import container_files
+
+        return container_files(version, weights_size)
+    if kind == "images":
+        from fleetcast.imageset import image_files
+
+        return image_files(version)
+    if kind != "model":
+        raise ValueError(f"no demo release for package kind {kind!r}")
     lang = lang_for(version)
     return {
         "model/weights.bin": weights_for(version, weights_size, chunk_size or 64 * 1024),
@@ -387,3 +403,16 @@ def demo_files(version: int, weights_size: int, chunk_size: int | None = None) -
         "data/prices.json": (json.dumps(prices_for(version), sort_keys=True) + "\n").encode(),
         "eval/cases.json": eval_json(lang),
     }
+
+
+def release_notes(kind: str, version: int) -> str:
+    """The release notes the demo publishes with ``version`` of a ``kind`` package."""
+    if kind == "container":
+        from fleetcast.container import release_notes as notes
+
+        return notes(version)
+    if kind == "images":
+        from fleetcast.imageset import release_notes as notes
+
+        return notes(version)
+    return release_info(version)["notes"]

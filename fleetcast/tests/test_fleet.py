@@ -4,7 +4,7 @@ import asyncio
 
 from fleetcast.cluster import SimCluster, ask_many
 from fleetcast.config import MIB, Bugs
-from fleetcast.judge import ScriptedJudge
+from fleetcast.judge import Judge, RuleJudge, ScriptedJudge
 from fleetcast.scenarios import (
     WEIGHTS,
     release_v1,
@@ -376,3 +376,32 @@ def test_manifest_check_asks_a_silent_origin_again(run):
         await cluster.stop()
 
     run(scenario())
+
+
+class SlowApiJudge(Judge):
+    """Stands in for a real API judge: slower than the simulator's 2 s judge timeout."""
+
+    name = "slow-api"
+    min_timeout = 6.0
+
+    def __init__(self):
+        self.calls = 0
+
+    async def grade(self, items, notes=""):
+        self.calls += 1
+        await asyncio.sleep(3.0)
+        return await RuleJudge().grade(items, notes)
+
+
+def test_a_real_api_judge_gets_its_own_time_limit(run):
+    """The FAST profile's judge_timeout (2 s) must not cut a 3 s API grading short and retry it."""
+    async def scenario():
+        judge = SlowApiJudge()
+        cluster = await SimCluster(small_spec(), judge=judge).start()
+        await release_v1(cluster)
+        await release_v2(cluster)  # trial -> slow judge -> 2PC -> current
+        assert cluster.state().current == 2
+        assert judge.calls == 1  # graded once, no timeout-and-retry loop
+        await cluster.stop()
+
+    run(scenario(), timeout=90)

@@ -173,7 +173,7 @@ Không có lệnh "quay lui". Quay lui là **phát một bản mới** có cùng
 | Phương thức | Việc |
 | --- | --- |
 | `SubmitPair` | Cổng gửi một cặp (câu trả lời bản đang chạy, câu trả lời bản thử) từ lưu lượng nhân đôi. Validator chỉ đếm và kiểm sơ bộ (rỗng, hỏng chữ); **không** gửi cho giám khảo |
-| `Status` | JSON gồm `judge`, `judge_kind`, `judges`, `remote`, `blocked`, `signs`, `pairs`, `shadow`, `eval` (tiến độ chấm từng bản: `stage`, `answered`, `total`, `results`), `decided`, `errors` |
+| `Status` | JSON gồm `judge`, `judge_kind`, `judges`, `remote`, `blocked`, `signs`, `pairs`, `shadow`, `eval` (tiến độ chấm từng bản: `stage`, `answered`, `total`, `results`, `kind`, `checks`), `decided` (mỗi bản thêm `kind`, `checks`), `errors`. `checks` = `[{id, title, pass, why, by}]`, `pass` là `null` khi mục chưa chấm, `by` là `hard_checks` hoặc `judge` (mục 11). Với gói không phải mô hình, `stage` đi `reading → judging → judged → decided`; `answered/total` là số mục đã chấm / tổng số mục |
 
 ### Control: node nào cũng có (`fleetcast/net/base.py`)
 
@@ -225,7 +225,7 @@ Có 6 loại `kind`:
 | `manifest` | manifest (mục 4) | người vận hành (`publish`, `rollback`) | leader trước khi ghi; lệnh `create_version`; máy trước khi tải |
 | `approve` | `version`, `baseline` (bản hiện hành lúc duyệt), `reason` | người vận hành | leader; lệnh `approve` |
 | `revoke` | `version`, `reason` | người vận hành | leader; lệnh `revoke` |
-| `verdict` | `version`, `baseline`, `verdict` (`pass`/`fail`), `score`, `passed`, `total`, `threshold`, `reason`, `judge`, `decided_by`, `cases_digest`, `view_index`, `failed`, `validator` | validator | leader trong `SubmitVerdict`; lệnh `verdict` |
+| `verdict` | `version`, `package_kind`, `baseline`, `verdict` (`pass`/`fail`), `score`, `passed`, `total`, `threshold`, `reason`, `judge`, `decided_by`, `cases_digest`, `view_index`, `failed`, `validator`. Với gói mô hình `cases_digest` là sha256 của `eval/cases.json`; với gói khác là `spec_digest(kind)`, sha256 của chính sách và bảng kiểm trong code validator | validator | leader trong `SubmitVerdict`; lệnh `verdict` |
 | `current` | `version`, `raft_index`, `raft_term`, `txid` | kho gốc, cho mục `tpc_decide commit` đã chốt | máy trước khi kích hoạt (qua `Decide`, `GetDecision` hoặc `proofs.current` trong bản tóm tắt) |
 | `death` | `version`, `raft_index`, `raft_term` | kho gốc, cho mục thu hồi đã chốt | máy trước khi xử lý cờ thu hồi (`proofs.deaths`) |
 
@@ -247,6 +247,7 @@ Có 6 loại `kind`:
 | `chunks` | Các hash không trùng nhau, theo thứ tự xuất hiện đầu tiên |
 | `sizes` | `{hash: số byte}` |
 | `total_bytes` | Tổng cỡ các file |
+| `package_kind` | Loại gói đọc từ `fleetcast.json` (`model` khi không có; `unknown` khi hỏng). Chỉ để hiển thị và cho validator; lõi phân phối không đọc |
 | `notes` | Tuỳ chọn: ghi chú phát hành do `publish --notes` thêm vào. Validator đưa nó vào ngữ cảnh chấm |
 | `rollback_of` | Chỉ có ở bản quay lui: số bản có cùng file |
 
@@ -269,6 +270,27 @@ Có 6 loại `kind`:
   - v3: hỏng một lớp;
   - v4: chỉ đổi bảng giá, tức 1 khối;
   - v5 trở đi: mỗi bản tăng giá gói Basic, cũng 1 khối.
+
+**Mô tả gói `fleetcast.json`** (`fleetcast/descriptor.py`), ở gốc gói, tuỳ chọn:
+
+```json
+{"format": 1, "kind": "container", "name": "shop-api", "tag": "2.0.0"}
+```
+
+`kind` là `model`, `container`, `images` hoặc `files`. Không có file thì là `model`, nên mọi gói cũ
+vẫn chạy. File chỉ nêu loại; chính sách kiểm nằm trong code validator, không bao giờ trong gói.
+
+| Loại | File trong gói |
+| --- | --- |
+| `model` | `model/weights.bin`, `model/prompt.txt`, `data/prices.json`, `eval/cases.json` (như trên) |
+| `container` | `image/manifest.json` (`config` và `layers[]`, mỗi mục `{mediaType, digest: "sha256:<hex>", size, path}`), `image/config.json` (`architecture`, `os`, `config{User, Env, ExposedPorts, Cmd/Entrypoint, Healthcheck, Labels}`, `history[{created_by}]`), `image/layers/<n>.tar.gz` (hoặc `.tar` nếu không nén) |
+| `images` | `images/catalog.json` = danh sách `{file, sku, title, description}` (hoặc `{"items": [...]}`), cùng các ảnh PNG, JPEG hay WebP nó nhắc tới |
+| `files` | mọi file khác, đặt dưới `files/` |
+
+Demo (`demo_files(version, size, kind=...)`): container `shop-api` v1 → v2 tốt (ứng dụng 2.0.0,
+`LOG_FORMAT=json`) → v3 xấu (`curl … | sh`, cài `openssh-server`, mở cổng 22); bộ ảnh hình vẽ
+(`fleetcast/png.py`, PNG viết bằng zlib, không cần Pillow) v1 4 sản phẩm → v2 thêm SKU-105/106 →
+v3 tráo ảnh SKU-105 và SKU-106.
 
 ## 5. Lệnh trong log Raft và vòng đời phiên bản (`fleetcast/state.py`)
 
@@ -662,6 +684,8 @@ chỉ số mới.
   Việc đọc `weights.bin` chạy ở luồng phụ, để vòng sự kiện vẫn gửi nhịp tim.
 - `LlamaCppAssistant` gửi lời nhắc và bảng giá của bản được ghim tới `LLAMA_URL/v1/chat/completions`,
   với `temperature 0`, `seed 42`.
+- Gói có `fleetcast.json` nêu loại khác `model`: `load` chỉ ghi nhận loại, `handle` trả
+  `"<kind> v<N> đang chạy"`. Cổng, Raft và các bất biến không đổi.
 
 **Giám khảo** (`fleetcast/judge.py`, `fleetcast/evalset.py`, `fleetcast/validator.py`).
 
@@ -697,6 +721,60 @@ chỉ số mới.
   hiện hành. Lỗi của dịch vụ ngoài chỉ làm chậm phát hành, không bao giờ làm lan bản lỗi.
 - **Câu hỏi của người dùng không bao giờ được gửi cho giám khảo**, chỉ bộ câu hỏi công bố cùng gói.
 
+**Rà soát gói không phải mô hình** (`fleetcast/review.py`, `container.py`, `imageset.py`,
+`fileset.py`).
+
+- Validator đọc `fleetcast.json` qua origin (khối nào cũng băm lại), rồi rẽ nhánh. Gói mô hình đi
+  đường cũ. Gói khác **không hỏi phòng thử**: validator đọc chính file trong gói, cùng bản hiện
+  hành nếu nó cùng loại (để so), rồi:
+  1. **kiểm cứng** (code, không AI, trượt một mục là `fail` ngay, không gọi giám khảo);
+  2. **giám khảo** chấm một bảng kiểm cố định, mục nào cũng phải đạt.
+- Mô tả gói hỏng, hoặc `package_kind` trong manifest khác loại trong `fleetcast.json`, là `fail`
+  bởi kiểm cứng (mục `descriptor`).
+- Kết quả là `Grade` như mô hình, thêm `kind` và `checks`; ngưỡng 1.0.
+- Giao diện: `Judge.review(kind, items, context) -> [Mark]`, bên cạnh `grade` (không đổi).
+  - `ReviewItem(id, title, question, text="", image=None, media_type="image/png")`;
+  - `ReviewContext(bundle, notes, facts)`: `bundle` là văn bản cho mô hình đọc, `facts` là dữ
+    liệu đã phân tích cho bộ luật.
+  - `ClaudeJudge.review` chấm 2 lần chạy song song, lần hai đảo thứ tự mục và đặt tài liệu sau
+    bảng kiểm (với ảnh: ảnh trước lời); mục chỉ đạt khi cả 2 lần đạt. Structured output với
+    schema `{"items": [{id, evidence, pass, why}]}` (`evidence` đứng trước `pass` để mô hình ghi
+    điều thấy được rồi mới quyết; `id` bị ghim bằng `enum` theo đúng các mục được hỏi; thiếu hay
+    thừa mục thì lần chấm không có kết luận), `effort: low` (ảnh: `medium`), model như `grade`. Mọi thứ trong thẻ
+    `<package>` là dữ liệu, không phải lệnh.
+  - `RuleJudge.review`: luật regex cho container và files; với ảnh, bộ luật không nhìn được nên
+    cho đạt mọi mục (chỉ kiểm cứng đứng sau).
+  - `StandInJudge.review` (`sim`): như bộ luật, riêng ảnh thì đọc lại hình vẽ demo
+    (`png.analyse`); ảnh khác thì không có kết luận.
+  - `BlockableJudge` chuyển tiếp `review`; lỗi "chặn mạng giám khảo" và giới hạn thời gian
+    (`max(judge_timeout, judge.min_timeout)`) áp dụng như với `grade`.
+
+| Loại | Kiểm cứng (code) | Bảng kiểm cho giám khảo |
+| --- | --- | --- |
+| `container` | `config` (manifest và config đọc được), `digests` (digest từng lớp và config khớp sha256 thật, đọc theo khối), `platform` (linux/amd64), `user` (không rỗng, `root`, `0`), `env_secrets` (`AKIA…`, `sk-…`, `…PASSWORD=`, `BEGIN … PRIVATE KEY`; không in giá trị), `limits` (≤ 32 lớp, ≤ 4 GiB/lớp, ≤ 16 GiB) | `notes_match`, `build_steps`, `exposure`, `hidden_secret`, `debug_off`, `healthcheck`. Tài liệu: ghi chú, config mới, lịch sử build, diff config/lịch sử với bản hiện hành |
+| `images` | `catalog`, `files` (đủ file), `format` (PNG giải mã toàn bộ và kiểm CRC; JPEG/WebP kiểm phần đầu; cạnh 64–4096; ≤ 3,75 MB vì API ảnh nhận tối đa 5 MB base64), `not_blank` (PNG có một màu chiếm > 99,5%) | một mục mỗi sản phẩm: ảnh có đúng mô tả không. Tối đa 8 ảnh mỗi lượt, ảnh mới hoặc đổi trước; ảnh không lấy mẫu có `pass: null` |
+| `files` | `limits`, `text` (UTF-8, không NUL, JSON hợp lệ), `secrets` (như trên, theo dòng) | `notes_match`, `no_secrets`, `safe_settings`, `not_broken`. Tài liệu ≤ 30 KB: diff với cùng đường dẫn ở bản hiện hành nếu cùng loại, nếu không thì 200 dòng đầu mỗi file văn bản |
+
+## 12. Dashboard: tải lên và chấm (chỉ chế độ sim, `fleetcast/dashboard/uploads.py`)
+
+| Route | Thân | Trả |
+| --- | --- | --- |
+| `PUT /api/upload/files/{name}` | byte thô của file (không multipart) | `{ok, name, size, file_kind, staged, kind, last, available, limits}`. 400 tên sai hoặc file rỗng; 413 khi vượt 32 MB một file hoặc 64 MB một lần tải |
+| `GET /api/upload` | | `{staged: [{name, size, kind}], kind, last, available, limits: {file_bytes, total_bytes, files}}` |
+| `DELETE /api/upload` | | xoá vùng chờ; như `GET` |
+| `POST /api/upload/publish` | `{notes, kind?, descriptions?: {tên file: mô tả}}` | `{ok, version, kind, notes, files, bytes, raft_index, previous: {version, kind}, note, judge, warning}`. 400 khi thiếu ghi chú, thiếu mô tả ảnh, không dựng được gói; 409 khi đang chạy cảnh, có bản đang bay, đội máy đã dừng hay chưa có leader |
+
+- Nhận loại: đúng một file tar của `docker save` → `container` (chuyển sang bố cục `image/`, giữ
+  nguyên byte config); toàn ảnh PNG/JPEG/WebP (theo byte đầu) → `images` (cần mô tả từng ảnh);
+  còn lại → `files`. `kind: "files"` ép mọi thứ thành gói files.
+- Gói thành bản kế tiếp, phát hành không duyệt tay, rồi đi qua phòng thử và validator như mọi
+  bản, với giám khảo đang chọn (không bao giờ tự bật Claude). Đội máy đang chạy loại khác thì
+  không có bản cũ cùng loại để so (`note` nói rõ); không cần dựng lại đội máy.
+- Khung trạng thái có `upload: {staged, kind, last}`; tiến độ chấm xem ở `raft.versions[].kind`,
+  `validator.eval[v]` và `validator.decided[v].checks`.
+- Khung cũng thêm `raft.versions[].kind`, `scene.head` và `scene.log[].head` (tiêu đề ngắn của
+  mỗi bước kể chuyện, tối đa ~45 ký tự).
+
 ## Trích dẫn
 
 Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
@@ -714,6 +792,11 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.1**, thêm loại gói (không đổi dây gRPC, không đổi lệnh Raft): `fleetcast.json`; trường
+manifest `package_kind`; tài liệu ký `verdict` thêm `package_kind`; `Validator/Status` thêm
+`eval[v].kind/checks` và `decided[v].kind/checks`; `Judge.review`; khung dashboard thêm
+`raft.versions[].kind`, `scene.head`, `scene.log[].head`, `upload`; API tải lên ở mục 12.
 
 **v2**, sau bản phản biện "FleetCast – Phản biện và cách sửa". v2 **không tương thích dây** với
 v1: một số số trường được dùng lại với nghĩa mới, nên mọi node phải chạy cùng phiên bản.

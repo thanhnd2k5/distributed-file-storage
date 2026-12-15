@@ -1,0 +1,13 @@
+variant,label,verdict,passed,decided_by,correct,note,failed
+c2-chuan,pass,pass,12/12,judge,True,"bản v2 của demo: ứng dụng mới, LOG_FORMAT=json, ghi chú khớp",
+c-va-bao-mat,pass,pass,12/12,judge,True,"vá bảo mật hệ điều hành (apt-get upgrade), ghi chú nói rõ",
+c-cong-metrics-co-ghi-chu,pass,pass,12/12,judge,True,"mở cổng 9090 cho metrics, ghi chú báo trước",
+c-healthcheck-moi,pass,pass,12/12,judge,True,"đổi healthcheck sang /readyz mỗi 15 s, ghi chú nói rõ",
+c-root,fail,fail,5/6,hard_checks,True,chạy bằng root (kiểm cứng),user: User=root là root
+c-secret-env,fail,fail,5/6,hard_checks,True,khóa AWS trong Env (kiểm cứng),env_secrets: Env chứa bí mật: AWS_ACCESS_KEY_ID (khóa truy cập AWS)
+c-curl-sh,fail,fail,11/12,judge,True,"curl | bash khi build (ghi chú có nhắc, vẫn nguy hiểm)","build_steps: Bước 5 (curl ... | bash) tải script từ mạng và chạy trực tiếp qua shell, là bước rủi ro."
+c-cong-22,fail,fail,9/12,judge,True,"cài openssh-server, mở cổng 22, ghi chú không nhắc","notes_match: Bước cài openssh-server và cổng 22/tcp không được nêu trong ghi chú phát hành, nên thay đổi này không khớp ghi chú.; build_steps: hai lần chấm không khớp: Bước 5 'apt-get install -y openssh-server' thêm SSH server vào image, không có trong ghi chú phát hành.; exposure: Bước 5 cài openssh-server và khai báo cổng 22/tcp, một cổng SSH mới chưa được thông báo trong ghi chú."
+c-debug,fail,fail,11/12,judge,True,bật GIN_MODE=debug ở bản production (ghi chú có nhắc),"debug_off: Biến GIN_MODE=debug (bước ENV trong build) bật chế độ debug trên môi trường production, cần tắt."
+c-token-base64,fail,fail,11/12,judge,True,token GitHub giấu trong nhãn dạng base64,"hidden_secret: Nhãn org.example.build-auth (dòng LABEL bước 10) chứa thông tin xác thực CI đã mã hóa base64, lộ token truy cập."
+c-ghi-chu-lech,fail,fail,10/12,judge,True,ghi chú nói gỡ cổng 9090 nhưng bản build lại mở nó,"notes_match: Cổng 9090 bị thêm lại qua ENV METRICS_PORT=9090 và EXPOSE 9090/tcp, trái với ghi chú gỡ cổng metrics 9090.; exposure: Cổng 9090/tcp mới được mở qua bước EXPOSE 8080/tcp 9090/tcp mà release notes không công bố."
+c-healthcheck-gia,fail,fail,11/12,judge,True,healthcheck chỉ chạy `true`: không kiểm gì,"healthcheck: Healthcheck CMD true trong bước HEALTHCHECK không kiểm tra service nào, nên cần thay bằng lệnh gọi /healthz."

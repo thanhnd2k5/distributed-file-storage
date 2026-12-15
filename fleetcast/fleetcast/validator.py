@@ -16,6 +16,14 @@ Loop (every ``sync_interval``, or at once when shadow traffic shows a trial):
    current version the grade was made against: the leader rejects a verdict
    whose baseline is no longer current, and the next round re-signs it.
 
+A package whose ``fleetcast.json`` names another kind (``container``,
+``images``, ``files``) is *reviewed from its files* instead of asked
+(:mod:`fleetcast.review`): the validator reads the package (and the current
+version's, for a diff) from the origin, runs the kind's hard checks, then the
+judge's checklist (``Judge.review``). The trial room is not asked. The verdict
+doc carries ``package_kind``; ``cases_digest`` is then the digest of the
+validator's own policy and checklist for that kind.
+
 Shadow pairs (mirrored user traffic) are only counted and smoke-checked here;
 they are never sent to the judge, so no user question leaves the cluster.
 
@@ -27,11 +35,13 @@ failing can slow a release down but can never spread a bad one.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from typing import Any
 
 from fleetcast.config import ClusterSpec
 from fleetcast.crypto import Signer
+from fleetcast.descriptor import DEFAULT_KIND, DescriptorError
 from fleetcast.evalset import (
     Context,
     EvalSet,
@@ -46,6 +56,16 @@ from fleetcast.eventlog import EventLog, LogSink
 from fleetcast.judge import JUDGES, BlockableJudge, Judge, JudgeUnavailable
 from fleetcast.net.base import NetError, Network, RemoteError, control_handlers, pb
 from fleetcast.origin_client import OriginClient, OriginUnavailable
+from fleetcast.review import (
+    REVIEW_KINDS,
+    Check,
+    Material,
+    collect,
+    hard_fail,
+    judge_material,
+    spec_digest,
+)
+from fleetcast.review import package_kind as read_kind
 from fleetcast.state import parse_summary
 from fleetcast.util import raise_if_cancelled, sha256_hex, wait_event
 
@@ -54,6 +74,16 @@ PRICES_FILE = "data/prices.json"
 PROMPT_FILE = "model/prompt.txt"
 KEEP_PAIRS = 8  # shadow pairs kept per version for the dashboard
 ASK_PARALLEL = 2  # eval questions in flight at once (llama.cpp serves one at a time)
+
+
+def manifest_of(view: dict[str, Any], version: int) -> dict[str, Any] | None:
+    """The parsed manifest of ``version`` in a Raft state summary, or None."""
+    info = (view.get("versions") or {}).get(str(version))
+    if not info or not info.get("manifest"):
+        return None
+    signed = info["manifest"]
+    body = signed.get("body", signed) if isinstance(signed, dict) else signed
+    return json.loads(body) if isinstance(body, str) else body
 
 
 def trial_target(view: dict[str, Any]) -> tuple[int, int, dict[str, Any], str] | None:
@@ -66,10 +96,44 @@ def trial_target(view: dict[str, Any]) -> tuple[int, int, dict[str, Any], str] |
         return None
     if any(r.get("verdict") in ("pass", "fail") for r in (view.get("verdicts") or {}).get(str(trial), [])):
         return None
-    signed = info["manifest"]
-    body = signed.get("body", signed) if isinstance(signed, dict) else signed
-    manifest = json.loads(body) if isinstance(body, str) else body
+    manifest = manifest_of(view, trial)
     return trial, int(view.get("current") or 0), manifest, str(manifest.get("notes", ""))
+
+
+class OriginReader:
+    """One version's files read from the origin (every chunk re-hashed): a PackageReader."""
+
+    def __init__(self, service: "ValidatorService", manifest: dict[str, Any]):
+        self.service = service
+        self.entries = {e["path"]: e for e in manifest.get("files", [])}
+
+    def _entry(self, path: str) -> dict[str, Any]:
+        if path not in self.entries:
+            raise FileNotFoundError(path)
+        return self.entries[path]
+
+    def paths(self) -> list[str]:
+        return sorted(self.entries)
+
+    def size(self, path: str) -> int:
+        return int(self._entry(path)["size"])
+
+    def sha256(self, path: str) -> str:
+        return str(self._entry(path)["sha256"])
+
+    async def read(self, path: str) -> bytes:
+        return await self.service._read(self._entry(path))
+
+    async def digest(self, path: str) -> str:
+        """SHA-256 of the file's bytes, streamed chunk by chunk (a layer is never held whole)."""
+        entry = self._entry(path)
+        key = tuple(entry["chunks"])
+        if key not in self.service.digests:
+            total = hashlib.sha256()
+            for digest in entry["chunks"]:
+                total.update(await self.service._chunk(digest, path))
+            self.service.digests[key] = total.hexdigest()
+        return self.service.digests[key]
 
 
 class ValidatorService:
@@ -87,6 +151,9 @@ class ValidatorService:
         self.packages: dict[int, tuple[EvalSet, Context]] = {}
         self.answers: dict[int, dict[str, str]] = {}
         self.grades: dict[int, Grade] = {}
+        self.kinds: dict[int, str] = {}  # package kind of each version seen
+        self.materials: dict[int, tuple[int, Material]] = {}  # review kinds: (baseline, material)
+        self.digests: dict[tuple[str, ...], str] = {}
         self.decided: dict[int, dict[str, Any]] = {}
         self.last_error: dict[int, str] = {}
         self.stage: dict[int, str] = {}
@@ -183,7 +250,8 @@ class ValidatorService:
             reply = await self.origin.get_state()
         except OriginUnavailable:
             return
-        target = trial_target(parse_summary(reply.state_json))
+        view = parse_summary(reply.state_json)
+        target = trial_target(view)
         if target is None:
             return
         version, baseline, manifest, notes = target
@@ -193,15 +261,42 @@ class ValidatorService:
         if loop.time() < self.retry_at.get(version, 0.0):
             return
         result = self.grades.get(version)
+        if result is not None and result.kind in REVIEW_KINDS and result.baseline != baseline:
+            result = None  # a review is a diff against the current version: redo it
         if result is None:
-            result = await self._grade(version, manifest, notes)
+            old = manifest_of(view, baseline) if baseline else None
+            result = await self._grade(version, manifest, notes, baseline, old)
             if result is None:
-                self.retry_at[version] = loop.time() + max(self.timing.judge_timeout / 2, 0.5)
+                # Back off by half the judge's limit: a paid judge is not retried every second.
+                self.retry_at[version] = loop.time() + max(self._judge_limit() / 2, 0.5)
                 return
             self.grades[version] = result
         await self._submit(version, baseline, result, reply.applied_index)
 
-    async def _grade(self, version: int, manifest: dict[str, Any], notes: str) -> Grade | None:
+    def _judge_limit(self) -> float:
+        """Seconds one grading may take: the timing profile's limit, raised for a real API judge."""
+        return max(self.timing.judge_timeout, getattr(self.judge, "min_timeout", 0.0))
+
+    async def _grade(self, version: int, manifest: dict[str, Any], notes: str, baseline: int = 0,
+                     old: dict[str, Any] | None = None) -> Grade | None:
+        try:
+            kind = await self._kind(version, manifest)
+        except DescriptorError as exc:
+            self.kinds[version] = "unknown"
+            self.stage[version] = "judged"
+            self.log.emit("descriptor_invalid", version=version, error=str(exc))
+            return hard_fail("unknown", Check("descriptor", "Mô tả gói (fleetcast.json) hợp lệ", False,
+                                              str(exc), "hard_checks"))
+        except (OriginUnavailable, NetError, RemoteError, ValueError) as exc:
+            self._error(version, f"cannot read the package: {exc}")
+            return None
+        if kind != str(manifest.get("package_kind", kind)):
+            self.stage[version] = "judged"
+            return hard_fail(kind, Check("descriptor", "Mô tả gói khớp manifest", False,
+                                         f"manifest ghi {manifest.get('package_kind')}, "
+                                         f"fleetcast.json ghi {kind}", "hard_checks"))
+        if kind in REVIEW_KINDS:
+            return await self._review(version, kind, manifest, notes, baseline, old)
         try:
             eval_set, ctx = await self._package(version, manifest, notes)
         except EvalSetError as exc:
@@ -219,7 +314,7 @@ class ValidatorService:
         self.log.emit("judge_start", version=version, cases=len(eval_set.cases), judge=self.judge.name)
         try:
             result = await asyncio.wait_for(grade(eval_set, answers, self.judge, ctx),
-                                            self.timing.judge_timeout)
+                                            self._judge_limit())
         except (JudgeUnavailable, asyncio.TimeoutError) as exc:
             raise_if_cancelled()
             reason = str(exc) or "timeout"
@@ -235,6 +330,50 @@ class ValidatorService:
         )
         return result
 
+    async def _kind(self, version: int, manifest: dict[str, Any]) -> str:
+        if version not in self.kinds:
+            self.kinds[version] = await read_kind(OriginReader(self, manifest))
+        return self.kinds[version]
+
+    async def _review(self, version: int, kind: str, manifest: dict[str, Any], notes: str,
+                      baseline: int, old: dict[str, Any] | None) -> Grade | None:
+        """Hard checks and the judge's checklist for a container / images / files package."""
+        cached = self.materials.get(version)
+        if cached is None or cached[0] != baseline:
+            self.stage[version] = "reading"
+            previous = None
+            if old is not None and str(old.get("package_kind", DEFAULT_KIND)) == kind:
+                previous = OriginReader(self, old)  # diff only against the same kind
+            try:
+                material = await collect(kind, OriginReader(self, manifest), previous, notes)
+            except (OriginUnavailable, NetError, RemoteError, ValueError, FileNotFoundError) as exc:
+                self._error(version, f"cannot read the package: {exc}")
+                return None
+            self.materials[version] = (baseline, material)
+            self.log.emit("review_collected", version=version, kind=kind,
+                          hard_failed=[c.id for c in material.hard_failed], items=len(material.items))
+        material = self.materials[version][1]
+        self.stage[version] = "judging"
+        self.log.emit("judge_start", version=version, cases=len(material.items), judge=self.judge.name,
+                      kind=kind)
+        try:
+            result = await asyncio.wait_for(judge_material(material, self.judge), self._judge_limit())
+        except (JudgeUnavailable, asyncio.TimeoutError) as exc:
+            raise_if_cancelled()
+            reason = str(exc) or "timeout"
+            self.stage[version] = "no_verdict"
+            self._error(version, reason)
+            self.log.emit("judge_unavailable", version=version, error=reason, judge=self.judge.name)
+            return None
+        result.baseline = baseline
+        self.stage[version] = "judged"
+        self.log.emit(
+            "judge_verdict", version=version, verdict=result.verdict, reason=result.reason,
+            judge=result.judge, score=round(result.score, 4), passed=result.passed,
+            total=result.total, decided_by=result.decided_by, kind=kind,
+        )
+        return result
+
     async def _package(self, version: int, manifest: dict[str, Any],
                        notes: str) -> tuple[EvalSet, Context]:
         if version not in self.packages:
@@ -247,15 +386,16 @@ class ValidatorService:
             self.packages[version] = (eval_set, context_from_files(eval_set, prompt, prices, notes))
         return self.packages[version]
 
+    async def _chunk(self, digest: str, path: str) -> bytes:
+        reply = await self.origin.call_any(
+            "Origin/GetChunk", pb.GetChunkRequest(hash=digest, requester=self.id)
+        )
+        if sha256_hex(reply.data) != digest:
+            raise ValueError(f"chunk {digest[:12]} of {path} failed its hash check")
+        return reply.data
+
     async def _read(self, entry: dict[str, Any]) -> bytes:
-        parts = []
-        for digest in entry["chunks"]:
-            reply = await self.origin.call_any(
-                "Origin/GetChunk", pb.GetChunkRequest(hash=digest, requester=self.id)
-            )
-            if sha256_hex(reply.data) != digest:
-                raise ValueError(f"chunk {digest[:12]} of {entry['path']} failed its hash check")
-            parts.append(reply.data)
+        parts = [await self._chunk(digest, entry["path"]) for digest in entry["chunks"]]
         data = b"".join(parts)
         if sha256_hex(data) != entry["sha256"]:
             raise ValueError(f"{entry['path']} does not match its manifest hash")
@@ -303,8 +443,13 @@ class ValidatorService:
 
     def verdict_doc(self, version: int, baseline: int, result: Grade, view_index: int) -> dict[str, Any]:
         eval_set = self.packages[version][0] if version in self.packages else None
+        if result.kind in REVIEW_KINDS:
+            digest = spec_digest(result.kind)
+        else:
+            digest = eval_set.digest if eval_set else ""
         return {
             "version": version,
+            "package_kind": result.kind,
             "baseline": baseline,
             "verdict": result.verdict,
             "score": round(result.score, 4),
@@ -314,7 +459,7 @@ class ValidatorService:
             "reason": result.reason,
             "judge": result.judge,
             "decided_by": result.decided_by,
-            "cases_digest": eval_set.digest if eval_set else "",
+            "cases_digest": digest,
             "view_index": view_index,
             "failed": result.failed(),
             "validator": self.id,
@@ -345,6 +490,7 @@ class ValidatorService:
             "score": doc["score"], "passed": result.passed, "total": result.total,
             "threshold": result.threshold, "decided_by": result.decided_by, "baseline": baseline,
             "failed": doc["failed"], "detail": ack.detail,
+            "kind": result.kind, "checks": self.checks(version, result),
         }
         self.last_error.pop(version, None)
         self.log.emit("verdict_submitted", version=version, verdict=result.verdict,
@@ -353,18 +499,47 @@ class ValidatorService:
     def _error(self, version: int, message: str) -> None:
         self.last_error[version] = message
 
+    def checks(self, version: int, result: Grade | None) -> list[dict[str, Any]]:
+        """``[{id, title, pass, why, by}]`` for the dashboard, for every package kind."""
+        if result is None:
+            material = self.materials.get(version)
+            if material is None:
+                return []
+            pending = [Check(i.id, i.title, None, "đang chờ giám khảo", "judge")
+                       for i in material[1].items]
+            return [c.to_dict() for c in material[1].hard + pending + material[1].extra]
+        if result.checks:
+            return list(result.checks)
+        eval_set = self.packages[version][0] if version in self.packages else None
+        questions = {c.id: c.question for c in eval_set.cases} if eval_set else {}
+        return [{"id": r.id, "title": questions.get(r.id, r.id),
+                 "pass": None if r.stage == "skipped" else r.passed, "why": r.why,
+                 "by": "hard_checks" if r.stage in ("hard", "eval_set") else "judge"}
+                for r in result.results]
+
     # -------------------------------------------------------------- status --
     def status(self) -> dict[str, Any]:
         versions = set(self.shadow) | set(self.answers) | set(self.decided) | set(self.last_error)
         evals = {}
+        versions |= set(self.materials) | set(self.kinds)
         for version in sorted(versions):
             eval_set = self.packages[version][0] if version in self.packages else None
             result = self.grades.get(version)
+            kind = self.kinds.get(version, DEFAULT_KIND)
+            checks = self.checks(version, result)
+            if kind in REVIEW_KINDS:
+                answered = sum(1 for c in checks if c["pass"] is not None)
+                total = len(checks)
+            else:
+                answered = len(self.answers.get(version, {}))
+                total = len(eval_set.cases) if eval_set else 0
             evals[str(version)] = {
                 "stage": self.stage.get(version, "waiting"),
-                "answered": len(self.answers.get(version, {})),
-                "total": len(eval_set.cases) if eval_set else 0,
+                "answered": answered,
+                "total": total,
                 "results": [vars(r) for r in result.results] if result else [],
+                "kind": kind,
+                "checks": checks,
             }
         return {
             "judge": self.judge.name,

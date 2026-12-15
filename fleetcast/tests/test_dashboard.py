@@ -31,7 +31,9 @@ def wait_frame(client: TestClient, predicate, timeout: float, what: str) -> dict
     raise AssertionError(f"timed out waiting for {what}")
 
 
-def test_sim_page_state_ws_scene_1_and_controls():
+def test_sim_page_state_ws_scene_1_and_controls(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)  # no key: the paid judge is not offered
+    monkeypatch.delenv("ANTHROPIC_API_KEY_FILE", raising=False)
     with TestClient(create_app("sim")) as client:
         page = client.get("/")
         assert page.status_code == 200 and "text/html" in page.headers["content-type"]
@@ -41,7 +43,8 @@ def test_sim_page_state_ws_scene_1_and_controls():
         assert frame["mode"] == "sim"
         assert len(frame["origins"]) == 3 and len(frame["peers"]) == 12
         assert {p["group"] for p in frame["peers"]} == {"A", "B", "C"}
-        assert set(frame["scenes"]) == {str(n) for n in range(1, 8)}
+        assert set(frame["scenes"]) == {str(n) for n in range(1, 10)}
+        assert frame["upload"] == {"staged": [], "kind": None, "last": None}
         assert frame["bug_default"] in frame["bug_names"]
         assert frame["scale"]["machines"] == 12 and frame["validator"]["kinds"] == ["rules", "sim"]
         assert not any("term" in p for p in frame["peers"])  # rooms have Raft indexes, not terms
@@ -55,6 +58,14 @@ def test_sim_page_state_ws_scene_1_and_controls():
         assert client.post("/api/scene/2").status_code == 409  # one scene at a time
         frame = wait_scene(client, 90)
         assert frame["scene"]["status"] == "done", (frame["scene"].get("error"), frame["scene"])
+        # every narration step has a short headline next to its detail
+        assert frame["scene"]["head"] and all(0 < len(e["head"]) <= 45 for e in frame["scene"]["log"])
+        assert all(v["kind"] == "model" for v in frame["raft"]["versions"])
+        flows = client.get("/api/state").json()["flows"]  # scene 1 moved chunks: the map animates them
+        assert flows and {"seq", "t", "src", "dst", "bytes", "kind"} <= set(flows[0])
+        assert {f["kind"] for f in flows} & {"origin", "push", "peer"}
+        assert any(f["version"] == 1 for f in flows)  # colored by the version that spreads
+        assert [f["seq"] for f in flows] == sorted(f["seq"] for f in flows)
         assert all(p["active"] == 1 for p in frame["peers"])
         raft = frame["raft"]
         assert raft["current"] == 1 and raft["current_index"] > 0
@@ -127,6 +138,68 @@ def test_sim_bug_scene_turns_the_matching_light_red():
         assert frame["bugs"] == [] and frame["raft"]["versions"] == []
 
 
+def test_sim_scene_trace_pages_and_slow_pace():
+    """Scene 1's trace (frame.trace + GET /api/trace?since=) and the "slow" pace."""
+    app = create_app("sim")
+    with TestClient(app) as client:
+        assert client.post("/api/scene/1", json={"pace": "fast"}).status_code == 400
+        assert client.get("/api/state").json()["trace"]["id"] == 0  # a refused run starts no trace
+        rate = app.state.backend.peer_rate
+
+        assert client.post("/api/scene/1", json={"pace": "normal"}).status_code == 200
+        frame = wait_scene(client, 90)
+        scene = frame["scene"]
+        assert scene["status"] == "done" and scene["pace"] == "normal", (scene.get("error"), scene)
+        head = frame["trace"]
+        assert head["id"] == 1 and head["n"] == 1 and head["status"] == "done" and head["seq"] > 0
+
+        page = client.get("/api/trace").json()
+        records = page["records"]
+        assert page["id"] == 1 and [r["seq"] for r in records] == list(range(1, page["seq"] + 1))
+        assert [r["t"] for r in records] == sorted(r["t"] for r in records)
+        # the narration steps, numbered, with the same text and headline as scene.log
+        steps = [r for r in records if r["lane"] == "step"]
+        assert [r["k"] for r in steps] == list(range(1, len(scene["log"]) + 1))
+        said = [(e["text"], e.get("head", "")) for e in scene["log"]]
+        assert [(r["text"], r.get("head", "")) for r in steps] == said
+        # v1's Raft lifecycle, one record per log entry, in log order
+        commits = [r for r in records if r["ev"] == "raft_commit"]
+        lifecycle = [(r["cmd"], r["state"]) for r in commits if r.get("version") == 1]
+        assert lifecycle == [("create_version", "uploaded"), ("set_trial", "trial"), ("approve", "approved"),
+                             ("tpc_start", "committing"), ("tpc_decide", "current")]
+        indexes = [r["index"] for r in commits]
+        assert indexes == sorted(set(indexes))
+        decide = next(r for r in commits if r["cmd"] == "tpc_decide")
+        switches = [r for r in records if r["ev"] == "version_switch"]
+        assert len(switches) == 12
+        assert all(r["version"] == 1 and r["index"] == decide["index"] for r in switches)
+        assert len({r["node"] for r in records if r["ev"] == "tpc_vote"}) == 12
+        # spans: every machine got all of v1's chunks; the origin served about one copy per room
+        chunks = [s for s in page["spans"] if s["kind"] == "chunks"]
+        assert len(chunks) == 12 and all(s["version"] == 1 and s["done"] is not None for s in chunks)
+        assert {s["lane"] for s in chunks} == {"room:A", "room:B", "room:C"}
+        serve = next(s for s in page["spans"] if s["key"] == "@origin|1|serve")
+        assert serve["count"] >= chunks[0]["count"]
+
+        # paging: since=<seq> returns only the newer records; the last seq returns none
+        half = records[len(records) // 2]["seq"]
+        newer = client.get(f"/api/trace?since={half}").json()
+        assert [r["seq"] for r in newer["records"]] == [r["seq"] for r in records if r["seq"] > half]
+        assert client.get(f"/api/trace?since={page['seq']}").json()["records"] == []
+
+        # "slow": the machines' links run 4x slower during the scene, then go back
+        normal_seconds = page["ended"] - page["started"]
+        assert client.post("/api/scene/1", json={"pace": "slow"}).status_code == 200
+        assert app.state.backend.peer_rate == rate / 4
+        frame = wait_scene(client, 180)
+        assert frame["scene"]["status"] == "done" and frame["scene"]["pace"] == "slow", frame["scene"]
+        assert frame["trace"]["id"] == 2 and frame["trace"]["pace"] == "slow"
+        assert app.state.backend.peer_rate == rate and app.state.backend.pace == "normal"
+        slow = client.get("/api/trace").json()
+        slow_seconds = slow["ended"] - slow["started"]
+        assert slow_seconds > 1.5 * normal_seconds, (slow_seconds, normal_seconds)
+
+
 def test_live_mode_without_a_cluster(tmp_path):
     spec = demo_spec(host_style="local", base_port=41000)
     spec_path = tmp_path / "cluster.json"
@@ -148,3 +221,136 @@ def test_live_mode_without_a_cluster(tmp_path):
         assert client.post("/api/action/judge", json={"kind": "sim"}).status_code == 400
         assert client.post("/api/action/split", json={"room": "A"}).status_code == 502  # nobody answers
         assert client.post("/api/scene/1").status_code == 400
+
+
+def test_sim_offers_the_claude_judge_only_with_a_key(monkeypatch, tmp_path):
+    key = tmp_path / "anthropic_api_key"
+    key.write_text("test-key-not-real\n", encoding="utf-8")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY_FILE", str(key))
+    with TestClient(create_app("sim")) as client:
+        assert client.get("/api/state").json()["validator"]["kinds"] == ["rules", "sim", "claude"]
+        switched = client.post("/api/action/judge", json={"kind": "claude"})  # switching makes no call
+        assert switched.status_code == 200 and switched.json()["judge"] == "claude"
+        assert client.get("/api/state").json()["validator"]["judge_kind"] == "claude"
+        assert client.post("/api/action/judge", json={"kind": "sim"}).status_code == 200
+
+
+def test_sim_scenes_8_and_9_review_containers_and_pictures():
+    """Default (sim) judge: in each scene v2 becomes current and v3 is revoked by the judge,
+    with the checklist in the frame and every invariant green."""
+    with TestClient(create_app("sim")) as client:
+        for n, kind, bad_items in ((8, "container", {"build_steps", "exposure"}),
+                                   (9, "images", {"SKU-105", "SKU-106"})):
+            assert client.post(f"/api/scene/{n}").status_code == 200
+            frame = wait_scene(client, 150)
+            scene = frame["scene"]
+            assert scene["status"] == "done", (scene.get("error"), scene)
+            assert all(0 < len(e["head"]) <= 45 for e in scene["log"])
+            assert scene["result"]["good"]["revoked"] is False and scene["result"]["bad"]["revoked"] is True
+            versions = {v["version"]: v for v in frame["raft"]["versions"]}
+            assert {v["kind"] for v in versions.values()} == {kind}
+            assert (versions[2]["state"], versions[3]["state"]) == ("current", "dead")
+            decided = frame["validator"]["decided"]
+            assert decided["2"]["verdict"] == "pass" and decided["3"]["verdict"] == "fail"
+            for check in decided["3"]["checks"]:
+                assert set(check) == {"id", "title", "pass", "why", "by"}
+                assert check["by"] in ("hard_checks", "judge")
+            failed = {c["id"] for c in decided["3"]["checks"] if c["pass"] is False}
+            assert bad_items <= failed, failed
+            assert all(c["pass"] for c in decided["3"]["checks"] if c["by"] == "hard_checks")
+            assert frame["validator"]["eval"]["3"]["kind"] == kind
+            states = {i["id"]: i["state"] for i in frame["invariants"]["items"]}
+            assert "fail" not in states.values(), states
+
+
+def test_sim_upload_stages_files_and_publishes_them_for_review(monkeypatch):
+    import io
+    import tarfile
+
+    from fleetcast.container import release_config
+    from fleetcast.dashboard import uploads
+    from fleetcast.png import pictogram
+
+    def docker_save() -> bytes:
+        config = json.dumps(release_config(1)).encode()
+        layer = io.BytesIO()
+        with tarfile.open(fileobj=layer, mode="w") as tar:
+            info = tarfile.TarInfo("app/run.sh")
+            info.size = 5
+            tar.addfile(info, io.BytesIO(b"echo\n"))
+        members = {"cfg.json": config, "l0/layer.tar": layer.getvalue(),
+                   "manifest.json": json.dumps([{"Config": "cfg.json", "RepoTags": ["shop/api:1.0"],
+                                                 "Layers": ["l0/layer.tar"]}]).encode()}
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w") as tar:
+            for name, data in members.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return out.getvalue()
+
+    def decided(client, version):
+        return wait_frame(client, lambda f: str(version) in f["validator"]["decided"]
+                          and any(v["version"] == version and v["state"] in ("current", "dead")
+                                  for v in f["raft"]["versions"]), 60, f"v{version} decided")
+
+    monkeypatch.setattr(uploads, "FILE_LIMIT", 64 * 1024)
+    monkeypatch.setattr(uploads, "TOTAL_LIMIT", 64 * 1024 + 256)
+    with TestClient(create_app("sim")) as client:
+        # bad input: names, empty files, sizes, missing notes / descriptions
+        assert client.put("/api/upload/files/a%3Ab.txt", content=b"x").status_code == 400
+        assert client.put("/api/upload/files/empty.txt", content=b"").status_code == 400
+        big = client.put("/api/upload/files/big.bin", content=bytes(65 * 1024))
+        assert big.status_code == 413 and "MB" in big.json()["detail"]
+        assert client.post("/api/upload/publish", json={"notes": "x"}).status_code == 400  # nothing staged
+
+        # 1) a text file -> files kind on a fresh fleet (nothing to compare with)
+        staged = client.put("/api/upload/files/app.yaml", content=b"timeout: 30\nretries: 3\n").json()
+        assert staged["kind"] == "files" and staged["staged"] == [{"name": "app.yaml", "size": 23,
+                                                                   "kind": "files"}]
+        assert client.get("/api/upload").json()["limits"]["file_bytes"] == 64 * 1024
+        assert client.post("/api/upload/publish", json={}).status_code == 400  # notes are required
+        published = client.post("/api/upload/publish", json={"notes": "cấu hình app.yaml: timeout 30"})
+        assert published.status_code == 200, published.text
+        assert published.json()["version"] == 1 and published.json()["kind"] == "files"
+        frame = decided(client, 1)
+        assert frame["upload"]["staged"] == [] and frame["upload"]["last"]["version"] == 1
+        assert frame["validator"]["decided"]["1"]["kind"] == "files"
+        assert frame["validator"]["decided"]["1"]["verdict"] == "pass"
+
+        # 2) a docker save tarball -> container kind (the fleet ran files: no previous config)
+        assert client.put("/api/upload/files/api.tar", content=docker_save()).json()["kind"] == "container"
+        published = client.post("/api/upload/publish", json={"notes": "shop-api 1.0.0"}).json()
+        assert published["kind"] == "container" and "không có bản cũ cùng loại" in published["note"]
+        assert client.post("/api/upload/publish", json={"notes": "again"}).status_code in (400, 409)
+        frame = decided(client, 2)
+        checks = frame["validator"]["decided"]["2"]["checks"]
+        assert {"digests", "user", "platform", "notes_match", "healthcheck"} <= {c["id"] for c in checks}
+        assert [v["kind"] for v in frame["raft"]["versions"] if v["version"] == 2] == ["container"]
+        wait_frame(client, lambda f: f["raft"]["current"] == 2, 30, "v2 current")
+
+        # 3) pictures -> images kind; descriptions are required; a wrong one is caught
+        client.put("/api/upload/files/nut-tim.png", content=pictogram("tròn", "tím", 2))
+        client.put("/api/upload/files/khoi-cam.png", content=pictogram("vuông", "cam", 3))
+        assert client.get("/api/upload").json()["kind"] == "images"
+        missing = client.post("/api/upload/publish", json={"notes": "ảnh sản phẩm"})
+        assert missing.status_code == 400 and "mô tả" in missing.json()["detail"]
+        too_much = client.put("/api/upload/files/more.bin", content=bytes(64 * 1024))
+        assert too_much.status_code == 413  # within the file cap, but 2 pictures + 64 KB > the upload cap
+        published = client.post("/api/upload/publish", json={
+            "notes": "ảnh sản phẩm",
+            "descriptions": {"nut-tim.png": "2 hình tròn màu tím", "khoi-cam.png": "3 hình tròn màu cam"}})
+        assert published.status_code == 200, published.text
+        assert published.json()["kind"] == "images" and published.json()["warning"]
+        frame = decided(client, 3)
+        verdict = frame["validator"]["decided"]["3"]
+        assert verdict["verdict"] == "fail"
+        assert {c["id"] for c in verdict["checks"] if c["pass"] is False} == {"khoi-cam"}
+
+        replies = client.post("/api/ask", json={"question": "hello"}).json()["replies"]
+        assert all(r["answer"] == "container v2 đang chạy" for r in replies), replies
+        assert client.post("/api/action/check", json={}).status_code == 200
+        states = {i["id"]: i["state"] for i in client.get("/api/state").json()["invariants"]["items"]}
+        assert "fail" not in states.values(), states
+        assert client.delete("/api/upload").json()["staged"] == []
