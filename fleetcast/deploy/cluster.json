@@ -1,0 +1,135 @@
+{
+  "origins": [
+    {
+      "id": "origin-1",
+      "addr": "origin-1:7000",
+      "group": "",
+      "app": false
+    },
+    {
+      "id": "origin-2",
+      "addr": "origin-2:7000",
+      "group": "",
+      "app": false
+    },
+    {
+      "id": "origin-3",
+      "addr": "origin-3:7000",
+      "group": "",
+      "app": false
+    }
+  ],
+  "groups": {
+    "A": [
+      {
+        "id": "A1",
+        "addr": "a1:7000",
+        "group": "A",
+        "app": false
+      },
+      {
+        "id": "A2",
+        "addr": "a2:7000",
+        "group": "A",
+        "app": false
+      },
+      {
+        "id": "A3",
+        "addr": "a3:7000",
+        "group": "A",
+        "app": false
+      },
+      {
+        "id": "A4",
+        "addr": "a4:7000",
+        "group": "A",
+        "app": true
+      }
+    ],
+    "B": [
+      {
+        "id": "B1",
+        "addr": "b1:7000",
+        "group": "B",
+        "app": false
+      },
+      {
+        "id": "B2",
+        "addr": "b2:7000",
+        "group": "B",
+        "app": false
+      },
+      {
+        "id": "B3",
+        "addr": "b3:7000",
+        "group": "B",
+        "app": false
+      },
+      {
+        "id": "B4",
+        "addr": "b4:7000",
+        "group": "B",
+        "app": true
+      }
+    ],
+    "C": [
+      {
+        "id": "C1",
+        "addr": "c1:7000",
+        "group": "C",
+        "app": false
+      },
+      {
+        "id": "C2",
+        "addr": "c2:7000",
+        "group": "C",
+        "app": false
+      },
+      {
+        "id": "C3",
+        "addr": "c3:7000",
+        "group": "C",
+        "app": false
+      },
+      {
+        "id": "C4",
+        "addr": "c4:7000",
+        "group": "C",
+        "app": true
+      }
+    ]
+  },
+  "gateways": [
+    {
+      "id": "gw-1",
+      "addr": "gw-1:7000",
+      "group": "",
+      "app": false
+    },
+    {
+      "id": "gw-2",
+      "addr": "gw-2:7000",
+      "group": "",
+      "app": false
+    }
+  ],
+  "validator": {
+    "id": "validator",
+    "addr": "validator:7000",
+    "group": "",
+    "app": false
+  },
+  "trial_group": "A",
+  "chunk_size": 8388608,
+  "public_key": "",
+  "max_parallel": 8,
+  "selector": "bandit",
+  "flat": false,
+  "direct": false,
+  "peer_rate": 0.0,
+  "origin_rate": 0.0,
+  "timing_overrides": {},
+  "timing": "normal",
+  "keep_versions": 3,
+  "mirror_fraction": 1.0
+}

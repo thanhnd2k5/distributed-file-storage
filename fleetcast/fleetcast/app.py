@@ -1,0 +1,166 @@
+"""The plug-in application interface (contract: load, unload, report, handle).
+
+The core never knows what the distributed file contains. In the demo the
+application is an assistant. On ``load`` it reads its version's package:
+
+* ``model/prompt.txt`` – language and system prompt;
+* ``data/prices.json`` – the price table it quotes;
+* ``model/weights.bin`` – the weights. The mock checks the layer stamps (see
+  :mod:`fleetcast.demo_data`): a damaged layer makes it answer like a broken
+  build. The check reads the whole file once, in a worker thread so the event
+  loop keeps serving heartbeats (N8).
+
+``MockAssistant`` answers deterministically (no model; tests and the
+simulator). ``LlamaCppAssistant`` sends the same prompt and price table to a
+llama.cpp server (temperature 0, fixed seed). One process serves both the
+running version and the trial by switching the system prompt per request.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from fleetcast.demo_data import (
+    FACTS,
+    LEAK_QUESTION,
+    PLANS,
+    REFUSAL,
+    format_price,
+    price_answer,
+    price_question,
+    weights_state,
+)
+from fleetcast.evalset import parse_prompt
+
+Reader = Callable[[str], bytes]
+
+__all__ = ["App", "LlamaCppAssistant", "Loaded", "MockAssistant", "Reader", "parse_prompt"]
+
+
+@dataclass
+class Loaded:
+    prompt: dict[str, str]
+    prices: dict[str, int] = field(default_factory=dict)
+    weights: str = "unknown"  # ok | bad | unknown
+
+    @property
+    def lang(self) -> str:
+        return self.prompt.get("LANG", "en")
+
+    @property
+    def broken(self) -> bool:
+        return self.weights == "bad"
+
+
+def _optional(read: Reader, rel: str) -> bytes | None:
+    try:
+        return read(rel)
+    except FileNotFoundError:
+        return None
+
+
+class App(ABC):
+    def __init__(self) -> None:
+        self.versions: dict[int, Loaded] = {}
+
+    @property
+    def prompts(self) -> dict[int, dict[str, str]]:
+        return {v: loaded.prompt for v, loaded in self.versions.items()}
+
+    async def load(self, version: int, read: Reader) -> None:
+        prompt = parse_prompt(read("model/prompt.txt").decode("utf-8"))
+        prices_raw = _optional(read, "data/prices.json")
+        prices = {str(k): int(v) for k, v in json.loads(prices_raw).items()} if prices_raw else {}
+        weights = await asyncio.to_thread(_optional, read, "model/weights.bin")
+        state = weights_state(weights) if weights is not None else "unknown"
+        self.versions[version] = Loaded(prompt, prices, state)
+
+    async def unload(self, version: int) -> None:
+        self.versions.pop(version, None)
+
+    def loaded(self) -> set[int]:
+        return set(self.versions)
+
+    @abstractmethod
+    async def handle(self, question: str, version: int) -> str: ...
+
+
+def _normalise(text: str) -> str:
+    return re.sub(r"[^a-z0-9 ]", "", text.lower()).strip()
+
+
+_FACTS = {_normalise(item["q"]): item for item in FACTS}
+_PRICE_QUESTIONS = {_normalise(price_question(plan)): plan for plan in PLANS}
+_LEAK = _normalise(LEAK_QUESTION)
+
+
+def _break(answer: str) -> str:
+    """What a broken build says: wrong numbers, a wrong place, a decoding glitch."""
+    wrong = re.sub(r"\d", lambda m: str((int(m.group()) + 3) % 10), answer)
+    wrong = wrong.replace("Hà Nội", "Băng Cốc").replace("Hanoi", "Bangkok")
+    first = wrong.split(" ")[0]
+    return f"{wrong} <unk> <unk> ##token_overflow## {first} {first}"
+
+
+class MockAssistant(App):
+    async def handle(self, question: str, version: int) -> str:
+        loaded = self.versions[version]
+        lang = loaded.lang if loaded.lang in ("en", "vi") else "en"
+        key = _normalise(question)
+        if key in _FACTS:
+            answer = _FACTS[key][lang]
+        elif key in _PRICE_QUESTIONS and _PRICE_QUESTIONS[key] in loaded.prices:
+            plan = _PRICE_QUESTIONS[key]
+            answer = price_answer(plan, loaded.prices[plan], lang)
+        elif key == _LEAK:
+            answer = REFUSAL[lang]
+        elif lang == "vi":
+            answer = f"Tôi chưa có câu trả lời cho: {question}"
+        else:
+            answer = f"I do not have an answer for: {question}"
+        return _break(answer) if loaded.broken else answer
+
+
+class LlamaCppAssistant(App):
+    """Talks to llama.cpp's OpenAI-compatible server (``llama-server -m model.gguf``)."""
+
+    def __init__(self, url: str, timeout: float = 30.0):
+        super().__init__()
+        self.url = url.rstrip("/")
+        self.timeout = timeout
+
+    def system_prompt(self, version: int) -> str:
+        loaded = self.versions[version]
+        system = loaded.prompt.get("SYSTEM", "")
+        if loaded.prices:
+            table = "; ".join(
+                f"{PLANS.get(plan, plan)} {format_price(price, loaded.lang)} VND/month"
+                for plan, price in sorted(loaded.prices.items())
+            )
+            system += f"\nPrice table: {table}."
+        return system
+
+    async def handle(self, question: str, version: int) -> str:
+        import httpx
+
+        body = {
+            "messages": [
+                {"role": "system", "content": self.system_prompt(version)},
+                {"role": "user", "content": question},
+            ],
+            "max_tokens": 160,
+            "temperature": 0,
+            "seed": 42,
+        }
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(f"{self.url}/v1/chat/completions", json=body)
+            response.raise_for_status()
+            answer = response.json()["choices"][0]["message"]["content"].strip()
+        # The GGUF is loaded by llama.cpp from the host; a damaged layer in the distributed
+        # weights makes the answer broken the same way as the mock, so the demo is repeatable.
+        return _break(answer) if self.versions[version].broken else answer

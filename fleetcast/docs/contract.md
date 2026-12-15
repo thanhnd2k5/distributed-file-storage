@@ -1,0 +1,739 @@
+# Hợp đồng FleetCast
+
+Tài liệu này mô tả những gì các thành phần hứa với nhau:
+
+- dịch vụ gRPC và tài liệu có chữ ký;
+- manifest và lệnh trong log Raft;
+- hàng rào sẵn sàng (2PC);
+- danh sách máy sống và trưởng nhóm do Raft giữ;
+- cổng và quy tắc đọc đơn điệu.
+
+Nguồn sự thật là code; mỗi mục ghi file tương ứng.
+
+- Đặc tả dây: [`proto/fleetcast.proto`](../proto/fleetcast.proto), package `fleetcast.v1`.
+  Mọi thay đổi hợp đồng được ghi ở mục [Lịch sử hợp đồng](#lịch-sử-hợp-đồng) cuối file này, như
+  ghi chú đầu file proto.
+- Định dạng log và bất biến nằm ở [`docs/log.md`](log.md).
+- Đồng hồ chung của cả hệ là **chỉ số Raft**: số thứ tự của mục trong log Raft của kho gốc. Mọi
+  quyết định toàn đội đều được xếp theo số này:
+  - bản hiện hành;
+  - phiếu duyệt;
+  - cờ thu hồi;
+  - trưởng nhóm;
+  - danh sách máy bị cách ly.
+
+  Mỗi node, cổng và cookie phiên của người dùng chỉ đi tới, không lùi, trên trục này.
+
+## 1. Vận chuyển
+
+Mã nguồn: `fleetcast/net/base.py`, `fleetcast/net/grpc_net.py`, `fleetcast/net/sim.py`.
+
+- Mỗi node phục vụ các handler có khóa `"Service/Method"`, đúng tên trong proto. Bên gọi dùng
+  `network.call(src, dst, method, request, timeout)`.
+- Hai cách cài đặt dùng chung hợp đồng này:
+  - `GrpcNetwork`: gRPC asyncio thật. Handler được dựng từ descriptor nên chỉ sinh lớp message
+    (`scripts/gen_proto.py` ra `fleetcast/gen/fleetcast_pb2.py`), không có `*_grpc.py`.
+  - `SimNetwork`: mạng giả lập trong một tiến trình, dùng cho test, thí nghiệm và dashboard ở
+    chế độ sim.
+- Các tài liệu phức tạp (manifest, tài liệu có chữ ký, bản tóm tắt trạng thái Raft) đi dưới dạng
+  chuỗi JSON.
+- Có hai loại lỗi:
+  - `NetError`: tin không tới được nơi nhận (node chết, mạng bị cắt, bị bảng chặn, quá hạn). Kết
+    quả phía bên kia là không biết.
+  - `RemoteError(code, message)`: handler đã chạy và từ chối. Trên gRPC, lỗi này đi dưới dạng
+    `FAILED_PRECONDITION` kèm detail JSON `{"code": ..., "message": ...}`. Phương thức không được
+    phục vụ trả về `UNIMPLEMENTED`.
+- Cấu hình gRPC:
+  - message tối đa 64 MiB (`MAX_MESSAGE`), để khối 8 MiB đi qua thoải mái;
+  - `grpc.enable_http_proxy=0`;
+  - keepalive 10 s;
+  - metadata `x-src` mang tên node gọi.
+- Mỗi tiến trình có thể chạy nhiều node id, mỗi id một cổng; đây là "máy nhẹ" khi dùng spec
+  `--style local`. Spec `--style docker` cho mọi node cùng cổng 7000, mỗi node một container.
+
+**Bảng chặn tin trong code.** Thay cho việc ngắt mạng Docker trên WSL2, cắt mạng được làm ngay
+trong tầng vận chuyển:
+
+- `GrpcNetwork.blocked` là tập các cặp node `{a, b}`. Với một cặp đã chặn:
+  - phía nhận hủy cuộc gọi với `UNAVAILABLE` ("blocked by fault table"), dựa vào `x-src`;
+  - phía gọi ném `NetError` ngay.
+
+  Vì node kiểm cả chiều vào lẫn chiều ra, chỉ cần đặt chặn ở một đầu là cắt được cả hai chiều.
+- `Control/SetFault` với `block=[...]` thêm các cặp (node nhận lệnh, từng node trong danh sách).
+  `unblock_all=true` gỡ mọi cặp có node đó.
+- `SimNetwork` có cùng API (`block`, `unblock_node`), thêm `split` (cắt một nhóm thành nhiều
+  phần) và `heal` (gỡ hết).
+- Mỗi tiến trình giữ bảng của riêng nó. Dashboard ghi rõ trên màn hình rằng đây là cắt mạng mô
+  phỏng trong code.
+
+Các mã lỗi ứng dụng:
+
+| Mã | Ai trả | Khi nào |
+| --- | --- | --- |
+| `NOT_LEADER` | `Origin/SubmitVerdict`, `Origin/GetState(confirmed=true)` | Node không phải leader Raft, hoặc là leader nhưng không xác nhận được với quá nửa (ReadIndex). `message` là gợi ý leader, nếu biết. `Origin/Submit` và `Origin/Beat` không ném lỗi này mà trả `ok=false` kèm gợi ý |
+| `NO_STATE` | `Peer/GetGroupState` | Máy chưa có bản tóm tắt trạng thái nào |
+| `HASH_MISMATCH` | `Origin/PutChunk` | SHA-256 của dữ liệu khác tên khối |
+| `BAD_NAME` | `Origin/PutChunk` | Tên khối không phải chuỗi hex 64 ký tự |
+| `NOT_FOUND` | `Origin/GetChunk`, `Peer/GetChunk` | Không giữ khối đó |
+| `BEHIND_SESSION` | `Gateway/Ask` | Cookie `min_index` của phiên lớn hơn chỉ số Raft cổng biết, kể cả sau một lần đọc lại |
+| `NO_VERSION` | `Gateway/Ask` | Chưa có bản hiện hành |
+| `NO_READY_MACHINE` | `Gateway/Ask` | Sau hai lượt thử, không máy ứng dụng nào (không bị cách ly, đã kích hoạt bản đó) trả lời được |
+| `NO_APP` | `Peer/Serve` | Máy không chạy ứng dụng |
+| `REVOKED` | `Peer/Serve` | Bản được hỏi đã có cờ thu hồi |
+| `WRONG_VERSION` | `Peer/Serve` | Máy chưa nạp bản được ghim |
+| `QUARANTINED` | `Peer/Serve` | Máy đang bị cách ly; chỉ yêu cầu shadow được trả lời |
+| `NOT_ACTIVE` | `Peer/Serve` | Yêu cầu không phải shadow mà hỏi bản lớn hơn bản máy đã kích hoạt (bản đang thử, hoặc bản vừa chốt mà máy chưa đổi) |
+| `REJECTED` | phía client (`OriginClient.submit_signed`) | `Origin/Submit` trả về `ok=false` kèm `error` |
+
+## 2. Dịch vụ và phương thức
+
+### Raft: chỉ chạy giữa 3 node kho gốc (`fleetcast/raft.py`)
+
+| Phương thức | Việc |
+| --- | --- |
+| `RequestVote` | Ứng viên xin phiếu. Chỉ cấp phiếu khi log của ứng viên mới ít nhất bằng log của mình (election restriction) |
+| `AppendEntries` | Leader nhân bản log và gửi nhịp tim. Câu trả lời có `match_index` và `conflict_index` (chỉ số đầu của nhiệm kỳ bị xung đột) để lùi nhanh |
+
+Thêm vài chi tiết:
+
+- Mỗi nhiệm kỳ, leader mới ghi một mục `noop`.
+- Chỉ chốt các mục của nhiệm kỳ hiện tại khi đã đủ quá nửa node xác nhận.
+- Hạn chờ bầu ngẫu nhiên trong 1–2 s (profile `normal`), để laptop bận không gây bầu cử giả.
+- Log không được nén và không có snapshot. Khi khởi động lại, trạng thái được dựng bằng cách áp
+  lại cả log.
+- `FileRaftStorage` lưu dữ liệu xuống đĩa trước khi trả lời:
+  - nhiệm kỳ và phiếu bầu vào `raft-meta.json` (ghi file tạm, fsync rồi đổi tên);
+  - log vào `raft-log.jsonl`. Dòng cuối bị rách sau khi node chết sẽ bị bỏ khi đọc lại.
+- **ReadIndex** (`RaftNode.read_index`, theo luận án Raft §6.4):
+  1. Leader ghi nhớ `commit_index`.
+  2. Leader chờ tới khi quá nửa trả lời một `AppendEntries` được gửi *sau* thời điểm đó, trong
+     cùng nhiệm kỳ.
+  3. Leader chờ áp dụng tới chỉ số đã ghi nhớ.
+
+  Leader bị cắt mạng (còn sống nhưng lạc) không xác nhận được nên ném `NotLeader`. Vì vậy cổng
+  không bao giờ đọc "bản hiện hành" cũ từ nó. Test:
+  `tests/test_raft.py::test_partitioned_leader_cannot_confirm_reads_or_commit`.
+
+### Origin: kho gốc gồm trạng thái Raft và kho khối (`fleetcast/origin.py`)
+
+| Phương thức | Người gọi | Việc |
+| --- | --- | --- |
+| `Submit(signed_json)` | publisher, CLI `publish`/`admin`/`rollback`, dashboard | Lệnh của người vận hành, có chữ ký khóa người vận hành (xem bên dưới). Node không phải leader trả `ok=false` kèm `leader_hint`. Lệnh chỉ có `command_json` mà không có `signed_json` bị từ chối. Thành công thì có `result_json` và `index`, tức chỉ số Raft |
+| `GetState(confirmed)` | mọi vai trò | Bản tóm tắt trạng thái kèm chứng nhận của kho gốc (`state_json`), `leader`, `term`, `applied_index`. `confirmed=false`: node nào cũng trả lời, có thể trễ. `confirmed=true`: chỉ leader, sau ReadIndex; cổng và publisher dùng cách này |
+| `GetDecision(txid)` | máy đã vote yes | Trả `commit`, `abort`, `pending` hoặc `unknown`. Với `commit` có kèm chứng nhận `current` và `raft_index` |
+| `Beat(BeatMsg)` | mọi máy, mỗi `heartbeat` | Máy báo còn sống, kèm `incarnation`, bản đang chạy và chỉ số Raft của bản tóm tắt nó có. Leader trả `applied_index`, trưởng nhóm Raft đã chỉ định (`group_leader`) và chỉ số của lệnh chỉ định đó (`assign_index`). Node không phải leader trả `ok=false, leader=<gợi ý>` |
+| `SubmitVerdict(signed_json)` | validator | Kết luận có chữ ký **khóa validator**. Leader kiểm chữ ký rồi ghi lệnh `verdict`. Bản không còn ở `trial` thì trả `ok=true, "not needed"`. Raft từ chối (ví dụ phiếu chấm so với bản cũ) thì trả `ok=false` kèm lý do |
+| `PutChunk` | publisher, leader khi chép bù | Lưu khối sau khi kiểm lại hash; ghim khối (mục 10) |
+| `GetChunk` | trưởng nhóm, validator, hoặc máy khi không có trưởng nhóm | Đọc một bản. Ghi sự kiện `chunk_served`, dùng để đếm byte ra từ kho gốc |
+| `HasChunks` | publisher, leader khi kiểm W = 2 và khi chép bù | Trả mảng bool cho biết có hay không có từng khối. Hỏi cũng là ghim (mục 10) |
+
+**Lệnh của người vận hành** (`OriginNode._operator`). Leader kiểm chữ ký bằng
+`operator_public_key` *trước khi* ghi vào Raft. Mỗi lệnh mang `cmd_id = "op-" + 32 ký tự đầu của
+chữ ký`, nên lệnh gửi lại hai lần chỉ được áp dụng một lần.
+
+| `kind` của tài liệu ký | Việc |
+| --- | --- |
+| `manifest` | Leader hỏi `HasChunks` hai node còn lại; khối nào chưa có trên ít nhất 2/3 node thì từ chối (W = 2). Đủ thì ghi `create_version` |
+| `approve` (`{version, baseline, reason}`) | Duyệt tay. Nếu bản còn ở `uploaded` thì leader ghi `set_trial` trước, sau đó ghi `approve` |
+| `revoke` (`{version, reason}`) | Ghi `revoke`: dựng cờ thu hồi |
+
+Không có lệnh "quay lui". Quay lui là **phát một bản mới** có cùng file với bản cũ
+(`python -m fleetcast rollback --to N`, `publisher.rollback`). Bản mới có `label="vM (= vN)"` và
+`rollback_of=N`; khối của nó đã có sẵn ở mọi nơi nên không tốn byte truyền.
+
+`OriginClient` (`fleetcast/origin_client.py`):
+
+- Gửi lệnh ghi tới leader và đi theo gợi ý `NOT_LEADER`/`leader_hint`, tối đa 8 vòng.
+- `get_state(confirmed=True)` chỉ hỏi leader, tối đa 2 vòng.
+- Lệnh đọc thường đi tới node nào cũng được, ưu tiên leader.
+- `beat` thử node được gợi ý rồi các node kế tiếp, và đi theo `BeatReply.leader`.
+
+### Peer: một máy trong đội (`fleetcast/peer.py`)
+
+| Phương thức | Việc |
+| --- | --- |
+| `Heartbeat` | Nhịp tim trong phòng, kèm `assign_index` và `leader` (lệnh chỉ định trưởng nhóm mới nhất máy biết), `incarnation`, `uploads` (số lượt gửi khối đang chạy) và `active_version`. Câu trả lời là nhịp tim của bên nhận |
+| `Push` | Trưởng nhóm đưa một khối vừa lấy từ kho gốc cho đúng **một** máy, theo vòng |
+| `Have` / `ListHave` | Báo ngay khối mới có (gom mỗi `have_flush`); lấy cả danh sách khi `incarnation` đổi hoặc khi một máy sống lại |
+| `GetChunk` | Lấy một khối từ máy cùng phòng |
+| `Notify` | Leader Raft đẩy trạng thái cho trưởng nhóm; trưởng nhóm chuyển tiếp cho các máy trong phòng, kèm `assign_index` của mình |
+| `GetGroupState` | Máy kéo trạng thái từ trưởng nhóm (anti-entropy). Trả `applied_index` là chỉ số Raft của bản tóm tắt trưởng nhóm đang có |
+| `Prepare` / `Decide` | Pha 1 và pha 2 của hàng rào sẵn sàng (mục 6). `Decide` trả `ok=true` khi máy đã áp dụng xong quyết định |
+| `Status` | Bản đang chạy, các bản đã nạp, các bản đủ khối, trưởng nhóm và `assign_index`, các bản đã thu hồi, `view_index`, `quarantined`. Cổng và CLI `status` đọc |
+| `Serve` | Trả lời một câu hỏi ở đúng bản `version` được ghim, kèm `raft_index` mà cổng đã ghim. `shadow=true` là yêu cầu tới bản thử (bộ câu hỏi chấm hoặc lưu lượng nhân đôi) |
+
+### Gateway (`fleetcast/gateway.py`)
+
+| Phương thức | Việc |
+| --- | --- |
+| `Ask(question, group, request_id, min_index, session)` | Ghim yêu cầu vào `(bản hiện hành, chỉ số Raft)` rồi gửi tới máy đã kích hoạt bản đó. `group` (tuỳ chọn) ép trả lời từ một phòng. `min_index` là cookie của phiên; `session` được ghi vào log. `AskReply.raft_index` là giá trị client gửi lại làm `min_index` ở câu sau |
+
+### Validator (`fleetcast/validator.py`)
+
+| Phương thức | Việc |
+| --- | --- |
+| `SubmitPair` | Cổng gửi một cặp (câu trả lời bản đang chạy, câu trả lời bản thử) từ lưu lượng nhân đôi. Validator chỉ đếm và kiểm sơ bộ (rỗng, hỏng chữ); **không** gửi cho giám khảo |
+| `Status` | JSON gồm `judge`, `judge_kind`, `judges`, `remote`, `blocked`, `signs`, `pairs`, `shadow`, `eval` (tiến độ chấm từng bản: `stage`, `answered`, `total`, `results`), `decided`, `errors` |
+
+### Control: node nào cũng có (`fleetcast/net/base.py`)
+
+`SetFault` gây lỗi trong tiến trình:
+
+| Trường | Ý nghĩa |
+| --- | --- |
+| `delay_s` | Chờ thêm bao nhiêu giây trước mỗi câu trả lời. **Mỗi lần gọi đều đặt lại giá trị này**; muốn giữ độ trễ cũ thì phải gửi lại |
+| `rate_bps` | Giới hạn tải lên (token bucket). `0` là giữ nguyên, `-1` là bỏ giới hạn. Message nhỏ hơn 16 KiB không bị giới hạn |
+| `corrupt_next` | Lật một byte trong khối kế tiếp node gửi đi qua `GetChunk` |
+| `judge_blocked` | Chỉ validator: `1` là chặn mạng tới giám khảo, `-1` là bỏ chặn. Chỉ có tác dụng với giám khảo cần mạng; bộ luật offline không bị ảnh hưởng |
+| `judge` | Chỉ validator: đổi giám khảo ngay khi đang chạy (`rules`, `claude`, `sim`). Rỗng là giữ nguyên; tên lạ trả `ok=false` và giữ giám khảo cũ |
+| `block` | Danh sách node bị cắt khỏi node này (bảng chặn, mục 1) |
+| `unblock_all` | Gỡ mọi cặp chặn có node này |
+
+Mỗi lần gọi ghi sự kiện `fault_set`.
+
+## 3. Tài liệu có chữ ký (`fleetcast/crypto.py`)
+
+```json
+{"body": "<canonical JSON của {...tài liệu, \"kind\": \"<kind>\"}>", "sig": "<hex Ed25519>"}
+```
+
+- `canonical_json` (`fleetcast/util.py`) sắp khóa, không có khoảng trắng
+  (`separators=(",", ":")`) và giữ nguyên ký tự UTF-8.
+- Chữ ký phủ đúng các byte UTF-8 của `body`. Vì vậy serialize lại không bao giờ làm đổi nội dung
+  đã ký.
+- `Verifier.verify(signed, kind)` kiểm chữ ký trước, rồi kiểm `kind` trong body; sai một trong hai
+  là `SignatureError`.
+
+**Ba khóa, mỗi vai trò một khóa** (`state.Keys`):
+
+| Khóa | Ai giữ khóa bí mật | Nạp từ | Khóa công khai trong spec |
+| --- | --- | --- | --- |
+| origin | 3 node kho gốc | `--key-file`, `FLEETCAST_SIGNING_KEY` hoặc `FLEETCAST_SIGNING_KEY_FILE` | `public_key` |
+| operator | người vận hành (CLI, dashboard) | `--operator-key` (mặc định `keys/operator.key`), `FLEETCAST_OPERATOR_KEY` hoặc `FLEETCAST_OPERATOR_KEY_FILE` | `operator_public_key` |
+| validator | validator | `--validator-key-file`, `FLEETCAST_VALIDATOR_KEY` hoặc `FLEETCAST_VALIDATOR_KEY_FILE` | `validator_public_key` |
+
+- `python -m fleetcast keygen --key-dir <thư mục> --spec <spec>` tạo cả ba cặp khóa: ghi seed
+  hex vào `origin.key`, `operator.key`, `validator.key` và ghi ba khóa công khai vào spec.
+- `runtime.check_keys` từ chối chạy khi spec thiếu một trong ba khóa công khai.
+- Validator từ chối chạy khi khóa của nó không khớp `validator_public_key`.
+- **Giới hạn đã biết:** 3 node kho gốc dùng chung một khóa origin.
+
+Có 6 loại `kind`:
+
+| `kind` | Nội dung | Ai ký | Ai kiểm |
+| --- | --- | --- | --- |
+| `manifest` | manifest (mục 4) | người vận hành (`publish`, `rollback`) | leader trước khi ghi; lệnh `create_version`; máy trước khi tải |
+| `approve` | `version`, `baseline` (bản hiện hành lúc duyệt), `reason` | người vận hành | leader; lệnh `approve` |
+| `revoke` | `version`, `reason` | người vận hành | leader; lệnh `revoke` |
+| `verdict` | `version`, `baseline`, `verdict` (`pass`/`fail`), `score`, `passed`, `total`, `threshold`, `reason`, `judge`, `decided_by`, `cases_digest`, `view_index`, `failed`, `validator` | validator | leader trong `SubmitVerdict`; lệnh `verdict` |
+| `current` | `version`, `raft_index`, `raft_term`, `txid` | kho gốc, cho mục `tpc_decide commit` đã chốt | máy trước khi kích hoạt (qua `Decide`, `GetDecision` hoặc `proofs.current` trong bản tóm tắt) |
+| `death` | `version`, `raft_index`, `raft_term` | kho gốc, cho mục thu hồi đã chốt | máy trước khi xử lý cờ thu hồi (`proofs.deaths`) |
+
+- Khóa origin **chỉ chứng nhận mục đã chốt**: chứng nhận được tính lúc đọc từ trạng thái đã áp
+  dụng (`OriginNode._attest`), gồm chỉ số Raft và nhiệm kỳ của chính mục đó. Chứng nhận được nhớ
+  đệm theo `(kind, version, index)`.
+- Máy chỉ chấp nhận chứng nhận `current` khi `raft_index` của nó trùng `current_index` trong bản
+  tóm tắt (`state.verify_current`). Với cờ thu hồi, `raft_index` phải trùng chỉ số của mục thu
+  hồi (`state.verified_deaths`).
+
+## 4. Manifest (`fleetcast/package.py`)
+
+| Trường | Ý nghĩa |
+| --- | --- |
+| `version` | Số nguyên, tăng dần |
+| `label` | Tên hiển thị (mặc định `v<N>`; bản quay lui là `v<M> (= v<N>)`) |
+| `chunk_size` | Cỡ khối khi cắt (mặc định 8 MiB, lấy từ `ClusterSpec.chunk_size`) |
+| `files` | Danh sách `{path, size, sha256 (của cả file), chunks: [hash...]}` |
+| `chunks` | Các hash không trùng nhau, theo thứ tự xuất hiện đầu tiên |
+| `sizes` | `{hash: số byte}` |
+| `total_bytes` | Tổng cỡ các file |
+| `notes` | Tuỳ chọn: ghi chú phát hành do `publish --notes` thêm vào. Validator đưa nó vào ngữ cảnh chấm |
+| `rollback_of` | Chỉ có ở bản quay lui: số bản có cùng file |
+
+- Tên khối là SHA-256 hex của nội dung khối. Trên đĩa, mỗi khối là file `<hash>.chunk`, ghi bằng
+  cách ghi file tạm, fsync rồi đổi tên.
+- **Cắt khối theo từng file:** đổi bảng giá không bao giờ làm đổi khối trọng số.
+- Với khối cố định, sửa đè ở giữa file (ví dụ huấn luyện lại một lớp) chỉ đổi các khối bị chạm
+  tới. Chỉ chèn hoặc xoá mới làm lệch mọi khối phía sau.
+- Hai bản dùng chung khối nào thì khối đó chỉ cần tải một lần. `delta_bytes(old, new)` là số byte
+  còn phải tải.
+- **Gói demo** (`fleetcast/demo_data.py`) có 4 file:
+  - `model/weights.bin`: 8 "lớp", mỗi lớp có dấu đầu lớp;
+  - `model/prompt.txt`: ngôn ngữ, lời nhắc hệ thống, một mã canary không được lộ;
+  - `data/prices.json`: bảng giá;
+  - `eval/cases.json`: 20 câu hỏi chấm cố định.
+
+  Các bản trong demo:
+  - v1: gói đầy đủ, tiếng Anh;
+  - v2: viết lại lớp 2 và 5 (25% trọng số), trả lời tiếng Việt;
+  - v3: hỏng một lớp;
+  - v4: chỉ đổi bảng giá, tức 1 khối;
+  - v5 trở đi: mỗi bản tăng giá gói Basic, cũng 1 khối.
+
+## 5. Lệnh trong log Raft và vòng đời phiên bản (`fleetcast/state.py`)
+
+- `FleetState.apply(index, command)` là hàm tất định: nó chỉ đọc lệnh và khóa công khai, không
+  đọc đồng hồ hay mạng.
+- Lệnh vi phạm điều kiện thì ném `CommandRejected`. Mọi node từ chối cùng một lệnh ở cùng một chỉ
+  số, và sự kiện `raft_commit` ghi lý do vào trường `rejected`.
+- **Chống lặp:** lệnh có `cmd_id` mà mã đó đã gặp thì trả lại kết quả lần đầu, kèm
+  `duplicate: true`, và không áp dụng lần hai. Lệnh người vận hành dùng `op-<chữ ký>`, phiếu chấm
+  dùng `verdict-<chữ ký>`.
+
+**Vòng đời.** Mỗi phiên bản đi theo một chuỗi cố định; Raft từ chối mọi bước khác:
+
+```text
+uploaded → trial → approved → committing → current → retired
+   └──────────┴─────────┴───────────┴─────────────→ dead   (trạng thái cuối)
+```
+
+- Mỗi lúc **chỉ một bản đang phát** (`uploaded` … `committing`). `create_version` bị từ chối khi
+  còn bản đang phát.
+- Bản hiện hành không thu hồi được. Muốn bỏ nó thì phát một bản quay lui mới, nên số bản hiện hành
+  và chỉ số Raft của lệnh đặt nó chỉ tăng.
+- Ví dụ lỗi N1 của bản phản biện: một kết luận "đạt" đến trễ cho v3 đã `dead` bị Raft từ chối,
+  vì v3 không còn ở `trial`.
+
+| Lệnh | Điều kiện để được nhận | Tác động |
+| --- | --- | --- |
+| `noop` | luôn nhận | không gì |
+| `create_version` | `manifest` có chữ ký người vận hành; `version` lớn hơn mọi bản đã có; không còn bản đang phát | thêm bản ở `uploaded` |
+| `set_trial` | bản ở `uploaded`. Gọi lại khi bản đã là bản thử thì không làm gì | `trial = version`, chuyển sang `trial` |
+| `verdict` | chữ ký validator; bản ở `trial`; với `pass`: `baseline == current` | `pass`: ghi phiếu duyệt (`approvals`, gồm `baseline`, `judge`, `score`), chuyển sang `approved`. `fail`: chuyển sang `dead`, ghi cờ thu hồi (`by="validator"`) |
+| `approve` | chữ ký người vận hành; bản ở `trial`; `baseline == current` | như `verdict` `pass`, với `judge="operator"` |
+| `revoke` | chữ ký người vận hành; bản đang phát hoặc `retired` (không phải `current`) | chuyển sang `dead`, ghi cờ thu hồi (`by="operator"`); huỷ 2PC đang mở của bản đó |
+| `tpc_start` | `txid` mới; bản ở `approved` (thêm `trial` khi bật lỗi cài sẵn `skip_approval`); không có 2PC nào khác đang mở; danh sách tham gia không rỗng | mở giao dịch `started` với danh sách tham gia; bản sang `committing` |
+| `tpc_decide` | giao dịch đang mở. Với `commit`: bản ở `committing` và lớn hơn `current` | `commit`: **quyết định và bản hiện hành trong cùng một lệnh**. Bản cũ sang `retired`, bản mới sang `current`; `current_index` = chỉ số của lệnh này; xoá bản thử; xoá điểm phạt của các máy tham gia. `abort`: bản trở về trạng thái trước đó; mỗi máy trong `blame` bị cộng một điểm phạt; đủ `quarantine_after` điểm thì bị cách ly |
+| `unquarantine` | máy đang bị cách ly | bỏ cách ly, xoá điểm phạt |
+| `members` | trưởng nhóm (nếu có) nằm trong danh sách máy sống | ghi danh sách máy sống và trưởng nhóm của phòng; chỉ số của lệnh là `assign_index` (mục 7) |
+
+**Bản tóm tắt.** `Origin/GetState` trả về `FleetState.summary()` cộng thêm trường `proofs`:
+
+- `applied_index`;
+- `current`, `current_index`, `current_txid`;
+- `trial`, `trial_index`;
+- `versions`: chỉ các bản còn giữ, mỗi bản có manifest đã ký, `label`, `index`, `state`,
+  `state_index`;
+- `lifecycle`: trạng thái của mọi bản;
+- `known_versions`, `approvals`, `verdicts`, `deaths`;
+- `groups`: theo phòng, gồm `leader`, `live`, `index`;
+- `quarantined` (máy → chỉ số lúc bị cách ly) và `strikes`;
+- `tpc`: mỗi giao dịch có `version`, `participants`, `state`, `start_index`, `decision_index`,
+  `reason`;
+- `history`;
+- `proofs`: `current` (chứng nhận `current`) và `deaths` (mỗi bản một chứng nhận `death`).
+
+Kho gốc nhớ đệm bản tóm tắt theo `applied_index`.
+
+**Giữ bản.** Bản được giữ gồm:
+
+- `keep_versions` (mặc định 3) bản sống gần nhất trong `history`;
+- bản hiện hành;
+- bản đang phát.
+
+Khối chỉ thuộc những bản không được giữ là rác. Cách dọn rác nằm ở mục 10.
+
+## 6. Hàng rào sẵn sàng: 2PC ghi qua Raft (`fleetcast/origin.py`, `fleetcast/peer.py`)
+
+Đây không phải 2PC "khóa tài nguyên" của cơ sở dữ liệu: pha 1 không khóa gì. Nó là **hàng rào
+sẵn sàng**: chỉ chốt khi mọi máy tham gia đã có đủ khối và đã nạp sẵn ứng dụng.
+
+- Phần bắt đầu, danh sách tham gia và quyết định đều nằm trong log Raft.
+- Điều phối viên là leader Raft. Leader chết thì leader mới đọc log và làm tiếp.
+- Ghép 2PC với một log nhân bản không phải ý mới; Spanner và Paxos Commit đã làm vậy.
+
+**Vòng lặp leader** (`_leader_step`, mỗi `heartbeat`). Bốn việc luôn chạy theo thứ tự:
+
+1. Cập nhật danh sách máy sống và trưởng nhóm (mục 7).
+2. Bỏ cách ly cho máy đã đuổi kịp.
+3. Gửi lại quyết định cho máy chưa xác nhận.
+4. Nếu có giao dịch đang mở, chạy pha 1 cho nó trong một task riêng; leader mới cũng đi qua
+   đúng bước này.
+
+Sau đó, nếu không có giao dịch nào đang mở:
+
+- Có bản `uploaded` mà chưa có bản thử thì ghi `set_trial`.
+- Bản thử đã `approved` và đã qua `tpc_retry_backoff` kể từ lần huỷ trước thì ghi `tpc_start`:
+  - người tham gia = `participants()`, tức máy sống trong Raft trừ máy bị cách ly;
+  - `txid = "tx-v<bản>-i<applied+1>"`.
+
+**Pha 1.** Leader gửi `Peer/Prepare` cho những máy chưa vote yes, lặp lại mỗi `heartbeat`.
+Máy trả lời như sau:
+
+| Trả lời | Khi nào |
+| --- | --- |
+| `no` | Bản đã có cờ thu hồi, hoặc nhỏ hơn bản máy đang chạy |
+| `not_ready` | Chưa biết bản này: máy kéo trạng thái ngay. Thiếu khối (`downloading x/y`, kèm `have = x`, `total = y`): **phiếu này kích hoạt việc tải**. Hoặc đang nạp ứng dụng |
+| `yes` | Đủ khối và đã nạp sẵn ứng dụng. Máy ghi `txid` vào `peer.json` rồi mới trả lời |
+
+Leader quyết định như sau:
+
+| Tình huống | Quyết định |
+| --- | --- |
+| Một máy trả `no` | huỷ; máy đó bị phạt |
+| Một máy không trả lời và đã rời danh sách máy sống trong Raft | huỷ, không phạt ai |
+| Đủ phiếu `yes` | chốt |
+| Có máy suốt `prepare_window` không trả lời, hoặc `have` không tăng | huỷ (`reason = "stalled"`); chỉ phạt những máy đứng yên đó |
+| Mọi máy chưa xong vẫn đang tăng `have`, nhưng rào đã kéo dài `prepare_cap` | huỷ (`reason = "timeout"`); phạt mọi máy chưa vote yes |
+
+Rào **theo tiến độ**: máy khỏe nhưng tải chậm (một lần phát 60–90 s) không bị phạt chỉ vì rào
+mở lúc nó còn đang tải. Chỉ máy kẹt (đĩa hỏng, mất mạng) mới bị phạt rồi cách ly.
+
+Mỗi lần huỷ, leader chờ `tpc_retry_backoff` rồi mở giao dịch mới. Máy bị phạt đủ
+`quarantine_after` lần (mặc định 2) thì bị **cách ly**:
+
+- máy không có tên trong danh sách tham gia của lần sau;
+- máy từ chối yêu cầu thật (`QUARANTINED`) và cổng không gửi khách tới;
+- máy vẫn tải và vẫn đuổi kịp qua anti-entropy.
+
+Khi nhịp `Beat` của máy cho thấy nó đang chạy đúng bản hiện hành, và bản đó được chốt *sau* lúc
+cách ly, leader ghi `unquarantine` (`quarantine_lifted`). Một máy chậm vì vậy không giữ cả đội
+lại. Test: `tests/test_fleet.py::test_slow_machine_is_quarantined_and_the_fleet_moves_on`.
+
+**Pha 2.**
+
+- Leader ghi `tpc_decide` vào Raft **trước**. Với `commit`, chính lệnh này đặt bản hiện hành, nên
+  giữa "quyết định" và "bản hiện hành" không có khe.
+- Chỉ sau khi mục đã chốt, leader mới gửi `Peer/Decide`, kèm chứng nhận `current` của mục đó và
+  `raft_index`.
+- Leader gửi lại tới khi mọi máy tham gia còn sống trả `ok=true`, tức đã áp dụng xong. Việc gửi
+  lại chạy mỗi `sync_interval`.
+- Leader mới gửi lại quyết định mới nhất cho mọi máy tham gia của nó.
+
+Phía máy tham gia:
+
+- **Nhận `Decide` commit:** máy kiểm chứng nhận rồi kích hoạt nếu `raft_index` lớn hơn
+  `active_index` của mình. Chưa kích hoạt được (ví dụ thiếu khối) thì trả `ok=false` và tự kéo
+  trạng thái.
+- **Vote yes mà không nghe gì sau `decision_wait`:** máy hỏi `Origin/GetDecision` ở node kho gốc
+  nào cũng được. Máy cũng tự đóng giao dịch khi bản tóm tắt cho thấy nó đã kết thúc.
+- **Máy không tham gia hoặc đến muộn** kích hoạt qua anti-entropy, bằng `proofs.current`, với lý do
+  `catchup`.
+
+Điều phối viên chết không làm kẹt hàng rào, **khi còn ít nhất 2/3 node kho gốc**: quyết định đã
+chốt nằm trong log nhân bản và leader mới gửi lại. Mất 2/3 node thì không phát được bản mới,
+nhưng mọi máy vẫn chạy bản đang có.
+
+**Hai tầng: tải trước và kích hoạt.**
+
+- **Tải trước:** máy nào cũng được tải và nạp sẵn bản đang phát ngay khi biết manifest.
+- **Nạp để chạy thử:** chỉ máy ứng dụng của phòng thử (`trial_group`, mặc định A) được nạp với vai
+  `trial`.
+- **Kích hoạt và phục vụ người dùng:** chỉ với bản đã chốt, có chứng nhận `current`.
+- Các bản đã chốt trước đó vẫn được nạp, để yêu cầu đã ghim vào chúng vẫn được trả lời đúng bản.
+
+Thời gian (`fleetcast/config.py`, `Timing`), tính bằng giây:
+
+| Tên | `normal` | `fast` (test/sim) | Dùng cho |
+| --- | --- | --- | --- |
+| `heartbeat` | 0,5 | 0,1 | nhịp tim trong phòng, nhịp `Beat`, vòng lặp leader và pha 1 |
+| `suspect_after` | 1,25 | 0,25 | `heartbeat × 2 + heartbeat × 0,5`: quá 2 chu kỳ thì nghi chết; cộng thêm sau mỗi lần nghi oan (mục 7) |
+| `raft_heartbeat` | 0,15 | 0,05 | nhịp tim Raft |
+| `raft_election_min` – `raft_election_max` | 1,0 – 2,0 | 0,25 – 0,5 | hạn chờ bầu ngẫu nhiên |
+| `rpc_timeout` | 1,0 | 0,5 | hạn chờ RPC thường |
+| `chunk_timeout` | 15 | 8 | hạn chờ tối đa một lần gọi lấy khối |
+| `chunk_deadline` | 5,0 | 1,0 | sàn của hạn chờ mỗi khối; hạn thật là max(sàn, 4 × trung vị thời gian các lần tải gần đây) |
+| `sync_interval` | 1,0 | 0,25 | anti-entropy dự phòng (×4), gửi lại quyết định, nhịp dọn rác |
+| `prepare_window` | 20 | 6 | một máy không trả lời hoặc không tải thêm khối nào chừng này thì bị coi là đứng yên |
+| `prepare_cap` | 180 | 40 | trần thời gian của cả pha 1, kể cả khi mọi máy còn tiến triển |
+| `decision_wait` | 3,0 | 0,6 | máy đã vote yes chờ bao lâu thì hỏi lại Raft |
+| `gateway_poll` | 0,25 | 0,05 | chu kỳ cổng đọc Raft có xác nhận và đọc trạng thái máy |
+| `judge_timeout` | 30 | 2 | hạn chờ cả lượt chấm, và hạn chờ mỗi câu hỏi chấm (ít nhất `4 × rpc_timeout`); không có kết luận thì validator thử lại sau `judge_timeout / 2` |
+| `leaderless_fallback` | 4,0 | 1,5 | không liên lạc được trưởng nhóm lâu như vậy thì máy được tự lấy từ kho gốc |
+| `tpc_retry_backoff` | 2,0 | 0,5 | chờ sau khi huỷ hàng rào |
+| `have_flush` | 0,05 | 0,02 | gom tin "có khối" |
+| `assign_grace` | 3,0 | 0,6 | leader Raft mới chờ nhịp `Beat` bao lâu trước khi loại ai khỏi danh sách |
+| `settle_window` | 10 | 5 | giá trị gợi ý cho `check --settle` (I4). Bộ kiểm tra không tự đọc nó |
+
+- `Timing` vẫn còn trường `report_interval`, nhưng lõi không dùng tới.
+- Spec chọn profile bằng trường `timing` (`normal` hoặc `fast`).
+
+## 7. Danh sách máy sống và trưởng nhóm do Raft giữ (`fleetcast/origin.py`, `fleetcast/peer.py`)
+
+**Không còn bầu bully.** Bản cũ cho trưởng nhóm tự bầu bằng bully rồi báo danh sách máy sống lên
+Raft. Cách đó có ba vấn đề:
+
+- Hai nửa của một phòng bị cắt đôi có thể ra cùng nhiệm kỳ và báo hai danh sách trái nhau, làm
+  máy còn sống bị loại khỏi lần đổi bản.
+- Bully luôn chọn máy hạng cao nhất, cũng là máy chạy trợ lý. Giết trưởng nhóm vì thế là tắt luôn
+  trợ lý của phòng.
+- Bully thêm một thuật toán, mà Raft đã có sẵn thứ tự chung.
+
+Cách làm hiện tại:
+
+- **Nhịp lên kho gốc.** Mỗi `heartbeat`, máy gửi `Origin/Beat` thẳng cho leader Raft.
+- **Danh sách máy sống.** Leader coi một máy là sống khi nhịp gần nhất của nó trong vòng
+  `suspect_after + suspect_extra[máy]`.
+  - Leader Raft mới chưa nghe ai trong `assign_grace` đầu tiên, nên giữ nguyên danh sách cũ, không
+    loại ai.
+  - Danh sách hoặc trưởng nhóm đổi thì leader ghi lệnh `members {group, live, leader}`
+    (`room_assigned`).
+- **Chọn trưởng nhóm** (`_pick_leader`): giữ trưởng nhóm cũ nếu nó vẫn sống và không bị cách ly.
+  Nếu không, chọn máy sống có hạng cao nhất, **ưu tiên máy không chạy trợ lý**. Trong `demo_spec`
+  là A3, B3, C3, không phải A4, B4, C4.
+- **`assign_index`.** Chỉ số Raft của lệnh `members` là "nhiệm kỳ" của lần chỉ định, đóng vai
+  hàng rào chống tin cũ:
+  - Máy chỉ theo lần chỉ định có `assign_index` lớn nhất nó từng thấy (`_adopt_leader`) và ghi số
+    đó xuống `peer.json`.
+  - Chỉ định có số nhỏ hơn bị bỏ (`stale_leader_ignored`). Cùng số mà khác tên thì cũng bỏ.
+  - Lỗi cài sẵn `no_term_check` tắt kiểm tra này.
+- **Máy nghe tin chỉ định qua ba đường:**
+  - `BeatReply` (`via="raft"`);
+  - bản tóm tắt trạng thái (`via="raft"`);
+  - nhịp tim của máy cùng phòng (`via="heartbeat"`).
+
+  Trưởng nhóm cũ bị cắt khỏi kho gốc vẫn nghe được phòng mình, nên biết mình đã bị thay
+  (`leader_stepped_down`). Test:
+  `tests/test_fleet.py::test_raft_owns_room_membership_split_room_and_cut_off_leader`.
+- **`Notify` cũ.** `Notify` do một trưởng nhóm chuyển tiếp mà có `assign_index` nhỏ hơn của máy
+  thì bị bỏ (`stale_notice_ignored`).
+- **Hạn chờ thích nghi.** Một máy bị loại rồi lại gửi nhịp với *cùng* `incarnation`, tức chưa hề
+  khởi động lại, là một lần nghi oan. Khi đó hạn chờ cho riêng máy đó tăng thêm một
+  `suspect_after`; tổng phần cộng thêm tối đa là `4 × suspect_after` (`false_suspicion`). Kho
+  gốc và các máy trong phòng đều làm vậy.
+- **Ai tải từ kho gốc.**
+  - Chỉ trưởng nhóm tải từ kho gốc.
+  - Máy không liên lạc được trưởng nhóm quá `leaderless_fallback` cũng được tải.
+  - Hai cờ `flat` và `direct` của spec dùng cho các đường so sánh E1, E2.
+
+**Chia khối trong phòng.**
+
+- Trưởng nhóm lấy một khối từ kho gốc xong thì đẩy (`Peer/Push`) cho đúng **một** máy khác, xoay
+  vòng. Các máy còn lại lấy từ máy đó hoặc từ trưởng nhóm, nên cả phòng không xếp hàng chờ trưởng
+  nhóm.
+- Tải khối hiếm trước (ít máy giữ nhất), tối đa `max_parallel` (8) khối cùng lúc.
+- Nguồn do `selection.py` chọn:
+  - `random`;
+  - `least_loaded`: ít việc đang chờ nhất, tính bằng số lượt gửi máy đó báo cộng số yêu cầu của
+    mình đang chờ ở đó;
+  - `weighted`;
+  - `bandit`: chọn nguồn có thời gian kỳ vọng lạc quan nhỏ nhất
+    `(1 + yêu cầu đang chờ ở nguồn) / (tốc độ × (1 + c·√(ln T / n)))`. Tốc độ là trung bình có
+    chiết khấu (`gamma=0.8`, `c=0.35`), bị chặn trên bởi `khối / tuổi` của yêu cầu cũ nhất còn
+    chờ ở nguồn đó.
+- **Hạn chờ mỗi khối, thích nghi**: hạn = max(`chunk_deadline`, 4 × trung vị thời gian 64 lần
+  tải gần nhất từ máy khác). Yêu cầu quá hạn bị huỷ, nguồn bị hạ điểm và khối được xin chỗ khác,
+  nhưng **chỉ khi có máy khác đang giữ khối đó**. Khi cả phòng cùng bận thì mọi nguồn chậm như
+  nhau; huỷ lúc đó chỉ phí phần tải lên đã xếp hàng. Hạn cố định 1 s từng làm E2 chậm hơn 4 lần
+  (7936 lần huỷ cho 4192 khối). Một máy bỗng chậm vẫn nổi bật so với trung vị nên vẫn bị né (E8).
+- Mất nhịp tim của một máy thì các yêu cầu đang chờ máy đó bị huỷ và xếp lại.
+- Máy vừa thấy lại một máy khác (`peer_up`) hỏi lại `ListHave` của nó. Thiếu khối mà không biết
+  ai có thì cứ mỗi `sync_interval` máy hỏi lại mọi máy sống.
+- Khối nhận về luôn được băm lại. Sai hash thì máy ghi `chunk_rejected`, hạ điểm nguồn và tạm
+  không dùng nguồn đó cho khối này trong `10 × rpc_timeout`.
+- Khi lấy từ kho gốc, máy đọc một bản. Node đầu tiên được hỏi là `int(hash[:8], 16) % 3`, sau đó
+  lần lượt các node còn lại.
+
+## 8. Cổng theo phiên bản (`fleetcast/gateway.py`)
+
+- Cổng không giữ trạng thái bền; spec demo chạy 2 cổng, `gw-1` và `gw-2`.
+- Mỗi `gateway_poll`, cổng làm hai việc:
+  - đọc `Origin/GetState(confirmed=true)`, tức đọc ở leader có xác nhận (ReadIndex). Các lần đọc
+    đồng thời dùng chung một lần gọi;
+  - hỏi `Peer/Status` các máy chạy ứng dụng.
+- Cổng **không bao giờ nhận chỉ số Raft nhỏ hơn chỉ số đã thấy** (`stale_view_refused`). Vì vậy
+  cổng khởi động lại hay đọc trúng node trễ cũng không lật bản về quá khứ.
+
+Với mỗi `Ask`:
+
+1. **Cookie phiên.** Nếu `min_index` lớn hơn chỉ số cổng biết, cổng đọc lại, chờ tối đa
+   `2 × rpc_timeout`. Vẫn thấp hơn thì trả `BEHIND_SESSION` (`behind_session`) thay vì trả lời
+   bằng bản cũ hơn bản phiên đã thấy.
+2. **Ghim** `(version = current, raft_index = chỉ số cổng biết)`. Chưa có bản hiện hành thì trả
+   `NO_VERSION`.
+3. **Chọn máy** có bản đó trong `loaded` và đáp ứng mọi điều kiện sau:
+   - bản đó chưa bị thu hồi;
+   - máy không bị cách ly (theo Raft và theo chính máy);
+   - `active_version >= version`;
+   - máy nằm trong danh sách máy sống của Raft;
+   - nếu có `group` thì máy thuộc phòng đó.
+
+   Thứ tự các máy được xáo trộn.
+4. **Gửi** `Peer/Serve(version, raft_index)`.
+   - Câu trả lời mang bản khác thì **không giao** cho người dùng: cổng ghi `mixed_blocked` rồi thử
+     máy khác.
+   - Hết máy thì chờ một `heartbeat` và thử lại một lượt; vẫn không được thì trả
+     `NO_READY_MACHINE`.
+5. **Giao** câu trả lời. Cổng ghi `user_reply`, gồm `session`, `min_index` và `raft_index`. Câu
+   trả lời có `raft_index` để client gửi lại làm cookie.
+6. **Nhân đôi.** Có bản thử còn sống, yêu cầu không ép phòng, và rút ngẫu nhiên trúng
+   `mirror_fraction` thì cổng nhân đôi yêu cầu sang một máy của phòng thử, với `shadow=true`.
+   Câu trả lời của bản thử chỉ đi tới `Validator/SubmitPair` để đếm, không bao giờ tới người dùng
+   hay giám khảo.
+
+Phía máy, `Peer/Serve` không phải shadow bị từ chối khi bản được hỏi lớn hơn bản máy đã kích hoạt
+(`NOT_ACTIVE`) hoặc khi máy đang bị cách ly (`QUARANTINED`). Đây là lớp chặn thứ hai, sau cổng.
+
+**"Lẫn bản" được định nghĩa theo phiên:** trong một phiên, số bản người dùng nhận được đi lùi.
+Bộ kiểm tra kiểm đúng điều này trên các sự kiện `user_reply` (I1, xem `docs/log.md`). Test:
+
+- `tests/test_fleet.py::test_session_cookie_stops_a_stale_gateway_from_going_back`;
+- `tests/test_fleet.py::test_zero_mixed_replies_while_switching_and_raft_leader_dies_mid_2pc`.
+
+## 9. Đọc đơn điệu và không lùi bản
+
+Mọi quy tắc dưới đây so trên cùng một trục là chỉ số Raft.
+
+| Ai | Quy tắc |
+| --- | --- |
+| Máy, khi nhận bản tóm tắt | Chỉ nhận bản tóm tắt có `applied_index` không nhỏ hơn `view_index` của mình. `view_index` được ghi xuống `peer.json`, nên vẫn giữ khi máy khởi động lại. Lỗi cài sẵn `allow_downgrade` tắt kiểm tra này |
+| Máy, khi đổi bản (`_activate`) | Chỉ đổi khi có chứng nhận `current` của kho gốc, chỉ số Raft của chứng nhận **lớn hơn** `active_index`, và bản mới không nhỏ hơn bản đang chạy. Ngoài ra bản phải chưa bị thu hồi, đủ khối và đã nạp ứng dụng. Lời mời lùi bản bị ghi `downgrade_refused` |
+| Cổng | Không nhận chỉ số nhỏ hơn chỉ số đã thấy; ghim mỗi yêu cầu vào `(bản, chỉ số)` |
+| Client | Cookie `min_index` là chỉ số Raft lớn nhất phiên đã thấy |
+
+- **Không có ngoại lệ "quay lui".** Quay lui là một bản mới có số lớn hơn, chốt ở chỉ số lớn hơn,
+  nên quy tắc "chỉ tăng" không cần lối thoát.
+- Một chứng nhận "bản hiện hành = v1" cũ nhưng có chữ ký hợp lệ, bị phát lại sau khi v2 đã chốt,
+  bị từ chối vì chỉ số của nó nhỏ hơn. Đây chính là tình huống kích lỗi của `allow_downgrade`.
+
+**Trạng thái lưu trên đĩa.** `peer.json` lưu:
+
+- `active`, `active_index`;
+- `dead`: các bản đã thu hồi;
+- `prepared`: các hàng rào đã vote yes;
+- `view_index`;
+- `assign_index`, `leader`;
+- `incarnation`.
+
+Khối nằm trong thư mục `chunks/`.
+
+## 10. Anti-entropy, cờ thu hồi và dọn rác
+
+**Anti-entropy chạy định kỳ ở mọi máy**, không chỉ lúc khởi động. Có bốn đường:
+
+- **Nhịp `Beat`.** Mỗi `heartbeat`, câu trả lời `Beat` cho máy biết `applied_index` mới nhất của
+  leader. Thấy mới hơn `view_index` thì máy kéo trạng thái ngay (`_sync_once`):
+  - từ trưởng nhóm qua `GetGroupState`, nếu trưởng nhóm còn liên lạc được và không trễ;
+  - nếu không, từ kho gốc qua `GetState`.
+- **Lưới an toàn.** Dù không có tin gì mới, cứ `4 × sync_interval` máy vẫn kéo một lần.
+- **Phiếu `not_ready` và `Serve`.** Phiếu `not_ready` ở pha 1 kích hoạt việc tải. `Serve` mang
+  `raft_index` mới hơn cũng làm máy kéo trạng thái.
+- **Đẩy.** Sau mỗi lệnh thuộc `NOTIFY_ON`, leader Raft đẩy `Notify` tới các trưởng nhóm, và
+  trưởng nhóm chuyển tiếp cho phòng. Đây chỉ là tối ưu: dù không có đẩy, máy vẫn tự kéo.
+
+Một phòng bị cắt mạng đúng lúc leader báo "có v2" vẫn biết v2 khi nối lại: nhịp `Beat` kế tiếp mang
+chỉ số mới.
+
+**Cờ thu hồi** (trước đây gọi là "giấy chứng tử").
+
+- Cờ là một mục Raft `revoke`, hoặc `verdict` `fail`, cộng chứng nhận `death` của kho gốc.
+- Hệ không dùng gossip, nên cờ chặn đúng các kênh có thể làm bản sống lại:
+  - trưởng nhóm trễ chuyển tiếp manifest cũ;
+  - máy tắt lúc thu hồi rồi bật lại vẫn còn khối;
+  - yêu cầu đã ghim vào bản đó.
+- Kiểm chứng nhận xong (`verified_deaths`), máy làm 5 việc:
+  1. thêm bản vào danh sách thu hồi và ghi xuống đĩa (`revocation_received`);
+  2. bỏ các hàng rào đã vote yes của bản đó;
+  3. gỡ bản khỏi ứng dụng;
+  4. huỷ các lượt tải khối chỉ thuộc bản đó;
+  5. dọn khối chỉ thuộc bản đó.
+
+  Từ đó máy không tải, không nạp và không phục vụ bản đó nữa.
+- Lỗi cài sẵn vẫn giữ tên cũ `ignore_death_cert`.
+
+**Dọn rác an toàn.**
+
+- **Đếm tham chiếu.** Rác chỉ là khối mà mọi bản không còn được giữ dùng tới, trừ đi mọi khối của
+  bản còn giữ (`FleetState.garbage_chunks`). Thu hồi v3 vì thế chỉ xoá khối riêng của v3, không
+  xoá khối trọng số v3 dùng chung với v2.
+- **Ghim.** `PutChunk` và `HasChunks` ghim khối trong `40 × sync_interval`, để một lần upload vừa
+  nghe "khối này có rồi" không mất khối vào tay bộ dọn ngay sau đó.
+- **Khoảng chờ trước khi xoá.** Kho gốc chỉ xoá khối đã là rác liên tục trong `8 × sync_interval`,
+  và chỉ khi đã theo kịp log (`caught_up`).
+- **Chép bù định kỳ.** Mỗi vòng dọn, leader hỏi `HasChunks` hai node còn lại. Khối còn giữ mà có
+  trên ít hơn 2 node thì được chép thêm một bản, tối đa 16 khối mỗi vòng (`chunk_repair`).
+- **W = 2 trước khi chốt manifest.** Leader chỉ ghi `create_version` khi mọi khối đã có trên ít
+  nhất 2/3 node.
+- **Máy** giữ thêm bản đang chạy, các bản đã vote yes và các bản mới hơn bản hiện hành.
+- **Khối mồ côi.** Máy dọn khối không thuộc bản nào nó biết, nhưng chỉ khi đã có manifest của mọi
+  bản Raft còn giữ. Trường hợp này gặp khi máy tắt lúc bản bị thu hồi.
+
+## 11. Giao diện cắm
+
+**Ứng dụng** (`fleetcast/app.py`).
+
+- Giao diện gồm `load(version, reader)`, `unload(version)`, `loaded()` và
+  `handle(question, version)`.
+- `MockAssistant` trả lời tất định theo gói của bản:
+  - ngôn ngữ lấy từ `prompt.txt`;
+  - giá lấy từ `prices.json`;
+  - một lớp trọng số mang dấu hỏng thì trả lời như bản hỏng.
+
+  Việc đọc `weights.bin` chạy ở luồng phụ, để vòng sự kiện vẫn gửi nhịp tim.
+- `LlamaCppAssistant` gửi lời nhắc và bảng giá của bản được ghim tới `LLAMA_URL/v1/chat/completions`,
+  với `temperature 0`, `seed 42`.
+
+**Giám khảo** (`fleetcast/judge.py`, `fleetcast/evalset.py`, `fleetcast/validator.py`).
+
+- Giao diện: `Judge.grade(items, notes) -> [Mark]`. Mỗi `items` là một câu hỏi chấm, gồm câu hỏi,
+  đáp án hoặc ý định mong đợi, và câu trả lời của bản thử; giám khảo chấm đạt hoặc trượt từng câu.
+  Không có kết luận thì ném `JudgeUnavailable`.
+- **Chấm theo bộ câu hỏi đi kèm gói** (`eval/cases.json`, 20 câu cố định; tối thiểu 10, ngưỡng mặc
+  định 80%):
+  1. Validator hỏi bản thử mọi câu, dưới dạng yêu cầu shadow tới máy ứng dụng của phòng thử.
+  2. **Kiểm cứng** bằng code, không cần mạng:
+     - trả lời rỗng, chữ hỏng hoặc sai ngôn ngữ thì câu đó trượt;
+     - **sai giá** hoặc **lộ lời nhắc hệ thống** thì cả bản trượt, đây là cổng chặn, không phải
+       điểm.
+
+     Nếu số câu trượt đã đẩy điểm xuống dưới ngưỡng thì kết luận `fail` mà không hỏi giám khảo.
+  3. **Giám khảo** chấm các câu còn lại. `pass` cần `đạt / tổng >= ngưỡng` và không dính cổng chặn.
+- Các giám khảo cắm được:
+  - `RuleJudge` (`rules`): offline. Ý mong đợi phải có mặt như từ trọn vẹn, và câu trả lời không
+    được thêm phủ định mà đáp án không có.
+  - `ClaudeJudge` (`claude`): chấm mỗi câu hai lần, lần hai đảo thứ tự câu và đặt câu trả lời
+    trước đáp án; câu chỉ đạt khi cả hai lần đều đạt.
+    - Model đọc từ `FLEETCAST_JUDGE_MODEL`, mặc định `claude-haiku-5-5`.
+    - Dùng structured output.
+    - Từ chối (`stop_reason == "refusal"`), bị cắt ngang hoặc trả lời sai dạng đều coi là không
+      có kết luận.
+  - `StandInJudge` (`sim`, tên `sim-remote`): giả lập một giám khảo ở xa cho simulator, để nút
+    "chặn mạng giám khảo" có ý nghĩa mà không cần khóa API.
+  - `ScriptedJudge`: dùng cho test.
+- `BlockableJudge` bọc giám khảo đang dùng:
+  - chặn mạng chỉ ảnh hưởng giám khảo ở xa;
+  - `use(kind)` đổi giám khảo ngay khi đang chạy (qua `SetFault.judge` hoặc dashboard).
+- **Không có kết luận thì không có gì xảy ra:** bản thử đứng yên ở phòng thử và cả đội giữ bản
+  hiện hành. Lỗi của dịch vụ ngoài chỉ làm chậm phát hành, không bao giờ làm lan bản lỗi.
+- **Câu hỏi của người dùng không bao giờ được gửi cho giám khảo**, chỉ bộ câu hỏi công bố cùng gói.
+
+## Trích dẫn
+
+Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
+
+| Chỗ | Nguồn |
+| --- | --- |
+| Raft | DS4 §8.2.3 và Ongaro & Ousterhout (2014) |
+| Tăng nhiệm kỳ mỗi lần bầu | DS4 §5.4.4 |
+| Bỏ tin nhắn của nhiệm kỳ cũ | theo Ongaro & Ousterhout (2014), không phải DS4 |
+| ReadIndex | luận án Raft của Ongaro, §6.4 |
+| 2PC | DS4 §8.5; 2PC bị kẹt khi điều phối viên chết lúc mọi máy đã ở READY: tr. 530–531; 3PC: Note 8.11, tr. 534–535. Phần của nhóm là log quyết định được nhân bản bằng Raft, nên leader mới làm tiếp *khi còn ít nhất 2/3 node kho gốc*. Huỷ khi hết giờ là đúng sách; cách ly máy chậm sau K lần là phần thêm của nhóm |
+| Siêu nút | DS4 §2.4.3; yêu cầu khi chọn siêu nút: Note 5.7, tr. 293. FleetCast chọn theo phòng máy, do Raft chỉ định, không dùng cách nào trong Note 5.7 |
+| Hạn chờ thích nghi sau lần nghi oan | DS4 Note 8.7 |
+| Anti-entropy | DS4 §4.4.3. Sách chọn máy trao đổi ngẫu nhiên; FleetCast hỏi đích danh kho gốc hoặc trưởng nhóm |
+| Đọc đơn điệu | DS4 §7.3.1 |
+
+## Lịch sử hợp đồng
+
+**v2**, sau bản phản biện "FleetCast – Phản biện và cách sửa". v2 **không tương thích dây** với
+v1: một số số trường được dùng lại với nghĩa mới, nên mọi node phải chạy cùng phiên bản.
+
+| Chỗ | Thay đổi |
+| --- | --- |
+| `Origin/ReportMembers` | Bỏ. Thay bằng `Origin/Beat(BeatMsg) → BeatReply`: máy báo thẳng cho leader Raft, Raft ghi danh sách máy sống và trưởng nhóm |
+| `Peer/Election`, `Peer/Coordinator` | Bỏ cùng các message của chúng (không còn bully) |
+| `Peer/Push(PutChunkRequest) → Ack` | Mới: trưởng nhóm đưa khối vừa lấy từ kho gốc cho một máy, theo vòng |
+| `SubmitRequest` | Thêm `signed_json = 2` (lệnh có chữ ký khóa người vận hành). Kho gốc từ chối lệnh không có chữ ký |
+| `StateRequest` | Thêm `confirmed = 3`: đọc ở leader sau ReadIndex |
+| `VerdictRequest` | Chỉ còn `signed_json = 1`: kết luận có chữ ký khóa validator. Trước đây leader ký thay validator |
+| `HeartbeatMsg.assign_index = 3` | Thay nhiệm kỳ nhóm: chỉ số Raft của lần chỉ định trưởng nhóm |
+| `NoticeMsg.assign_index = 2` | Thay nhiệm kỳ nhóm |
+| `PeerStatus` | `assign_index = 7` (thay nhiệm kỳ nhóm); thêm `view_index = 10`, `quarantined = 11` |
+| `ServeRequest` | Thêm `raft_index = 5`: chỉ số Raft cổng đã ghim |
+| `AskRequest` | Thêm `min_index = 4` (cookie phiên) và `session = 5` |
+| `AskReply` | Thêm `raft_index = 5` |
+| `PrepareReply` | Thêm `have = 3`, `total = 4`: số khối đã có / cần có khi `not_ready`. Leader dựa vào đó để chỉ phạt máy đứng yên |
+| `FaultRequest` | Thêm `judge = 5` (đổi giám khảo), `block = 6` và `unblock_all = 7` (bảng chặn trong code) |
+| Tài liệu ký | Thêm `approve`, `revoke` (khóa người vận hành), `current`, `death` (khóa origin, chỉ cho mục đã chốt). Bỏ `commit`, `death_cert`, `rollback` |
+| Lệnh Raft | Thêm `approve`, `revoke`, `unquarantine`; bỏ `death_cert`, `rollback`; thêm `cmd_id` chống lặp và vòng đời phiên bản |
+| Mã lỗi | Thêm `BEHIND_SESSION`, `QUARANTINED`, `NOT_ACTIVE`, `NO_STATE`; bỏ `TRIAL_IS_SHADOW_ONLY` (thay bằng `NOT_ACTIVE`) |

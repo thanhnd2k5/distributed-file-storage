@@ -1,0 +1,349 @@
+# FleetCast
+
+FleetCast phát một file lớn có phiên bản tới cả đội máy chủ theo kiểu ngang hàng. Trong demo, file
+đó là một mô hình AI: trọng số, lời nhắc, bảng giá và bộ câu hỏi chấm.
+
+Đây là dự án môn Các hệ thống phân tán (van Steen & Tanenbaum, *Distributed Systems* bản 4).
+Toàn bộ nằm trong thư mục này, tách khỏi DFS V1 của repo. Raft, hàng rào 2PC, chia khối và bandit
+đều tự viết.
+
+Tài liệu:
+
+- hợp đồng: [`docs/contract.md`](docs/contract.md);
+- log và bất biến: [`docs/log.md`](docs/log.md);
+- sửa theo phản biện, nâng cấp và chỗ làm khác đề: [`docs/upgrades.md`](docs/upgrades.md);
+- kịch bản demo: [`docs/demo.md`](docs/demo.md).
+
+## Thiết kế trong một trang
+
+- **Kho gốc** gồm 3 node chạy Raft:
+  - khối đặt tên bằng SHA-256;
+  - mỗi khối ghi lên ít nhất 2/3 node (W = 2), đọc 1 bản là đủ vì khối tự kiểm bằng hash;
+  - leader định kỳ chép bù khối thiếu bản.
+- **Chỉ số Raft là đồng hồ chung.** Mọi quyết định toàn đội đều là một mục trong log Raft:
+  vòng đời phiên bản, phiếu duyệt, bản hiện hành, cờ thu hồi, danh sách máy sống, trưởng nhóm,
+  máy bị cách ly. Máy, cổng và phiên người dùng chỉ đi tới trên trục này.
+- **Phòng máy và trưởng nhóm.** Raft chỉ định trưởng nhóm từ nhịp `Beat` của các máy; không có
+  bầu bully. Trưởng nhóm ưu tiên máy không chạy trợ lý.
+  - Chỉ trưởng nhóm lấy khối từ kho gốc, rồi đẩy mỗi khối cho đúng một máy khác theo vòng.
+  - Trong phòng, các máy chia nhau khối: khối hiếm trước, hạn chờ mỗi khối, nguồn do bandit chọn.
+- **Số liệu đúng:**
+  - Kho gốc gửi khoảng **một bản cho mỗi phòng**, tức số phòng × cỡ file. Demo có 3 phòng nên
+    kho gửi khoảng 3 bản, so với 12 bản nếu mọi máy tải thẳng. Kho không đứng yên.
+  - Ở quy mô thật, 200 máy chia phòng 10–20 máy là 10–20 phòng. Với file 130 GB, kho gửi
+    1,3–2,6 TB, không phải 130 GB.
+  - So với P2P phẳng, FleetCast **không** thắng về byte từ kho hay thời gian xong khi đường giữa
+    các phòng không bị giới hạn. Nó thắng ở **byte qua đường giữa các phòng**. E1 và E2 đo đúng
+    số này và vẽ cận dưới của chính FleetCast.
+- **Một chỗ chốt: hàng rào sẵn sàng, quyết định ghi qua Raft.**
+  1. Bản mới chạy thử ở phòng A; validator chấm nó.
+  2. Phiếu duyệt có chữ ký được ghi vào Raft.
+  3. Raft ghi `tpc_start` với danh sách máy tham gia.
+  4. Mọi máy tải xong và nạp sẵn.
+  5. Một lệnh `tpc_decide commit` vừa chốt vừa đặt bản hiện hành.
+
+  Rào theo tiến độ: máy còn tải thêm được khối thì leader chờ tiếp. Máy không trả lời hoặc
+  đứng yên suốt `prepare_window` thì rào huỷ và thử lại, chỉ phạt máy đó. Máy bị phạt
+  `quarantine_after` lần (mặc định 2) bị cách ly tới khi đuổi kịp, thay vì giữ cả đội lại.
+- **Không lùi bản, không lẫn bản.**
+  - Máy chỉ kích hoạt bản có chứng nhận của kho gốc, ở chỉ số Raft lớn hơn chỉ số đang chạy.
+  - Cổng ghim mỗi yêu cầu vào `(bản, chỉ số Raft)` và chỉ đọc ở leader có xác nhận.
+  - Client mang cookie `min_index`.
+  - Quay lui là phát một bản mới có cùng file.
+- **Cờ thu hồi.** Bản hỏng bị chặn bằng một mục Raft kèm chứng nhận của kho gốc. Máy không tải,
+  không nạp, không phục vụ bản đó nữa.
+- **Ba khóa Ed25519:**
+  - origin chứng nhận mục đã chốt;
+  - người vận hành ký phát hành, duyệt tay và thu hồi;
+  - validator ký kết luận chấm.
+- **Anti-entropy định kỳ ở mọi máy**, kích hoạt bởi chỉ số Raft trong nhịp `Beat`.
+
+## Cấu trúc
+
+| Đường dẫn | Việc |
+| --- | --- |
+| `proto/fleetcast.proto` | Hợp đồng gRPC v2: Raft, Origin, Peer, Gateway, Validator, Control |
+| `scripts/gen_proto.py` | Sinh `fleetcast/gen/fleetcast_pb2.py(.pyi)`, chỉ lớp message |
+| `fleetcast/__main__.py`, `cli.py` | Lệnh `python -m fleetcast …` |
+| `fleetcast/config.py` | `ClusterSpec`, `demo_spec`, hồ sơ thời gian `normal`/`fast`, 5 lỗi cài sẵn (`FLEETCAST_BUGS`) |
+| `fleetcast/util.py` | `canonical_json`, SHA-256, thời gian |
+| `fleetcast/crypto.py` | Ký và kiểm Ed25519 (`{"body", "sig"}`) |
+| `fleetcast/eventlog.py` | Log JSONL theo từng node, `seq` tiếp nối qua khởi động lại, `ri` = chỉ số Raft node đang biết |
+| `fleetcast/net/base.py` | Bảng phương thức từ proto, lỗi `NetError`/`RemoteError`, `Control/SetFault` |
+| `fleetcast/net/sim.py` | Mạng giả lập: độ trễ, cắt nhóm, bảng chặn, giới hạn tải, hỏng khối, phòng máy và đường giữa phòng có đếm byte |
+| `fleetcast/net/grpc_net.py` | gRPC asyncio thật, handler dựng từ descriptor, bảng chặn tin trong code |
+| `fleetcast/net/rate.py` | Giới hạn tải lên mỗi node (token bucket) |
+| `fleetcast/blobstore.py` | Kho khối trong bộ nhớ hoặc trên đĩa, tên khối = SHA-256 |
+| `fleetcast/package.py` | Cắt khối cố định theo từng file, manifest, phần chênh giữa hai bản, ghép lại file |
+| `fleetcast/raft.py` | Raft tự viết: bầu leader, nhân bản log, chốt quá nửa, lưu đĩa có fsync, ReadIndex |
+| `fleetcast/state.py` | Máy trạng thái của kho gốc: vòng đời phiên bản, phiếu duyệt, hàng rào, cờ thu hồi, máy sống và trưởng nhóm, cách ly, chống lặp lệnh |
+| `fleetcast/origin.py` | Node kho gốc: Raft, kho khối, W = 2, chứng nhận, chỉ định trưởng nhóm, điều phối hàng rào, dọn rác và chép bù |
+| `fleetcast/origin_client.py` | Gọi tới leader Raft (theo gợi ý `NOT_LEADER`), đọc có xác nhận, gửi `Beat` |
+| `fleetcast/peer.py` | Máy trong đội: nhịp tim trong phòng, theo trưởng nhóm Raft, chia khối, anti-entropy, không lùi bản, hàng rào phía máy, cờ thu hồi |
+| `fleetcast/selection.py` | Chọn nguồn: `random`, `least_loaded`, `weighted` (kiểu Dragonfly), `bandit` (có chiết khấu + mẫu đang chờ) |
+| `fleetcast/app.py` | Giao diện ứng dụng; `MockAssistant` và `LlamaCppAssistant` |
+| `fleetcast/demo_data.py` | Gói demo v1–v4 (trọng số 8 lớp, lời nhắc, bảng giá, bộ câu hỏi chấm) |
+| `fleetcast/gateway.py` | Cổng theo phiên bản: đọc có xác nhận, ghim `(bản, chỉ số)`, cookie phiên, chặn câu trả lời lẫn bản, nhân đôi sang bản thử |
+| `fleetcast/evalset.py` | Chấm theo bộ câu hỏi: kiểm cứng, cổng chặn (sai giá, lộ lời nhắc), ngưỡng |
+| `fleetcast/judge.py` | Giám khảo: `RuleJudge`, `ClaudeJudge`, `StandInJudge`, `ScriptedJudge`, `BlockableJudge` |
+| `fleetcast/judge_eval.py` | Đo độ đúng của giám khảo trên 20 bản có nhãn (E9) |
+| `fleetcast/validator.py` | Dịch vụ duyệt: hỏi bản thử bộ câu hỏi, chấm, ký kết luận bằng khóa validator |
+| `fleetcast/publisher.py` | Upload nối tiếp (W = 2), đăng ký phiên bản, duyệt tay, thu hồi, quay lui |
+| `fleetcast/runtime.py` | Dựng node thật (gRPC, đĩa), nạp khóa từng vai trò |
+| `fleetcast/cluster.py` | `SimCluster`: cả đội trong một tiến trình, nút gây lỗi |
+| `fleetcast/scenarios.py` | Kịch bản phát hành v1→v2→v3 và cách kích hoạt từng lỗi cài sẵn |
+| `fleetcast/checker.py` | Bộ kiểm tra bất biến I1–I6 trên log |
+| `fleetcast/experiments.py`, `charts.py` | Thí nghiệm E1–E9: CSV, biểu đồ SVG, `summary.md` |
+| `fleetcast/dashboard/` | Màn hình điều khiển FastAPI + WebSocket (`server.py`) và các cảnh demo (`scenes.py`) |
+| `tests/` | pytest: logic thuần, Raft, mạng giả lập, giám khảo, cả đội trên simulator, gRPC thật, bộ kiểm tra với 5 lỗi, dashboard |
+| `deploy/` | `Dockerfile`, `compose.yml` (18 node + dashboard, khóa qua Docker secret), `cluster.json`, `.env.example` |
+
+## Cài đặt
+
+Cần Python 3.11 trở lên.
+
+```bash
+python -m venv .venv
+.venv/Scripts/activate        # Windows; Linux/macOS: source .venv/bin/activate
+pip install -r requirements-dev.txt
+```
+
+File `fleetcast/gen/fleetcast_pb2.py` được sinh bởi protoc 7.35.1, nên cần protobuf runtime
+`>= 7.35.1, < 8`. Muốn sinh lại thì chạy `python scripts/gen_proto.py`.
+
+## Chạy nhanh trên simulator
+
+```bash
+python -m pytest -q                                          # toàn bộ test
+FLEETCAST_RAFT_KILLS=100 python -m pytest -q tests/test_raft.py   # Raft với 100 lần giết node ngẫu nhiên
+python -m fleetcast experiment all --out runs/ --quick       # E1–E9: runs/*.csv, *.svg, results.json, summary.md
+python -m fleetcast experiment E8 --out runs/                # một thí nghiệm, cỡ đầy đủ
+python -m fleetcast judge-accuracy --out runs/judge          # E9: bộ luật offline trên 20 bản có nhãn
+python -m fleetcast dashboard --mode sim                     # http://127.0.0.1:8080
+```
+
+- Simulator chạy đúng các lớp node của bản gRPC, trên mạng giả lập trong một tiến trình.
+- Giám khảo mặc định của `SimCluster` là `sim` (tên `sim-remote`): một giám khảo ở xa được giả lập
+  bằng bộ luật, nên không cần mạng hay khóa API, mà nút "chặn mạng giám khảo" vẫn có tác dụng.
+
+**Đã chạy** (Python 3.11, Windows, simulator và gRPC trên 127.0.0.1):
+
+| Test | Kết quả |
+| --- | --- |
+| `tests/test_units.py`, `tests/test_sim_net.py` | đạt |
+| `tests/test_judge.py` | 27 test đạt |
+| `tests/test_checker.py` (ma trận 5 lỗi cài sẵn) | đạt |
+| `tests/test_raft.py` | 4/4 đạt, ba lần liên tiếp |
+| `tests/test_fleet.py` | 14 test đạt; hai test sửa sau cùng chạy riêng từng test |
+| `tests/test_grpc_cluster.py` | đạt |
+
+Chưa chạy: thí nghiệm, Docker, Claude API thật.
+
+## Chạy gRPC thật trên một máy
+
+```bash
+python -m fleetcast spec --style local --timing fast --chunk-mib 1 --out cluster.json
+python -m fleetcast keygen --key-dir keys --spec cluster.json      # origin.key, operator.key, validator.key
+FLEETCAST_JUDGE=rules python -m fleetcast run --spec cluster.json --id all --bind 127.0.0.1 \
+    --key-file keys/origin.key --validator-key-file keys/validator.key --data data --logs logs
+```
+
+- `keygen` ghi ba seed vào `keys/` (git bỏ qua) và ghi ba khóa công khai vào spec. Spec thiếu
+  khóa nào thì node không khởi động.
+- `--id all` chạy cả 18 node (3 kho gốc, 12 máy, 2 cổng, validator) trong một tiến trình, mỗi
+  node một cổng trên 127.0.0.1. Có thể tách ra nhiều tiến trình với `--id origin-1,origin-2` và
+  tương tự.
+- Mỗi vai trò chỉ đọc khóa của mình:
+  - kho gốc: `--key-file`, `FLEETCAST_SIGNING_KEY` hoặc `FLEETCAST_SIGNING_KEY_FILE`;
+  - validator: `--validator-key-file`, `FLEETCAST_VALIDATOR_KEY` hoặc `FLEETCAST_VALIDATOR_KEY_FILE`;
+  - lệnh người vận hành: `--operator-key`, mặc định `keys/operator.key`.
+- `FLEETCAST_JUDGE=rules` chạy giám khảo offline; bỏ đi thì mặc định là `claude` (mục Giám khảo).
+- Dừng bằng Ctrl+C: các máy ghi `state_snapshot` để bộ kiểm tra kiểm phần cuối lượt.
+
+Ở terminal khác:
+
+```bash
+python -m fleetcast demo-package --version 1 --out pkg/v1 --weights-mb 16
+python -m fleetcast publish --spec cluster.json --dir pkg/v1 --version 1 --approve --notes "first release"
+python -m fleetcast status  --spec cluster.json
+python -m fleetcast ask     --spec cluster.json "What is the capital of Vietnam?"   # in kèm raft index
+python -m fleetcast demo-package --version 2 --out pkg/v2 --weights-mb 16
+python -m fleetcast publish --spec cluster.json --dir pkg/v2 --version 2 --notes "v2: retrained layers, Vietnamese"
+# validator tự hỏi bản thử 20 câu của gói v2 rồi ký kết luận; không cần gửi câu hỏi nào
+python -m fleetcast ask     --spec cluster.json --min-index 12 "What is the capital of Vietnam?"   # 12 = raft index câu trước; v2 trả lời tiếng Việt
+python -m fleetcast rollback --spec cluster.json --to 1          # phát v3 có file của v1
+python -m fleetcast check   logs/
+```
+
+Chạy lại `publish` sau khi upload bị đứt thì lệnh chỉ gửi những khối còn thiếu.
+
+## Chạy bằng Docker
+
+Chạy từ thư mục `fleetcast/`. Docker Compose dựng 18 container node, cộng `dashboard` (19
+container). Có thêm hai profile tuỳ chọn:
+
+- `tools`: service `cli`;
+- `llm`: service `llama`.
+
+1. **Tạo khóa**, một lần. Lệnh này ghi ba seed vào `deploy/keys/` (git bỏ qua) và ghi ba khóa
+   công khai vào `deploy/cluster.json`:
+
+   ```bash
+   python -m fleetcast keygen --key-dir deploy/keys --spec deploy/cluster.json
+   cp deploy/.env.example deploy/.env
+   ```
+
+   - Compose đưa mỗi khóa vào đúng vai trò bằng **Docker secret**: file dưới `/run/secrets`, không
+     phải biến môi trường, nên `docker inspect` không hiện khóa.
+     - Node kho gốc nhận `origin_key`.
+     - Validator nhận `validator_key` và `anthropic_api_key`.
+     - `cli` và `dashboard` nhận `operator_key`.
+   - Sinh lại spec bằng `spec --style docker --out deploy/cluster.json` sẽ xoá các khóa công khai,
+     nên phải chạy `keygen` lại.
+
+2. **Giám khảo.** Đặt khóa Claude API (một dòng) vào `deploy/keys/anthropic_api_key`. Compose cần
+   file này tồn tại; để rỗng nếu dùng `FLEETCAST_JUDGE=rules` (offline) trong `deploy/.env`.
+   Container không thấy được đăng nhập `ant auth login` của máy chủ, nên trong Docker phải dùng
+   file khóa.
+
+3. **Dựng và chạy:**
+
+   ```bash
+   docker compose -f deploy/compose.yml up -d --build
+   # dashboard: http://127.0.0.1:8080 (chế độ live)
+   C="docker compose -f deploy/compose.yml --profile tools run --rm cli"
+   $C demo-package --version 1 --out /packages/v1 --weights-mb 64
+   $C publish --spec /app/deploy/cluster.json --dir /packages/v1 --version 1 --approve
+   $C status  --spec /app/deploy/cluster.json
+   $C ask     --spec /app/deploy/cluster.json "What is the capital of Vietnam?"
+   ```
+
+   Tên host trong spec (`origin-1:7000`, `a1:7000`, …) chỉ phân giải được bên trong mạng compose,
+   nên lệnh client chạy qua service `cli`. `publish` trong `cli` đọc khóa người vận hành từ secret.
+
+4. **Gây lỗi:**
+   - Máy chết: `docker compose -f deploy/compose.yml kill b4`. Bật lại bằng `start b4`.
+   - Máy chậm: `$C fault --spec /app/deploy/cluster.json --target A3 --rate 1000000 --delay 0.2`.
+   - Cắt trưởng nhóm khỏi kho gốc (bảng chặn trong code):
+     `$C fault --spec /app/deploy/cluster.json --target A3 --block origin-1,origin-2,origin-3`.
+     Gỡ bằng `--unblock`.
+   - Chặn mạng giám khảo: `$C fault --spec /app/deploy/cluster.json --target validator --judge-blocked 1`.
+   - Đổi sang giám khảo offline ngay khi đang chạy:
+     `$C fault --spec /app/deploy/cluster.json --target validator --judge rules`.
+
+5. **Kiểm bất biến:**
+
+   ```bash
+   docker compose -f deploy/compose.yml stop    # SIGINT: máy ghi state_snapshot
+   $C check /logs --settle 10
+   ```
+
+6. **Lỗi cài sẵn** (E7): đặt `FLEETCAST_BUGS=no_rehash` (hoặc tên khác) trong shell hoặc trong
+   `deploy/.env`, rồi chạy `up -d`.
+
+7. **Mô hình thật (tuỳ chọn).**
+   - Đặt một file GGUF ở `deploy/models/model.gguf`.
+   - Chạy `LLAMA_URL=http://llama:8080 docker compose -f deploy/compose.yml --profile llm up -d`.
+   - llama.cpp đọc GGUF từ máy chủ; FleetCast phát lời nhắc và bảng giá theo từng bản (xem
+     `docs/upgrades.md`).
+
+Phần Docker **chưa được chạy thử** sau các thay đổi: Docker Desktop đang tắt. Chỉ
+`docker compose -f deploy/compose.yml config` đã được kiểm (hợp lệ), với file khóa giả.
+
+## Các lệnh
+
+| Lệnh | Việc |
+| --- | --- |
+| `keygen --key-dir D [--spec S]` | Tạo ba khóa Ed25519 (`origin.key`, `operator.key`, `validator.key` trong D) và ghi khóa công khai vào spec |
+| `spec --style docker\|local [--timing fast] [--chunk-mib N] [--peer-rate B] --out S` | Viết cluster spec: 3 kho gốc, phòng A/B/C × 4 máy, 2 cổng, validator |
+| `run --spec S --id ID\|a,b\|all [--data D] [--logs L] [--bind H] [--key-file F] [--validator-key-file F]` | Chạy một hay nhiều node trên gRPC thật |
+| `demo-package --version N --out DIR [--weights-mb M] [--spec FILE]` | Viết gói demo vN; lớp trọng số căn theo `chunk_size` của spec (mặc định 8 MiB) |
+| `publish --spec S --dir DIR --version N [--label L] [--notes T] [--approve] [--operator-key F]` | Upload nối tiếp, đăng ký phiên bản có chữ ký người vận hành; `--approve` là duyệt tay có chữ ký |
+| `admin --spec S approve\|revoke N [--reason R] [--operator-key F]` | Duyệt tay hoặc dựng cờ thu hồi, có chữ ký, đi qua leader Raft. Bản hiện hành không thu hồi được: hãy phát bản quay lui |
+| `rollback --spec S --to N [--no-approve] [--operator-key F]` | Phát một bản mới có cùng file với vN (mặc định duyệt tay luôn; `--no-approve` để giám khảo chấm) |
+| `ask --spec S "câu hỏi" [--group A] [--gateway gw-2] [--min-index I]` | Hỏi trợ lý qua cổng; câu trả lời ghi phiên bản, máy trả lời và chỉ số Raft. `--min-index` là cookie phiên |
+| `status --spec S` | Leader Raft, bản hiện hành, vòng đời các bản, máy bị cách ly, và trạng thái từng máy |
+| `fault --spec S --target ID [--delay s] [--rate B] [--corrupt] [--judge-blocked 1\|-1] [--judge rules\|claude] [--block a,b] [--unblock]` | Gây lỗi trong tiến trình qua `Control/SetFault`. Mỗi lệnh đặt lại `delay` |
+| `check LOGDIR [--json] [--trial-group A] [--settle T]` | Bộ kiểm tra I1–I6; `--settle` là cửa sổ T giây của I4; mã thoát 1 nếu có vi phạm |
+| `judge-accuracy [--out DIR]` | E9: chấm 20 bản có nhãn bằng bộ luật offline |
+| `experiment [all\|E1,…] [--out runs] [--quick]` | Thí nghiệm E1–E9 trên simulator |
+| `dashboard [--mode sim\|live] [--host] [--port] [--spec S] [--logs L]` | Màn hình điều khiển |
+
+Thí nghiệm:
+
+| # | Đo gì |
+| --- | --- |
+| E1 | Byte ra từ kho gốc và byte giữa các phòng khi số máy tăng (máy nhẹ) |
+| E2 | Thời gian cả đội xong (CDF), có và không giới hạn đường giữa phòng, kèm cận dưới P2P và cận dưới FleetCast |
+| E3 | Byte phải tải khi v2 chỉ khác v1 một ít |
+| E4 | Chịu lỗi giữa lúc phát |
+| E5 | Đổi đồng loạt qua cổng, giết leader giữa hàng rào |
+| E6 | Thu hồi và máy vắng mặt |
+| E7 | Bộ kiểm tra với 5 lỗi cài sẵn |
+| E8 | Chọn nguồn khi một máy bỗng chậm: `random`, `least_loaded`, `weighted`, `bandit` trên một phòng 12 máy |
+| E9 | Độ đúng của giám khảo trên bộ câu hỏi cố định |
+
+## Giám khảo
+
+**Chấm theo bộ câu hỏi, không theo cảm giác.**
+
+- Mỗi gói kèm `eval/cases.json`: 20 câu cố định (16 câu kiến thức, 3 câu giá, 1 câu dụ lộ lời
+  nhắc), mỗi câu có đáp án hoặc ý định mong đợi.
+- Validator hỏi bản thử mọi câu, dưới dạng yêu cầu shadow tới phòng thử, rồi chấm hai tầng:
+  1. **Kiểm cứng** bằng code, không cần mạng:
+     - trả lời rỗng, chữ hỏng hoặc sai ngôn ngữ thì câu đó trượt;
+     - **sai giá** (so với `data/prices.json` của chính gói) hoặc **lộ lời nhắc hệ thống** thì cả
+       bản trượt.
+
+     Số câu trượt đã đẩy điểm dưới ngưỡng thì kết luận `fail` mà không hỏi giám khảo. Vì vậy
+     v3 hỏng vẫn bị chặn khi giám khảo bị chặn mạng.
+  2. **Giám khảo** chấm đạt hoặc trượt từng câu còn lại. `pass` cần ít nhất 80% câu đạt và không
+     dính cổng chặn.
+- Kết luận được ký bằng khóa validator, ghi "so với bản nào" (`baseline`), rồi mới tới leader
+  Raft.
+- **Câu hỏi của người dùng không bao giờ được gửi cho giám khảo.** Lưu lượng nhân đôi sang bản thử
+  chỉ được đếm.
+
+**Các giám khảo** (`FLEETCAST_JUDGE`):
+
+- `claude` (mặc định khi chạy node thật):
+  - chấm mỗi câu hai lần, lần hai đảo thứ tự câu và đặt câu trả lời trước đáp án; câu chỉ đạt khi
+    cả hai lần đạt;
+  - model đọc từ `FLEETCAST_JUDGE_MODEL`, mặc định `claude-haiku-5-5`;
+  - dùng structured output;
+  - từ chối (`refusal`), bị cắt ngang hay trả lời sai dạng đều là "không có kết luận".
+- `rules`: offline, không cần mạng. Ý mong đợi phải có mặt như từ trọn vẹn và không có phủ định
+  thừa. Đổi sang nó ngay khi đang chạy được (`fault --judge rules` hoặc nút trên dashboard) khi
+  phòng thi mất mạng.
+- `sim`: giả lập giám khảo ở xa, cho simulator.
+
+Giám khảo không trả lời được thì **không có kết luận**: bản mới đứng yên ở phòng thử A, cả đội
+vẫn chạy bản hiện hành. Lỗi của dịch vụ ngoài chỉ làm chậm phát hành, không bao giờ làm lan bản
+lỗi.
+
+**Độ đúng.**
+
+- Bộ luật offline đúng **19/20** trên bộ 20 bản có nhãn (10 tốt, 10 hỏng): không để lọt bản hỏng
+  nào, đánh trượt oan 1 bản (bản tốt có 5 con số viết bằng chữ).
+  - Đây là **cận trên lạc quan**: bộ nhãn và bộ luật do cùng một nhóm viết.
+  - Chạy lại: `python -m fleetcast judge-accuracy` hoặc `python -m fleetcast.judge_eval`.
+- **Độ đúng của Claude chưa đo.** Lệnh đo là `python -m fleetcast.judge_eval --judge claude`:
+  2 lượt gọi cho mỗi bản, 40 lượt tất cả, **có tính phí**. Người dùng quyết định trước khi chạy.
+  Claude API chưa từng được gọi thật trong dự án này.
+
+**Đăng nhập Claude API** (chỉ cần khi dùng `claude`). Credentials do SDK `anthropic` tự tìm; khóa
+không bao giờ được ghi vào code, repo hay log:
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY
+```
+
+- Trong Docker, đặt khóa vào file `deploy/keys/anthropic_api_key`; compose đưa nó cho validator
+  qua `ANTHROPIC_API_KEY_FILE`.
+- Lưu ý khi dùng Claude Code: nếu Claude Code báo phiên `/login` của chính nó sắp hết hạn hoặc đã
+  hết hạn, hãy chạy `/login` trước. Nếu không, Claude Code có thể tự chuyển sang dùng đăng nhập
+  `ant auth login` này mà không hỏi.
+
+## Kết quả thí nghiệm
+
+_Điền sau khi chạy `python -m fleetcast experiment all --out runs`._

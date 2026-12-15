@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+logs/
+runs/
+data/
+*.env
+deploy/.env
+keys/
+deploy/models/
+*.gguf

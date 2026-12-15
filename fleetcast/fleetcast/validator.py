@@ -1,0 +1,385 @@
+"""Validator service: grades a trial build against the eval set shipped in its
+own package and sends a verdict *signed with the validator's own key* (N4) to
+the Raft leader, which checks the signature before writing it to the log.
+
+Loop (every ``sync_interval``, or at once when shadow traffic shows a trial):
+
+1. read the Raft state; act only on a version whose lifecycle is ``trial`` and
+   that has no verdict yet;
+2. fetch ``eval/cases.json``, ``data/prices.json`` and ``model/prompt.txt`` of
+   that version from the origin (every chunk re-hashed);
+3. ask a trial-room app host every eval question (``shadow=True``: the answers
+   never reach a user);
+4. hard checks, then the judge (:func:`fleetcast.evalset.grade`);
+5. sign ``{version, baseline, verdict, score, passed, total, threshold, reason,
+   judge, cases_digest, view_index, ...}`` and submit it. ``baseline`` is the
+   current version the grade was made against: the leader rejects a verdict
+   whose baseline is no longer current, and the next round re-signs it.
+
+Shadow pairs (mirrored user traffic) are only counted and smoke-checked here;
+they are never sent to the judge, so no user question leaves the cluster.
+
+A judge that cannot be reached or times out yields *no* verdict: the trial
+stays in its room and the fleet keeps the current version. An outside service
+failing can slow a release down but can never spread a bad one.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+from fleetcast.config import ClusterSpec
+from fleetcast.crypto import Signer
+from fleetcast.evalset import (
+    Context,
+    EvalSet,
+    EvalSetError,
+    Grade,
+    context_from_files,
+    garbled,
+    grade,
+    parse_eval_set,
+)
+from fleetcast.eventlog import EventLog, LogSink
+from fleetcast.judge import JUDGES, BlockableJudge, Judge, JudgeUnavailable
+from fleetcast.net.base import NetError, Network, RemoteError, control_handlers, pb
+from fleetcast.origin_client import OriginClient, OriginUnavailable
+from fleetcast.state import parse_summary
+from fleetcast.util import raise_if_cancelled, sha256_hex, wait_event
+
+EVAL_FILE = "eval/cases.json"
+PRICES_FILE = "data/prices.json"
+PROMPT_FILE = "model/prompt.txt"
+KEEP_PAIRS = 8  # shadow pairs kept per version for the dashboard
+ASK_PARALLEL = 2  # eval questions in flight at once (llama.cpp serves one at a time)
+
+
+def trial_target(view: dict[str, Any]) -> tuple[int, int, dict[str, Any], str] | None:
+    """(trial version, current version, manifest, notes) if a trial awaits a verdict."""
+    trial = int(view.get("trial") or 0)
+    if not trial or str(trial) in (view.get("deaths") or {}):
+        return None
+    info = (view.get("versions") or {}).get(str(trial))
+    if not info or info.get("state", "trial") != "trial":
+        return None
+    if any(r.get("verdict") in ("pass", "fail") for r in (view.get("verdicts") or {}).get(str(trial), [])):
+        return None
+    signed = info["manifest"]
+    body = signed.get("body", signed) if isinstance(signed, dict) else signed
+    manifest = json.loads(body) if isinstance(body, str) else body
+    return trial, int(view.get("current") or 0), manifest, str(manifest.get("notes", ""))
+
+
+class ValidatorService:
+    def __init__(self, spec: ClusterSpec, node_id: str, net: Network, sink: LogSink, judge: Judge,
+                 signer: Signer | None = None):
+        self.spec = spec
+        self.id = node_id
+        self.net = net
+        self.timing = spec.timing_profile()
+        self.log = EventLog(node_id, sink)
+        self.judge = judge if isinstance(judge, BlockableJudge) else BlockableJudge(judge)
+        self.signer = signer
+        self.origin = OriginClient(node_id, net, spec.origin_ids(), self.timing)
+        self.shadow: dict[int, dict[str, Any]] = {}
+        self.packages: dict[int, tuple[EvalSet, Context]] = {}
+        self.answers: dict[int, dict[str, str]] = {}
+        self.grades: dict[int, Grade] = {}
+        self.decided: dict[int, dict[str, Any]] = {}
+        self.last_error: dict[int, str] = {}
+        self.stage: dict[int, str] = {}
+        self.retry_at: dict[int, float] = {}
+        self.kick = asyncio.Event()
+        self.tasks: list[asyncio.Task] = []
+        self.running = False
+
+    # ------------------------------------------------------------- service --
+    def handlers(self):
+        controls = control_handlers(self.net, self.id, self.log)
+        base_fault = controls["Control/SetFault"]
+
+        async def set_fault(request):
+            if request.judge:
+                try:
+                    self.use_judge(request.judge)
+                except ValueError as exc:
+                    return pb.Ack(ok=False, detail=str(exc))
+            if request.judge_blocked:
+                self.block_judge(request.judge_blocked > 0)
+            return await base_fault(request)
+
+        return {
+            "Validator/SubmitPair": self.rpc_submit_pair,
+            "Validator/Status": self.rpc_status,
+            "Control/SetFault": set_fault,
+        }
+
+    async def start(self) -> None:
+        self.running = True
+        self.log.emit("node_start", role="validator", judge=self.judge.name,
+                      signs=self.signer is not None)
+        await self.net.serve(self.id, self.handlers())
+        self.tasks = [asyncio.ensure_future(self._loop())]
+
+    async def stop(self) -> None:
+        self.running = False
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.net.unserve(self.id)
+
+    def block_judge(self, blocked: bool) -> None:
+        """The demo fault: cut the network to a remote judge (the rules judge is unaffected)."""
+        self.judge.blocked = blocked
+        self.log.emit("judge_blocked", blocked=blocked)
+        self.kick.set()
+
+    def use_judge(self, kind: str) -> str:
+        """Switch the judge live (``rules`` | ``claude`` | ``sim``); ValueError if unknown."""
+        name = self.judge.use(kind)
+        self.retry_at.clear()
+        self.log.emit("judge_switched", judge=name)
+        self.kick.set()
+        return name
+
+    # -------------------------------------------------------------- shadow --
+    async def rpc_submit_pair(self, request: pb.PairMsg) -> pb.Ack:
+        """Mirrored user traffic: counted and smoke-checked locally, never judged."""
+        version = request.trial_version
+        info = self.shadow.setdefault(version, {"count": 0, "smoke_fail": 0, "pairs": []})
+        info["count"] += 1
+        if not request.trial_answer.strip() or garbled(request.trial_answer):
+            info["smoke_fail"] += 1
+        if len(info["pairs"]) < KEEP_PAIRS:
+            info["pairs"].append({
+                "question": request.question,
+                "current_version": request.current_version,
+                "current_answer": request.current_answer,
+                "trial_version": version,
+                "trial_answer": request.trial_answer,
+            })
+        self.log.emit("pair_collected", version=version, count=info["count"])
+        if version not in self.decided:
+            self.kick.set()
+        return pb.Ack(ok=True)
+
+    # ---------------------------------------------------------------- loop --
+    async def _loop(self) -> None:
+        while self.running:
+            self.kick.clear()
+            try:
+                await self._round()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # keep validating; the next round starts fresh
+                self.log.emit("validator_error", error=f"{type(exc).__name__}: {exc}")
+            raise_if_cancelled()
+            await wait_event(self.kick, self.timing.sync_interval)
+
+    async def _round(self) -> None:
+        try:
+            reply = await self.origin.get_state()
+        except OriginUnavailable:
+            return
+        target = trial_target(parse_summary(reply.state_json))
+        if target is None:
+            return
+        version, baseline, manifest, notes = target
+        if version in self.decided:
+            return
+        loop = asyncio.get_running_loop()
+        if loop.time() < self.retry_at.get(version, 0.0):
+            return
+        result = self.grades.get(version)
+        if result is None:
+            result = await self._grade(version, manifest, notes)
+            if result is None:
+                self.retry_at[version] = loop.time() + max(self.timing.judge_timeout / 2, 0.5)
+                return
+            self.grades[version] = result
+        await self._submit(version, baseline, result, reply.applied_index)
+
+    async def _grade(self, version: int, manifest: dict[str, Any], notes: str) -> Grade | None:
+        try:
+            eval_set, ctx = await self._package(version, manifest, notes)
+        except EvalSetError as exc:
+            self.log.emit("eval_set_invalid", version=version, error=str(exc))
+            self.stage[version] = "judged"
+            return Grade("fail", 0.0, 0, 0, 0.0, f"Gói không có bộ câu hỏi chấm hợp lệ: {exc}",
+                         "hard_checks", "eval_set", [])
+        except (OriginUnavailable, NetError, RemoteError, ValueError) as exc:
+            self._error(version, f"cannot read the package: {exc}")
+            return None
+        answers = await self._ask(version, eval_set)
+        if answers is None:
+            return None
+        self.stage[version] = "judging"
+        self.log.emit("judge_start", version=version, cases=len(eval_set.cases), judge=self.judge.name)
+        try:
+            result = await asyncio.wait_for(grade(eval_set, answers, self.judge, ctx),
+                                            self.timing.judge_timeout)
+        except (JudgeUnavailable, asyncio.TimeoutError) as exc:
+            raise_if_cancelled()
+            reason = str(exc) or "timeout"
+            self.stage[version] = "no_verdict"
+            self._error(version, reason)
+            self.log.emit("judge_unavailable", version=version, error=reason, judge=self.judge.name)
+            return None
+        self.stage[version] = "judged"
+        self.log.emit(
+            "judge_verdict", version=version, verdict=result.verdict, reason=result.reason,
+            judge=result.judge, score=round(result.score, 4), passed=result.passed,
+            total=result.total, decided_by=result.decided_by,
+        )
+        return result
+
+    async def _package(self, version: int, manifest: dict[str, Any],
+                       notes: str) -> tuple[EvalSet, Context]:
+        if version not in self.packages:
+            files = {entry["path"]: entry for entry in manifest.get("files", [])}
+            if EVAL_FILE not in files:
+                raise EvalSetError(f"the package has no {EVAL_FILE}")
+            eval_set = parse_eval_set(await self._read(files[EVAL_FILE]))
+            prompt = await self._read(files[PROMPT_FILE]) if PROMPT_FILE in files else None
+            prices = await self._read(files[PRICES_FILE]) if PRICES_FILE in files else None
+            self.packages[version] = (eval_set, context_from_files(eval_set, prompt, prices, notes))
+        return self.packages[version]
+
+    async def _read(self, entry: dict[str, Any]) -> bytes:
+        parts = []
+        for digest in entry["chunks"]:
+            reply = await self.origin.call_any(
+                "Origin/GetChunk", pb.GetChunkRequest(hash=digest, requester=self.id)
+            )
+            if sha256_hex(reply.data) != digest:
+                raise ValueError(f"chunk {digest[:12]} of {entry['path']} failed its hash check")
+            parts.append(reply.data)
+        data = b"".join(parts)
+        if sha256_hex(data) != entry["sha256"]:
+            raise ValueError(f"{entry['path']} does not match its manifest hash")
+        return data
+
+    def trial_hosts(self) -> list[str]:
+        return [n.id for n in self.spec.app_hosts()
+                if self.spec.group_of(n.id) == self.spec.trial_group]
+
+    async def _ask(self, version: int, eval_set: EvalSet) -> dict[str, str] | None:
+        """Every eval answer from the trial room, or None (missing ones are asked next round)."""
+        answers = self.answers.setdefault(version, {})
+        hosts = self.trial_hosts()
+        if not hosts:
+            self._error(version, f"no app host in trial room {self.spec.trial_group}")
+            return None
+        self.stage[version] = "asking"
+        gate = asyncio.Semaphore(ASK_PARALLEL)
+        timeout = max(self.timing.rpc_timeout * 4, self.timing.judge_timeout)
+
+        async def ask(index: int, case) -> None:
+            async with gate:
+                start = index % len(hosts)
+                for host in hosts[start:] + hosts[:start]:
+                    try:
+                        reply = await self.net.call(
+                            self.id, host, "Peer/Serve",
+                            pb.ServeRequest(request_id=f"eval-v{version}-{case.id}",
+                                            question=case.question, version=version, shadow=True),
+                            timeout,
+                        )
+                    except (NetError, RemoteError):
+                        continue
+                    if reply.version == version:
+                        answers[case.id] = reply.answer
+                        return
+
+        await asyncio.gather(*(ask(i, c) for i, c in enumerate(eval_set.cases) if c.id not in answers))
+        total = len(eval_set.cases)
+        self.log.emit("eval_answers", version=version, answered=len(answers), total=total)
+        if len(answers) < total:
+            self._error(version, f"trial room answered {len(answers)}/{total} eval questions")
+            return None
+        return dict(answers)
+
+    def verdict_doc(self, version: int, baseline: int, result: Grade, view_index: int) -> dict[str, Any]:
+        eval_set = self.packages[version][0] if version in self.packages else None
+        return {
+            "version": version,
+            "baseline": baseline,
+            "verdict": result.verdict,
+            "score": round(result.score, 4),
+            "passed": result.passed,
+            "total": result.total,
+            "threshold": result.threshold,
+            "reason": result.reason,
+            "judge": result.judge,
+            "decided_by": result.decided_by,
+            "cases_digest": eval_set.digest if eval_set else "",
+            "view_index": view_index,
+            "failed": result.failed(),
+            "validator": self.id,
+        }
+
+    async def _submit(self, version: int, baseline: int, result: Grade, view_index: int) -> None:
+        if self.signer is None:
+            self._error(version, "no validator key: verdict not sent")
+            return
+        doc = self.verdict_doc(version, baseline, result, view_index)
+        signed = self.signer.sign("verdict", doc)
+        try:
+            ack = await self.origin.call_leader(
+                "Origin/SubmitVerdict", pb.VerdictRequest(signed_json=json.dumps(signed))
+            )
+        except (OriginUnavailable, NetError, RemoteError) as exc:
+            self._error(version, f"leader unreachable: {exc}")
+            return
+        if not ack.ok:
+            # e.g. graded against a baseline that is no longer current: re-signed next round
+            if self.last_error.get(version) != ack.detail:
+                self.log.emit("verdict_rejected", version=version, detail=ack.detail)
+            self._error(version, ack.detail)
+            return
+        self.stage[version] = "decided"
+        self.decided[version] = {
+            "verdict": result.verdict, "reason": result.reason, "judge": result.judge,
+            "score": doc["score"], "passed": result.passed, "total": result.total,
+            "threshold": result.threshold, "decided_by": result.decided_by, "baseline": baseline,
+            "failed": doc["failed"], "detail": ack.detail,
+        }
+        self.last_error.pop(version, None)
+        self.log.emit("verdict_submitted", version=version, verdict=result.verdict,
+                      baseline=baseline, detail=ack.detail)
+
+    def _error(self, version: int, message: str) -> None:
+        self.last_error[version] = message
+
+    # -------------------------------------------------------------- status --
+    def status(self) -> dict[str, Any]:
+        versions = set(self.shadow) | set(self.answers) | set(self.decided) | set(self.last_error)
+        evals = {}
+        for version in sorted(versions):
+            eval_set = self.packages[version][0] if version in self.packages else None
+            result = self.grades.get(version)
+            evals[str(version)] = {
+                "stage": self.stage.get(version, "waiting"),
+                "answered": len(self.answers.get(version, {})),
+                "total": len(eval_set.cases) if eval_set else 0,
+                "results": [vars(r) for r in result.results] if result else [],
+            }
+        return {
+            "judge": self.judge.name,
+            "judge_kind": self.judge.kind,
+            "judges": list(JUDGES),
+            "remote": self.judge.remote,
+            "blocked": self.judge.blocked,
+            "signs": self.signer is not None,
+            "pairs": {str(v): s["pairs"] for v, s in self.shadow.items()},
+            "shadow": {str(v): {"count": s["count"], "smoke_fail": s["smoke_fail"]}
+                       for v, s in self.shadow.items()},
+            "eval": evals,
+            "decided": {str(v): d for v, d in self.decided.items()},
+            "errors": {str(v): e for v, e in self.last_error.items()},
+        }
+
+    async def rpc_status(self, request: pb.Empty) -> pb.ValidatorStatus:
+        return pb.ValidatorStatus(status_json=json.dumps(self.status(), ensure_ascii=False))
