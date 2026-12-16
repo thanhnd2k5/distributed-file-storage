@@ -192,3 +192,31 @@ def test_delayed_and_reordered_messages_keep_logs_identical(run):
             await c.stop(node_id)
 
     run(scenario(), timeout=60)
+
+
+def test_a_follower_that_lost_contact_cannot_push_out_a_healthy_leader(run):
+    """Pre-vote (thesis §9.6), found on a 2-CPU Docker Desktop: a starved or cut-off origin kept
+    raising its term and forcing the healthy leader to step down. Now it must ask first, and the
+    others, still hearing the leader, say no: same leader, same term after it comes back."""
+
+    async def scenario():
+        c = Cluster(seed=5)
+        for node_id in IDS:
+            await c.start(node_id)
+        await c.submit(1)
+        leader = c.leader()
+        while not leader.leader_ready:
+            await asyncio.sleep(0.01)
+        term = leader.term
+        lonely = next(i for i in IDS if i != leader.id)
+        c.net.split([lonely], [i for i in IDS if i != lonely])
+        await asyncio.sleep(FAST.raft_election_max * 6)  # many election timeouts on its side
+        assert c.nodes[lonely].term == term  # pre-vote denied: it never raised its term
+        c.net.heal()
+        await asyncio.sleep(FAST.raft_election_max * 2)
+        assert c.leader() is leader and leader.term == term
+        await leader.submit({"type": "set", "value": 2}, timeout=1.0)
+        for node_id in list(c.nodes):
+            await c.stop(node_id)
+
+    run(scenario())

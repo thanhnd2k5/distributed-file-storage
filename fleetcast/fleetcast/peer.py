@@ -567,7 +567,14 @@ class Peer:
     async def _apply_current(self, view: dict[str, Any]) -> None:
         target = int(view.get("current") or 0)
         index = int(view.get("current_index") or 0)
-        if not target or (target == self.active and index == self.active_index):
+        if not target:
+            return
+        if target == self.active and index == self.active_index:
+            if self.app is not None and self.active not in self.app.loaded():
+                # Restarted with the current version on disk: the switch is already done, but
+                # the app process is new and empty. Without this an app host answers nothing
+                # (gateways: NO_READY_MACHINE) until the next release (found on Docker).
+                await self._load_app(self.active, "restart")
             return
         if not verify_current(view, self.keys.origin):
             self.log.emit("bad_signature", what="current", version=target)

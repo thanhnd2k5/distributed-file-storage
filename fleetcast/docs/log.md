@@ -44,6 +44,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `node_start` | `role="origin"`, `chunks` | |
 | `raft_role` | `role="follower"`, `term` | |
 | `raft_election` | `term` | |
+| `raft_prevote_denied` | `term` (nhiệm kỳ đã xin thăm dò) | |
 | `raft_leader` | `term` | I8 |
 | `raft_committed` | `index`, `first`, `term`, `acked` (follower đã ghi). Leader ghi lúc đa số đã có mục, tức lúc mục được chốt | I7 |
 | `lease_wait` | `txid`, `seconds`: leader chờ lease đọc của cổng hết hạn trước khi ghi lệnh chốt | |
@@ -90,7 +91,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `relay_unreachable` | `leader`, `room`, `error`: một `ListHave` tới trưởng nhóm phòng khác lỗi mạng; các yêu cầu khối đang chờ người đó bị huỷ, và khối của phòng đó lấy từ kho gốc cho tới khi người đó trả lời lại | |
 | `relay_reachable` | `leader`, `room`: trưởng nhóm phòng khác trả lời lại (`Have` hoặc `ListHave`) | |
 | `version_complete` | `versions` | |
-| `app_load` | `version`, `role` (`active`, `trial` hoặc `prepare`) | I3, I5 |
+| `app_load` | `version`, `role` (`active`, `trial`, `prepare`, hoặc `restart`: máy khởi động lại nạp lại bản hiện hành đã có trên đĩa) | I3, I5 |
 | `app_load_failed` | `version`, `role`, `error` | |
 | `app_unload` | `version`, `reason` (`revoked` hoặc `retention`) | |
 | `version_switch` | `from`, `to`, `reason` (`commit` hoặc `catchup`), `raft_index` (chỉ số của mục chốt bản `to`) | I1, I5 |

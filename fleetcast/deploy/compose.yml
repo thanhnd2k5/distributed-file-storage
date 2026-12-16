@@ -314,6 +314,10 @@ services:
     volumes:
       - ./models:/models:ro
     cpus: ${LLAMA_CPUS:-4}
+    # A quarter of a node's CPU weight: when the model and Raft compete for CPU (a 2-CPU
+    # Docker Desktop), heartbeats win and grading waits, instead of the origins losing
+    # their leader for a minute and electing dozens of terms.
+    cpu_shares: ${LLAMA_CPU_SHARES:-256}
     mem_limit: ${LLAMA_MEM:-3g}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]

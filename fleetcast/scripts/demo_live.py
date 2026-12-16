@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -73,7 +74,24 @@ def cmd_up() -> int:
     if not (ROOT / "deploy" / "models" / "model.gguf").exists():
         print("missing deploy/models/model.gguf (Qwen2.5-1.5B-Instruct Q4_K_M): see docs/demo-live.md")
         return 1
-    subprocess.run([*COMPOSE, "up", "-d", "--build"], cwd=ROOT, check=True)
+    env = dict(os.environ)
+    try:  # fit llama to what Docker has (a 2-CPU / 4 GB Docker Desktop refuses cpus: 4)
+        info = subprocess.run(["docker", "info", "--format", "{{.NCPU}} {{.MemTotal}}"],
+                              capture_output=True, text=True, check=True).stdout.split()
+        cpus, mem_gib = int(info[0]), int(info[1]) / 2**30
+        env.setdefault("LLAMA_CPUS", str(min(4, cpus)) if cpus > 2 else "1.5")  # leave Raft room
+        env.setdefault("LLAMA_THREADS", str(min(4, cpus)))
+        env.setdefault("LLAMA_PARALLEL", "2" if cpus <= 2 else "3")
+        env.setdefault("LLAMA_MEM", "2g" if mem_gib < 6 else "3g")
+        print(f"docker: {cpus} CPUs, {mem_gib:.1f} GiB -> llama cpus {env['LLAMA_CPUS']}, "
+              f"mem {env['LLAMA_MEM']}, parallel {env['LLAMA_PARALLEL']}")
+    except (OSError, subprocess.CalledProcessError, ValueError, IndexError):
+        pass
+    with socket.socket() as probe:  # a dashboard left running on the host holds 8080
+        if probe.connect_ex(("127.0.0.1", 8080)) == 0 and not _is_fleetcast_stack():
+            print("port 8080 is already in use (another dashboard?): stop it first")
+            return 1
+    subprocess.run([*COMPOSE, "up", "-d", "--build"], cwd=ROOT, check=True, env=env)
     print("waiting for the dashboard and a Raft leader ...")
     deadline = time.time() + 300
     while time.time() < deadline:
@@ -89,6 +107,11 @@ def cmd_up() -> int:
         return 1
     print(f"ready:\n  quản trị: {URL}/#/admin\n  hệ thống: {URL}/#/system\n  khách hàng: {URL}/chat")
     return 0
+
+
+def _is_fleetcast_stack() -> bool:
+    out = subprocess.run([*COMPOSE, "ps", "-q", "dashboard"], cwd=ROOT, capture_output=True, text=True)
+    return bool(out.stdout.strip())
 
 
 def cmd_down() -> int:
@@ -152,6 +175,8 @@ def cmd_flow() -> int:
             cookie = max(cookie, int(reply.get("raft_index") or 0))
             replies.append(reply)
             n += 1
+            if "error" in reply:
+                stop.wait(1.0)  # a real customer waits a moment before asking again
 
     def release(variant: str, expect: str, during=None) -> float:
         began = time.time()

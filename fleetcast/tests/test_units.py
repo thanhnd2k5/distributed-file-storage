@@ -310,3 +310,25 @@ def test_grade_needs_every_answer_unless_a_fail_fast_set_already_failed(run):
     answers = {c["id"]: "It is 144." for c in cases} | {"c4": "<unk> <unk> x"}
     assert run(grade(lenient, answers, RuleJudge(), ctx)).verdict == "pass"
     assert run(grade(strict, answers, RuleJudge(), ctx)).verdict == "fail"
+
+
+def test_a_submit_during_an_election_is_retried_not_refused(run):
+    """Found on the Docker demo: a node that is not the leader and knows no leader yet answers
+    ok=False with neither a hint nor an error. That is an election in progress, not a refusal."""
+    from fleetcast.config import FAST
+    from fleetcast.gen import fleetcast_pb2 as pb
+    from fleetcast.origin_client import OriginClient
+
+    class Net:
+        calls = 0
+
+        async def call(self, me, node, method, request, timeout):
+            Net.calls += 1
+            if Net.calls <= 3:  # all three origins in the middle of an election
+                return pb.SubmitReply(ok=False)
+            return pb.SubmitReply(ok=True, result_json='{"version": 6}', index=120)
+
+    client = OriginClient("op", Net(), ["origin-1", "origin-2", "origin-3"], FAST)
+    result = run(client.submit_signed({"body": "{}", "sig": ""}))
+    assert result == {"version": 6, "raft_index": 120}
+    assert Net.calls == 4

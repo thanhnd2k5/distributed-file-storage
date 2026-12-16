@@ -783,6 +783,9 @@ class Backend:
         self.chunk_version: dict[str, int] = {}  # chunk -> the version that introduced it
         self.last_progress: dict[str, dict[str, Any]] = {}
         self.last_log: dict[str, float] = {}
+        # Live mode: what each gateway last said about itself (gateway_view) and how many
+        # answers it delivered (user_reply) / copied to the trial room (shadow_reply).
+        self.gateway_seen: dict[str, dict[str, Any]] = {}
         self.series_t0 = self.now()
         self.last_checked_count = -1
         self.invariants = idle_invariants()
@@ -816,6 +819,19 @@ class Backend:
                                "version": self.version_of(event.get("hash", ""))})
         elif ev == "peer_state":
             self.last_progress[node] = event
+        elif ev in ("gateway_view", "user_reply", "shadow_reply"):
+            seen = self.gateway_seen.setdefault(node, {"current": None, "trial": None,
+                                                       "current_index": 0, "delivered": 0,
+                                                       "mirrored": 0})
+            if ev == "gateway_view":
+                seen.update(current=event.get("current"), trial=event.get("trial"),
+                            current_index=event.get("current_index") or 0)
+            elif ev == "user_reply":
+                seen["delivered"] += 1
+                if event.get("version") and not seen["current"]:
+                    seen["current"] = event.get("version")  # answered before its first view line
+            else:
+                seen["mirrored"] += 1
         line = {"t": round((event.get("ts", self.epoch0) - self.epoch0) / 1000, 2),
                 "node": node, "ev": ev, "text": describe(event)}
         self.strip_all.appendleft(line)
@@ -1821,7 +1837,8 @@ class LiveBackend(Backend):
         now_ms = time.time() * 1000
         frame["gateways"] = [
             {"id": g.id, "alive": None, "cut": g.id in self.isolated,
-             "last_log_s": round((now_ms - self.last_log[g.id]) / 1000, 1) if g.id in self.last_log else None}
+             "last_log_s": round((now_ms - self.last_log[g.id]) / 1000, 1) if g.id in self.last_log else None,
+             **self.gateway_seen.get(g.id, {})}
             for g in self.spec.gateways
         ]
         validator_id = self.spec.validator.id if self.spec.validator else "validator"

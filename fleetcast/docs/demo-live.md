@@ -157,6 +157,29 @@ Simulator dùng trợ lý giả (trả lời tất định), không cần mô h�
 
 ## 5. Số đo
 
+### Đủ 20 container trên Docker (16/12/2026)
+
+`python scripts/demo_live.py up` rồi `flow`, Docker Desktop **2 CPU, 3,8 GB** (máy chủ i7-1355U,
+15,7 GB). 19 container FleetCast + llama.cpp (Qwen2.5-1.5B Q4_K_M, giới hạn 1,5 CPU, 2 GB,
+`cpu_shares` 256, `--parallel 2`); cả cụm dùng khoảng 1,7 GB RAM. Giám khảo `rules`.
+
+| Việc | Lượt đầu (trước khi sửa) | Lượt cuối (sau khi sửa) |
+| --- | --- | --- |
+| Bản tốt đầu tiên, từ lúc bấm tới bản hiện hành | 195 s | 63 s |
+| Bản lỗi, từ lúc bấm tới khi bị thu hồi | 28 s | 37 s |
+| Đổi giá, cô lập leader Raft giữa chừng | 32 s | 19 s |
+| Số nhiệm kỳ Raft trong cả lượt | 1 → 41 | 49 → 50 (đúng 1 lần bầu, do cố ý cô lập leader) |
+| Khách hỏi trong lúc phát hành | 21 câu, trung vị 2,7 s, 0 lỗi | 9 câu, trung vị 10 s, chậm nhất 31 s, 0 lỗi |
+| Bất biến trên log của cả 20 container | I1–I8 đạt (I4 chưa có ảnh chụp) | I1–I8 đạt; sau `docker compose stop`, I4 kiểm 12 máy, đạt |
+
+Câu trả lời chậm hơn ở lượt cuối vì llama bị hạ còn 1,5 CPU và trọng số CPU thấp để Raft không mất
+nhịp tim; với 8 CPU thì không cần hạ. Năm lỗi tìm ra và đã sửa trong lượt này: Raft bầu lại liên tục
+khi thiếu CPU (thêm pre-vote), hai ứng viên chia phiếu mãi, ReadIndex xác nhận nhầm do đồng hồ
+Windows, gửi lệnh lúc đang bầu bị báo `REJECTED` rỗng, máy chạy app khởi động lại không nạp lại bản
+hiện hành (cổng báo `NO_READY_MACHINE`). Chi tiết: `docs/upgrades.md` mục 2 dòng 19, contract v2.5.
+
+### Cụm gRPC trên máy chủ, chỉ llama trong Docker
+
 Đo trên laptop, Docker Desktop **2 CPU, 4 GB** (llama.cpp `-t 2 --parallel 2`, Qwen2.5-1.5B
 Q4_K_M), cụm gRPC thật 18 node chạy trên máy chủ, giám khảo `rules`:
 

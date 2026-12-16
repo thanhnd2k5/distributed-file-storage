@@ -91,7 +91,7 @@ Các mã lỗi ứng dụng:
 
 | Phương thức | Việc |
 | --- | --- |
-| `RequestVote` | Ứng viên xin phiếu. Chỉ cấp phiếu khi log của ứng viên mới ít nhất bằng log của mình (election restriction) |
+| `RequestVote` | Ứng viên xin phiếu. Chỉ cấp phiếu khi log của ứng viên mới ít nhất bằng log của mình (election restriction). Với `pre_vote = true` là phiếu thăm dò (xem dưới): không ai đổi nhiệm kỳ hay phiếu của mình |
 | `AppendEntries` | Leader nhân bản log và gửi nhịp tim. Câu trả lời có `match_index` và `conflict_index` (chỉ số đầu của nhiệm kỳ bị xung đột) để lùi nhanh |
 
 Thêm vài chi tiết:
@@ -99,6 +99,19 @@ Thêm vài chi tiết:
 - Mỗi nhiệm kỳ, leader mới ghi một mục `noop`.
 - Chỉ chốt các mục của nhiệm kỳ hiện tại khi đã đủ quá nửa node xác nhận.
 - Hạn chờ bầu ngẫu nhiên trong 1–2 s (profile `normal`), để laptop bận không gây bầu cử giả.
+  Hạn được rút lại lúc một lần bầu **kết thúc** mà không thắng, không chỉ lúc bắt đầu: một vòng
+  phải chờ `rpc_timeout` của node không liên lạc được đã vượt hạn, nên hai ứng viên sẽ bắt đầu lại
+  cùng lúc và chia phiếu mãi.
+- **Bầu thăm dò (pre-vote, luận án Raft §9.6).** Trước khi tăng nhiệm kỳ, node hỏi
+  `RequestVote(pre_vote=true, term = nhiệm kỳ + 1)`. Bên nhận đồng ý khi log của ứng viên đủ mới,
+  **và** nó không còn nghe leader trong `raft_election_min` (leader thì luôn từ chối), **và** nó
+  không vừa bỏ phiếu thật cho ứng viên khác trong `raft_election_min`. Không ai đổi nhiệm kỳ, phiếu
+  hay hạn chờ vì phiếu thăm dò. Chỉ khi quá nửa đồng ý, node mới tăng nhiệm kỳ và xin phiếu thật;
+  nó cũng bỏ cuộc nếu trong lúc hỏi đã có leader hoặc nó đã bỏ phiếu cho người khác. Bị từ chối
+  thì ghi `raft_prevote_denied`. Lý do: trên Docker Desktop 2 CPU, một kho gốc bị đói CPU lỡ nhịp
+  tim, tự tăng nhiệm kỳ và buộc leader khỏe phải lùi xuống: 41 nhiệm kỳ trong 6 phút, mỗi lần là
+  một khoảng không có leader (lần phát v1 mất 195 s). Pre-vote không đổi điều kiện an toàn của
+  Raft (I8 vẫn đúng): nó chỉ chặn bớt các cuộc bầu không cần thiết.
 - Log không được nén và không có snapshot. Khi khởi động lại, trạng thái được dựng bằng cách áp
   lại cả log.
 - `FileRaftStorage` lưu dữ liệu xuống đĩa trước khi trả lời:
@@ -107,7 +120,10 @@ Thêm vài chi tiết:
 - **ReadIndex** (`RaftNode.read_index`, theo luận án Raft §6.4):
   1. Leader ghi nhớ `commit_index`.
   2. Leader chờ tới khi quá nửa trả lời một `AppendEntries` được gửi *sau* thời điểm đó, trong
-     cùng nhiệm kỳ.
+     cùng nhiệm kỳ. "Sau" được so bằng **số thứ tự gửi** (bộ đếm tăng dần), không bằng đồng hồ:
+     đồng hồ vòng lặp trên Windows chỉ nhảy mỗi ~15,6 ms, nên một nhịp tim gửi ngay trước lúc bị
+     cắt mạng có thể mang cùng giờ với lúc bắt đầu đọc và xác nhận nhầm cho một leader đã bị cô lập
+     (lỗi chập chờn cũ của `test_partitioned_leader_cannot_confirm_reads_or_commit`).
   3. Leader chờ áp dụng tới chỉ số đã ghi nhớ.
 
   Leader bị cắt mạng (còn sống nhưng lạc) không xác nhận được nên ném `NotLeader`. Vì vậy cổng
@@ -971,6 +987,13 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.5**, sửa sau lượt chạy đủ 20 container trên Docker: `VoteRequest.pre_vote = 5` (bầu thăm dò,
+mục 2); hạn chờ bầu rút lại khi một lần bầu kết thúc; ReadIndex so bằng số thứ tự gửi; sự kiện
+`raft_prevote_denied`; máy chạy app khởi động lại nạp lại bản hiện hành (`app_load` với
+`role="restart"`; trước đây cổng báo `NO_READY_MACHINE` tới lần phát kế tiếp); `Origin/Submit` trả `ok=false` không kèm gợi ý lẫn lỗi (đang bầu, chưa biết
+leader) được client coi như `NOT_LEADER` và hỏi lại, không còn báo `REJECTED` rỗng. Mọi node phải
+chạy cùng phiên bản (trường mới trong `VoteRequest`).
 
 **v2.4**, chế độ relay giữa các phòng (K2), tùy chọn, mặc định tắt; không đổi dây gRPC, không đổi
 lệnh Raft: `ClusterSpec.relay`, `Timing.relay_fallback`, CLI `spec --relay` và `experiment --relay`;

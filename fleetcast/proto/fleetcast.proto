@@ -29,6 +29,9 @@ message VoteRequest {
   string candidate = 2;
   uint64 last_log_index = 3;
   uint64 last_log_term = 4;
+  // Pre-vote (Ongaro 2014, §9.6): "would you vote for me at `term`?" Nobody changes its term
+  // or its vote for it, so a node that lost contact cannot push a healthy leader out.
+  bool pre_vote = 5;
 }
 
 message VoteReply {

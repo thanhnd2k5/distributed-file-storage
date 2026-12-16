@@ -154,7 +154,12 @@ class RaftNode:
         self.on_leader_ready: list[Callable[[], None]] = []
         self.on_applied: list[Callable[[int, dict[str, Any], Any], None]] = []
         self.last_contact = 0.0  # loop time of the last valid AppendEntries
-        self.heard: dict[str, float] = {}  # peer -> send time of its latest same-term reply
+        # peer -> sequence number of the latest AppendEntries it answered in this term. A counter,
+        # not a clock: Windows' loop clock ticks every ~15.6 ms, so a heartbeat sent just before
+        # a partition could carry the same time as a later ReadIndex start and confirm it.
+        self.heard: dict[str, int] = {}
+        self._sent_seq = 0
+        self.voted_at = -1e9  # loop time we last granted a real vote to another candidate
         self._deadline = 0.0
         self._kick: dict[str, asyncio.Event] = {}
         self._tasks: list[asyncio.Task] = []
@@ -241,7 +246,68 @@ class RaftNode:
             self.log.emit("raft_role", role="follower", term=self.term)
 
     # ------------------------------------------------------------ election --
+    async def _pre_vote(self) -> bool:
+        """Ask whether a majority would vote for us at term + 1, changing nobody's term.
+
+        Pre-vote (Ongaro's thesis, section 9.6): a node that missed heartbeats because it was
+        cut off or starved of CPU would otherwise raise its term and force the healthy leader
+        to step down when it comes back. Seen on a 2-CPU Docker Desktop: dozens of terms in a
+        few minutes, each costing the fleet a leaderless gap. Peers that still hear a leader
+        say no, so the term stays put while the leader is alive.
+        """
+        request = pb.VoteRequest(term=self.term + 1, candidate=self.id, pre_vote=True,
+                                 last_log_index=self.last_index(),
+                                 last_log_term=self.term_at(self.last_index()))
+        votes = 1
+        if votes >= self.majority():
+            return True
+
+        async def ask(peer: str):
+            try:
+                return await self.net.call(self.id, peer, "Raft/RequestVote", request,
+                                           self.timing.rpc_timeout)
+            except (NetError, RemoteError):
+                return None
+
+        for coro in asyncio.as_completed([ask(peer) for peer in self.peers]):
+            reply = await coro
+            if reply is None:
+                continue
+            if reply.term > self.term + 1:
+                self._step_down(reply.term)  # a real later term exists: catch up, no election
+                return False
+            if reply.granted:
+                votes += 1
+                if votes >= self.majority():
+                    return True
+        return False
+
     async def _run_election(self) -> None:
+        try:
+            await self._campaign()
+        finally:
+            if self.role != "leader":
+                # Draw the next random timeout from the END of this attempt. Drawn only at its
+                # start, a round that waited rpc_timeout for an unreachable peer (twice with
+                # pre-vote) has already passed it, so two candidates restart in lockstep and
+                # split the vote again and again (seen in test_partitioned_leader_...).
+                self._reset_deadline()
+
+    def _just_voted(self) -> bool:
+        """We granted another candidate our vote less than an election timeout ago: let it win."""
+        return self._now() - self.voted_at < self.timing.raft_election_min
+
+    async def _campaign(self) -> None:
+        self._reset_deadline()
+        if self._just_voted():
+            return  # this attempt was scheduled before we voted for someone else
+        before = (self.term, self.voted_for)
+        if not await self._pre_vote():
+            self.log.emit("raft_prevote_denied", term=self.term + 1)
+            return
+        if (self.role == "leader" or (self.term, self.voted_for) != before or self._just_voted()
+                or self._now() - self.last_contact < self.timing.raft_election_min):
+            return  # while we asked, a leader turned up or we voted for another candidate
         self.term += 1
         self.role = "candidate"
         self.voted_for = self.id
@@ -300,6 +366,17 @@ class RaftNode:
         self._advance_commit()
 
     async def rpc_request_vote(self, request: pb.VoteRequest) -> pb.VoteReply:
+        if request.pre_vote:
+            my_last = self.last_index()
+            up_to_date = request.last_log_term > self.term_at(my_last) or (
+                request.last_log_term == self.term_at(my_last) and request.last_log_index >= my_last
+            )
+            leader_alive = self.role == "leader" or (
+                self.leader_id is not None
+                and self._now() - self.last_contact < self.timing.raft_election_min
+            ) or self._just_voted()  # give the candidate we voted for time to win
+            granted = request.term > self.term and up_to_date and not leader_alive
+            return pb.VoteReply(term=self.term, granted=granted)  # no term, vote or timer change
         if request.term > self.term:
             self._step_down(request.term)
         my_last = self.last_index()
@@ -313,6 +390,7 @@ class RaftNode:
         )
         if granted:
             self.voted_for = request.candidate
+            self.voted_at = self._now()
             self._persist()
             self._reset_deadline()
         # Observational only (dashboard story): elections are rare, so every answer is logged.
@@ -346,7 +424,8 @@ class RaftNode:
             ],
             leader_commit=self.commit_index,
         )
-        sent = self._now()
+        self._sent_seq += 1
+        sent = self._sent_seq
         try:
             reply = await self.net.call(
                 self.id, peer, "Raft/AppendEntries", request, self.timing.rpc_timeout
@@ -358,7 +437,7 @@ class RaftNode:
             return False
         if self.role != "leader" or self.term != term:
             return False
-        self.heard[peer] = max(self.heard.get(peer, 0.0), sent)
+        self.heard[peer] = max(self.heard.get(peer, 0), sent)
         if reply.success:
             self.match_index[peer] = max(self.match_index.get(peer, 0), reply.match_index)
             self.next_index[peer] = self.match_index[peer] + 1
@@ -501,14 +580,14 @@ class RaftNode:
         """
         if self.role != "leader" or not self.leader_ready:
             raise NotLeader(self.leader_id)
-        term, index, start = self.term, self.commit_index, self._now()
-        deadline = start + (timeout or self.timing.rpc_timeout * 2)
+        term, index, start = self.term, self.commit_index, self._sent_seq
+        deadline = self._now() + (timeout or self.timing.rpc_timeout * 2)
         for event in self._kick.values():
             event.set()
         while True:
             if self.role != "leader" or self.term != term:
                 raise NotLeader(self.leader_id)
-            acks = 1 + sum(1 for peer in self.peers if self.heard.get(peer, -1.0) >= start)
+            acks = 1 + sum(1 for peer in self.peers if self.heard.get(peer, 0) > start)
             if acks >= self.majority():
                 break
             if self._now() >= deadline:

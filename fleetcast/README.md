@@ -176,9 +176,12 @@ Băng thông, Nhật ký. Trang tĩnh (ES module thuần, không CDN, không bư
 
 | Test | Kết quả |
 | --- | --- |
-| `python -m pytest -q tests/` (toàn bộ 92 test, sau khi sửa theo bản soát lỗi thiết kế) | 92 đạt. Lần chạy trước đó: 90 đạt, 2 lỗi thời gian khi máy bận (`test_raft.py::test_partitioned_leader_cannot_confirm_reads_or_commit` và `test_skip_approval_bug_is_needed_to_leak_a_trial`); chạy riêng 3 lần đều đạt, test thứ hai đã được sửa cho khỏi đua |
+| `python -m pytest -q tests/` (toàn bộ 103 test) | 103 đạt (sau pre-vote, sửa ReadIndex và nạp lại app khi khởi động lại; trước đó 100 đạt sau relay) |
 
-Chưa chạy lại ở lần này: Docker. Claude API thật chỉ chạy trong E9 và một lần tải ảnh qua dashboard
+Docker: đủ 20 container (19 FleetCast + llama.cpp) chạy trên Docker Desktop 2 CPU / 3,8 GB, kịch bản
+`scripts/demo_live.py flow` (bản tốt, bản lỗi bị thu hồi, đổi giá có cô lập leader Raft, khách hỏi
+suốt lượt), bộ kiểm tra trên log của cả 20 container: I1–I8 đạt, I4 kiểm 12 máy sau `stop`. Số đo
+và năm lỗi tìm ra khi chạy: [`docs/demo-live.md` mục 5](docs/demo-live.md). Claude API thật chỉ chạy trong E9 và một lần tải ảnh qua dashboard
 (xem [Giám khảo](#giám-khảo) và [Ba loại gói ngoài mô hình](#ba-loại-gói-ngoài-mô-hình)).
 
 ## Chạy gRPC thật trên một máy

@@ -69,6 +69,13 @@ class OriginClient:
                     if reply.leader_hint not in tried:
                         queue.insert(0, reply.leader_hint)
                     continue
+                if isinstance(reply, pb.SubmitReply) and not reply.ok and not reply.error:
+                    # "not the leader, and no leader known yet": an election is running. That is
+                    # not a refusal of the command; wait for the round and ask again.
+                    last = RemoteError("NOT_LEADER", f"{node}: no leader known yet")
+                    if self.leader_hint == node:
+                        self.leader_hint = None
+                    continue
                 self.leader_hint = node
                 return reply
             await asyncio.sleep(self.timing.raft_election_min * (1 + attempt * 0.5))

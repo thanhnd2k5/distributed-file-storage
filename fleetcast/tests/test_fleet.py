@@ -410,3 +410,25 @@ def test_a_real_api_judge_gets_its_own_time_limit(run):
         await cluster.stop()
 
     run(scenario(), timeout=90)
+
+
+def test_a_restarted_app_host_loads_the_current_version_again(run):
+    """Found on Docker: a restarted app host had v_current on disk and skipped the switch, so its
+    fresh app process stayed empty and the gateways answered NO_READY_MACHINE until the next
+    release. It must load the current version again and serve at once."""
+
+    async def scenario():
+        cluster = await SimCluster(small_spec()).start()
+        await release_v1(cluster)
+        await cluster.kill("B4")
+        await cluster.restart("B4")
+        b4 = cluster.peers["B4"]
+        await cluster.wait_for(lambda: 1 in b4.app.loaded(), 10, "B4 reloads v1 after restart")
+        assert any(e["ev"] == "app_load" and e["node"] == "B4" and e.get("role") == "restart"
+                   for e in cluster.events())
+        from fleetcast.scenarios import finish
+
+        report = await finish(cluster, settle=0.2)
+        assert report.ok(), report.text()
+
+    run(scenario(), timeout=90)
