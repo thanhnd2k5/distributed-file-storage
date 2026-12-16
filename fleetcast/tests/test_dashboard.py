@@ -462,12 +462,12 @@ def test_sim_operator_console_demo_releases_and_customer_chat(monkeypatch):
         # the customer chat: a real client of the gateways, with its own session cookie
         reply = client.post("/api/chat", json={"question": "Gói Pro giá bao nhiêu một tháng?",
                                                "session": "khach-1"}).json()
-        assert reply["version"] == 1 and "245.000" in reply["answer"], reply
+        assert reply["version"] == 1 and "200.000" in reply["answer"], reply
         assert reply["gateway"] in ("gw-1", "gw-2") and reply["raft_index"] > 0 and reply["ms"] >= 0
         assert client.post("/api/chat", json={"question": "", "session": "x"}).status_code == 400
         chat = wait_frame(client, lambda f: f["chatbot"]["version"] == 1, 10, "the chat card")["chatbot"]
         assert chat["name"] == "Mây Ngàn" and chat["fictional"]
-        assert {p["id"]: p["price"] for p in chat["plans"]} == {"basic": 165000, "pro": 245000,
+        assert {p["id"]: p["price"] for p in chat["plans"]} == {"basic": 165000, "pro": 200000,
                                                                  "team": 590000}
 
         # a price change: one small file, the next version, the new price in the chat

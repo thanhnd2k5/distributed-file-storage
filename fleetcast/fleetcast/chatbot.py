@@ -49,7 +49,7 @@ PLAN_INFO = {
     "pro": {"name": "Pro", "speed_mbps": 300, "for": "gia đình đông người, làm việc tại nhà"},
     "team": {"name": "Team", "speed_mbps": 1000, "for": "văn phòng"},
 }
-START_PRICES = {"basic": 165_000, "pro": 245_000, "team": 590_000}
+START_PRICES = {"basic": 165_000, "pro": 200_000, "team": 590_000}
 STYLES = [
     {"id": "gon", "title": "Ngắn gọn",
      "text": "Phong cách: trả lời thẳng vào ý, lịch sự."},
