@@ -16,6 +16,8 @@
  *             the server reports in progress (frame.transfers) moves with the real transfer, every
  *             machine shows a ring of the chunks it holds; the machine × chunk matrix is a collapsible card in
  *             card (js/views/live/chunks.js) in the diagram's free slot while chunks move
+ *   narration one line above the diagram naming the chunk hop worth watching (a relay hop first, then one from
+ *             the origins, then one inside a room), with its bytes so far and how many others move or wait
  *   relay     "Relay liên phòng: bật" in the legend once a chunk goes from one room to another
  *   judge     a compact card in the free slot under "Kiểm định" (validation.js createVerdictCard): one dot per
  *             question, the current question and answer, the verdict; "Xem từng câu" opens the full exchange
@@ -65,6 +67,20 @@ injectCSS("system", `
   .v-system .sy-main > .sy-dock { max-height: none; overflow: visible; }
 }
 .v-system .sy-legend { padding: 0 2px; }
+/* one line above the diagram: the chunk hop worth watching right now, in words (its height never changes, so the
+   diagram is not laid out again when it fills or empties) */
+.v-system .sy-narr {
+  flex: none; display: flex; align-items: center; gap: 8px; height: 24px; padding: 0 2px; min-width: 0;
+  font-size: 14px; line-height: 20px; color: var(--text); white-space: nowrap; overflow: hidden;
+}
+.v-system .sy-narr[data-empty] { visibility: hidden; }
+.v-system .sy-narr-k {
+  flex: none; display: inline-grid; place-items: center; min-width: 24px; height: 20px; padding: 0 5px; border-radius: 4px;
+  border: 2px solid var(--c); background: var(--panel); color: var(--c); font-size: 12px; font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.v-system .sy-narr-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.v-system .sy-narr-x { color: var(--text-3); }
 
 /* bottom strip */
 .v-system .sy-foot {
@@ -479,7 +495,9 @@ export function mount(container, ctx = {}) {
       el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng", onclick: () => openDrawer("") }, icon("x", 14))),
     drNow, drH2, drEmpty, drList, drVal);
   const main = el("div", { class: "sy-main" });
-  const diagram = createDiagram(main, { onNode: (id) => openDrawer(drawerId === id ? "" : id) });
+  const narr = el("div", { class: "sy-narr", "data-empty": "" });
+  const diagram = createDiagram(main, { onNode: (id) => openDrawer(drawerId === id ? "" : id), onNarrate: (n) => paintNarration(n) });
+  main.insertBefore(narr, diagram.root);
   main.append(drawer);
 
   /* ---- chunks: tiles on the diagram, the matrix in a small card */
@@ -832,6 +850,51 @@ export function mount(container, ctx = {}) {
       out.push(Object.assign({}, j, { src, kind }));
     }
     if (out.length) diagram.sendChunks(out, { onLand: (job) => chunkPanel.landed(job) });
+  }
+
+  /** "5,1/8 MB", "310/512 KB". */
+  function bytePair(done, total) {
+    const mb = total >= 1048576;
+    const u = mb ? 1048576 : 1024;
+    const n = (b) => String(Math.round((b / u) * (mb ? 10 : 1)) / (mb ? 10 : 1)).replace(".", ",");
+    return `${n(done)}/${n(total)} ${mb ? "MB" : "KB"}`;
+  }
+
+  /** The narration line: the hop the diagram names, in plain words. */
+  function paintNarration(n) {
+    const f = live;
+    if (!n || !f) {
+      narr.setAttribute("data-empty", "");
+      narr.replaceChildren();
+      narr.removeAttribute("title");
+      return;
+    }
+    const groups = Object.fromEntries((f.peers || []).map((p) => [p.id, p.group]));
+    const leaders = new Set(((f.raft && f.raft.rooms) || []).map((r) => r.leader));
+    const extra = [n.others ? `${n.others} khối khác đang chuyển` : "", n.waiting ? `${n.waiting} khối chờ gửi` : ""].filter(Boolean);
+    let text = "";
+    if (!n.kind) text = `${n.waiting} khối đang chờ gửi.`;
+    else {
+      const k = n.idx === null || n.idx === undefined ? "Một khối" : `Khối ${n.idx}`;
+      const gs = groups[n.src] || "", gd = groups[n.dst] || "";
+      const mb = n.bytes ? `, ${bytePair(n.done || 0, n.bytes)}` : "";
+      if (n.kind === "cross") {
+        const how = leaders.has(n.src) && leaders.has(n.dst) ? "relay giữa hai trưởng phòng" : "relay giữa hai phòng";
+        text = `${k} đang đi từ ${n.src} (phòng ${gs}) sang ${n.dst} (phòng ${gd}): ${how}${mb}.`;
+      } else if (n.kind === "origin") {
+        text = `${k} đang đi từ kho gốc (${n.src}) xuống ${n.dst}${leaders.has(n.dst) ? `, trưởng phòng ${gd}` : gd ? ` ở phòng ${gd}` : ""}${mb}.`;
+      } else if (n.kind === "upload") {
+        text = `${k} đang được tải lên kho gốc (${n.dst})${mb}.`;
+      } else {
+        text = `${k} đang đi từ ${leaders.has(n.src) ? `trưởng phòng ${n.src}` : n.src} sang ${n.dst}, trong phòng ${gs || gd}${mb}.`;
+      }
+    }
+    const tail = extra.length && n.kind ? ` Cùng lúc: ${extra.join(", ")}.` : "";
+    narr.removeAttribute("data-empty");
+    narr.setAttribute("title", text + tail);
+    const chip = n.kind && n.idx !== null && n.idx !== undefined
+      ? el("span", { class: "sy-narr-k", style: { "--c": CHUNK_KIND[n.kind] || CHUNK_KIND.peer } }, String(n.idx)) : null;
+    narr.replaceChildren(...[chip, el("span", { class: "sy-narr-t" }, text, tail ? el("span", { class: "sy-narr-x" }, tail) : null)].filter(Boolean));
   }
 
   /** Per machine: counts of chunks by where they came from, for the release shown (the drawer's summary). */

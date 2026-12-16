@@ -18,6 +18,11 @@
  *                                easing to a stop near the end until its flow arrives; a hop that disappears with no
  *                                flow fades out
  *     setRelay(on)               show the relay arcs between the room leaders (cross-room hops always use them)
+ *     opts.onNarrate(n)          the hop worth naming right now (relay first, then kho gốc, then inside a room),
+ *                                n = { idx, src, dst, kind, done, bytes, others, waiting } or null when nothing
+ *                                moves; called when it changes. Only that hop carries a byte counter; lesser hops
+ *                                moving at the same time are dimmed; hops waiting at a sender show as one
+ *                                "+n chờ" badge on it
  *     dock(node, onDock(bool))   keep node in the free slot of the right column (under "Kiểm định"); onDock(false)
  *                                when the layout has no such slot (narrow): the caller places it elsewhere
  *     wouldDock(extraH)          whether the slot would exist with the canvas extraH px taller
@@ -51,7 +56,7 @@ injectCSS("diagram", `
 .dg {
   position: relative; flex: 1 1 0; min-height: 0; overflow-x: hidden; overflow-y: auto;
 }
-.dg-canvas { position: relative; width: 100%; }
+.dg-canvas { position: relative; width: 100%; margin: 0 auto; }
 .dg-svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 .dg-svg--edges { z-index: 1; }
 .dg-svg--dots { z-index: 4; }
@@ -174,14 +179,23 @@ injectCSS("diagram", `
 .dg-ct.is-cross text { font-size: 12px; }
 .dg-ctrail { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; opacity: 0.55; transition: opacity 900ms var(--ease, ease); }
 .dg-ctrail.is-cross { stroke-width: 3.5; opacity: 0.8; }
+/* while a more important hop moves (the one the narration names), the others step back */
+.dg-ctrail.is-dim { opacity: 0.18; }
 .dg-ctrail.is-out { opacity: 0; }
 /* a hop waiting in the sender's queue: dashed chip at the sender, its route dotted */
 .dg-ct { transition: opacity 500ms var(--ease, ease); }
 .dg-ct.is-q rect { stroke-dasharray: 3 2; }
 .dg-ct.is-q { opacity: 0.85; }
+.dg-ct.is-dim { opacity: 0.4; }
 .dg-ct.is-out { opacity: 0; }
 .dg-cguide { fill: none; stroke-width: 1.5; stroke-dasharray: 1 5; stroke-linecap: round; opacity: 0.55; transition: opacity 500ms var(--ease, ease); }
 .dg-cguide.is-out { opacity: 0; }
+/* hops waiting at a sender: one small dashed badge by the sender's tile ("+3 chờ") */
+.dg-qb rect { fill: var(--panel); stroke: var(--text-3); stroke-width: 1.2; stroke-dasharray: 3 2; }
+.dg-qb text {
+  font-size: 11px; font-weight: 600; fill: var(--text-2); text-anchor: middle; dominant-baseline: central;
+  font-variant-numeric: tabular-nums;
+}
 .dg-ct .dg-ct-note {
   font-size: 11px; font-weight: 600; fill: var(--text); dominant-baseline: alphabetic;
   paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round;
@@ -297,12 +311,16 @@ function overlap(a, b) {
   return w > 0 && h > 0 ? w * h : 0;
 }
 
+/** Label sizes for a tile size. Tiles never go past MAX_T, so labels stay at 12–13 px on any screen. */
 function fonts(T) {
-  if (T >= 56) return { name: 16, st: 15, nl: 22, sl: 20, gh: 34, grp: 15 };
-  if (T >= 48) return { name: 15, st: 14, nl: 21, sl: 19, gh: 32, grp: 14 };
-  if (T >= 40) return { name: 14, st: 13, nl: 20, sl: 18, gh: 30, grp: 13 };
+  if (T >= 40) return { name: 13, st: 12, nl: 18, sl: 16, gh: 30, grp: 13 };
   return { name: 13, st: 12, nl: 18, sl: 16, gh: 28, grp: 12 };
 }
+
+/** The largest tile: a wide or fullscreen window gets whitespace around the diagram, never bigger glyphs. */
+const MAX_T = 40;
+/** How much wider and taller than it needs the diagram may grow (slightly rounder rings, wider gaps). */
+const SPARE_W = 260, SPARE_H = 90;
 
 /* --------------------------------------------------------------- layout */
 
@@ -484,7 +502,7 @@ function wideLayout(topo, W, H) {
   if (!nR) return null;
   const nO = Math.max(1, G.origins.length), nG = G.gate.length, nW = Math.max(1, G.gateways.length);
   const maxM = Math.max(1, ...G.rooms.map((r) => r.machines.length));
-  for (const T of [56, 52, 48, 44, 40, 36, 32, 28]) {
+  for (const T of [40, 36, 32, 28].filter((t) => t <= MAX_T)) {
     const f = fonts(T);
     const GH = f.gh;
     const cw = widths(T, f);
@@ -502,6 +520,9 @@ function wideLayout(topo, W, H) {
     const rightMin = Math.max(gW, wW + 28 + custW, 240);
     const needW = 6 + leftW0 + 48 + rightMin + 6;
     if (needW > W || needH > H) continue;
+    // a natural size: the room past it is whitespace around the centred diagram (relayout)
+    W = Math.min(W, needW + SPARE_W);
+    H = Math.min(H, needH + SPARE_H);
     // spare room: rounder rings and a taller relay zone, wider gaps between rooms; the rest widens the slot
     const spareH = H - needH;
     const dR = Math.max(0, Math.min(14, spareH * 0.25, (W - needW) / (2 * nR)));
@@ -512,7 +533,7 @@ function wideLayout(topo, W, H) {
     const zone = zone0 + Math.max(0, Math.min(18, (spareH - (room.h - room0.h)) * 0.3));
     const y0 = Math.max(0, Math.min(18, (H - (r1H + zone + room.h + bot)) / 2));
 
-    const L = { T, f, wide: true, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, height: H };
+    const L = { T, f, wide: true, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, width: W, height: H };
     const E = (a, b, pts, pa, pb, kind, opts = {}) => L.edges.push(Object.assign({ a, b, pts, pa, pb, kind }, opts));
     const x0 = 6;
     const pubId = topo.publisher || "publisher";
@@ -586,7 +607,7 @@ function narrowLayout(topo, W) {
   const maxM = Math.max(1, ...G.rooms.map((r) => r.machines.length));
   const X0 = 14, X1 = W - 14, xL = 6, xR = W - 6;
   // the largest tiles whose rooms fit side by side; at the end, machine labels may spill past their cell
-  let T = W >= 820 ? 40 : W >= 600 ? 32 : 28;
+  let T = W >= 820 ? MAX_T : W >= 600 ? 32 : 28;
   let f, cw, R, room;
   const sizes = [];
   for (let t = T; t >= 24; t -= 4) sizes.push([t, false]);
@@ -601,7 +622,7 @@ function narrowLayout(topo, W) {
     if (nR * room.w + (nR - 1) * 8 <= X1 - X0) break;
   }
   const GH = f.gh;
-  const L = { T, f, wide: false, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, height: 0 };
+  const L = { T, f, wide: false, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, width: W, height: 0 };
   const E = (a, b, pts, pa, pb, kind, opts = {}) => L.edges.push(Object.assign({ a, b, pts, pa, pb, kind }, opts));
   const pubId = topo.publisher || "publisher";
   const pubW = T + LG + cw.P;
@@ -795,9 +816,11 @@ export function createDiagram(host, opts = {}) {
     root.style.setProperty("--dg-fs-grp", `${L.f.grp}px`);
     root.classList.toggle("is-narrow", !L.wide);
     const height = L.wide ? Math.min(H, L.height) : L.height;
-    canvas.style.height = `${height}px`;
+    const width = Math.min(W, L.width || W);
+    // the diagram keeps its natural size, centred; nearer the top than the middle, so it stays close to the line above it
+    Object.assign(canvas.style, { height: `${height}px`, width: `${width}px`, marginTop: L.wide ? `${Math.max(0, Math.floor((H - height) * 0.3))}px` : "" });
     for (const s of [edgeSvg, dotSvg, tileSvg]) {
-      s.setAttribute("width", String(W));
+      s.setAttribute("width", String(width));
       s.setAttribute("height", String(height));
     }
     for (const [gid, g] of groupEls) {
@@ -1014,7 +1037,7 @@ export function createDiagram(host, opts = {}) {
         let score = Math.abs(dy) / h * 0.08;
         for (const r of rects) score += (overlap(box, r) / (w * h)) * 2;
         for (const q of live) score += (overlap(box, q) / (w * h)) * 3;
-        if (box.x < 0 || box.x + w > (L ? root.clientWidth : 9999)) score += 1;
+        if (box.x < 0 || box.x + w > (L ? L.width || root.clientWidth : 9999)) score += 1;
         if (!best || score < best.score - 0.02) best = { score, x: pt.x, y: pt.y + dy, box };
         if (score === 0) break;
       }
@@ -1244,6 +1267,9 @@ export function createDiagram(host, opts = {}) {
   let landCb = null;
   let relayOn = false;
   let hotKey = "";
+  const badges = new Map(); // sender → its "+n chờ" badge
+  let focus = null;         // the tile the narration names
+  let narrKey = "";
 
   const inKey = (node, idx) => `${node}:${idx}`;
   function addInbound(job) {
@@ -1307,6 +1333,9 @@ export function createDiagram(host, opts = {}) {
     setHot("");
     trailG.replaceChildren();
     tileSvg.replaceChildren();
+    badges.clear();
+    focus = null;
+    narrate(null);
     if (craf) cancelAnimationFrame(craf);
     craf = 0;
   }
@@ -1355,6 +1384,9 @@ export function createDiagram(host, opts = {}) {
     if (prefersReducedMotion() || document.hidden || !L) {
       // nothing travels: the matrix fills when the chunk is stored
       for (const r of [...live.values()]) { endLive(r); if (r.state === "land") landChunk(r.landJob); else dropInbound(r.job); }
+      paintBadges(new Map());
+      focus = null;
+      narrate(null);
       return;
     }
     const seen = new Set();
@@ -1409,15 +1441,18 @@ export function createDiagram(host, opts = {}) {
     r.note.textContent = text;
   }
 
+  /** Move the followed tiles; → { moving: [{ o, job, at }], waiting: Map(sender → n) }. */
   function tickLive(now) {
     const tNow = clock.t + (now - clock.at) / 1000;
-    const stacks = new Map();  // queued tiles at the same spot stack up
+    const moving = [];
+    const waiting = new Map();
     for (const r of [...live.values()]) {
       if (r.state === "land") {
         const k = Math.min(1, (now - r.l0) / LAND_MS);
         placeLive(r, r.from + (1 - r.from) * (1 - Math.pow(1 - k, 3)));
         setNote(r, "");
         if (k >= 1) { endLive(r); landChunk(r.landJob); }
+        else moving.push({ o: r, job: r.job, at: r.movedAt || now });
         continue;
       }
       if (tNow - r.t1 > STALE_S) {
@@ -1434,24 +1469,104 @@ export function createDiagram(host, opts = {}) {
         continue;
       }
       if (tNow < r.t0) {
-        const p0 = r.trail.getPointAtLength(0);
-        const sk = `${Math.round(p0.x)}:${Math.round(p0.y)}`;
-        const i = stacks.get(sk) || 0;
-        stacks.set(sk, i + 1);
+        // waiting at the sender: counted on the sender's badge, the tile itself stays off the diagram
         r.tile.classList.add("is-q");
-        r.tile.style.display = i < 4 ? "" : "none";
-        r.tile.setAttribute("transform", `translate(${(p0.x + i * 4).toFixed(1)} ${(p0.y - i * 4).toFixed(1)})`);
+        r.tile.style.display = "none";
+        if (r.guide) r.guide.style.display = "none";
+        waiting.set(r.job.src, (waiting.get(r.job.src) || 0) + 1);
         setNote(r, "");
         continue;
       }
       r.tile.classList.remove("is-q");
       r.tile.style.display = "";
+      if (r.guide) r.guide.style.display = "";
+      if (!r.movedAt) r.movedAt = now;
       const p = (tNow - r.t0) / Math.max(0.05, r.t1 - r.t0);
       // past the estimate and still not stored: creep towards the end, never reach it
       const s = p <= 0.92 ? p : 0.92 + 0.06 * (1 - 1 / (1 + 3 * (p - 0.92)));
       placeLive(r, Math.max(r.shown, Math.max(0, s)));
-      setNote(r, r.slow && r.bytes ? `${sizeWord(r.bytes * Math.min(1, r.shown))}/${sizeWord(r.bytes)}` : "");
+      moving.push({ o: r, job: r.job, at: r.movedAt });
     }
+    return { moving, waiting };
+  }
+
+  /* ---- the hop worth naming: a relay hop first, then one from the origins, then one inside a room; the
+   *      named hop stays named until it lands unless a more important one starts */
+  const PRIO = { cross: 3, origin: 2, upload: 2, peer: 1 };
+  const prio = (m) => PRIO[m.job.kind] || 1;
+
+  function pickFocus(moving) {
+    let best = null;
+    for (const m of moving) if (!best || prio(m) > prio(best) || (prio(m) === prio(best) && m.at < best.at)) best = m;
+    const cur = focus ? moving.find((m) => m.o === focus) : null;
+    return cur && (!best || prio(cur) >= prio(best)) ? cur : best;
+  }
+
+  function narrate(n) {
+    const key = n ? JSON.stringify(n) : "";
+    if (key === narrKey) return;
+    narrKey = key;
+    if (opts.onNarrate) { try { opts.onNarrate(n); } catch (err) { console.error(err); } }
+  }
+
+  /** One small "+n chờ" badge per sender with hops waiting, next to its tile. */
+  function paintBadges(waiting) {
+    for (const [src, b] of badges) if (!waiting.has(src)) { b.remove(); badges.delete(src); }
+    for (const [src, n] of waiting) {
+      const nb = L && L.nodes[src];
+      if (!nb) continue;
+      let b = badges.get(src);
+      if (!b) {
+        b = SVG("g", { class: "dg-qb" }, SVG("rect", { rx: 8 }), SVG("text"));
+        tileSvg.append(b);
+        badges.set(src, b);
+      }
+      if (b._n === n) continue;
+      b._n = n;
+      const text = `+${n} chờ`;
+      const w = Math.round(text.length * 6.3 + 12), h = 16;
+      // label beside the tile (room leaders, origins): under the label, clear of the room's name; label under
+      // the tile: on the tile's lower-left corner, clear of the label
+      const side = nb.lab === "r";
+      const x = side ? nb.cx + L.T / 2 + LG - 3 : nb.cx - L.T / 2 + 10 - w;
+      const y = side ? nb.cy + L.T / 2 + 6 - h / 2 : nb.cy + L.T / 2 - 4 - h / 2;
+      b.setAttribute("transform", `translate(${x.toFixed(1)} ${y.toFixed(1)})`);
+      const [rect, label] = b.children;
+      for (const [k, v] of Object.entries({ x: 0, y: 0, width: w, height: h })) rect.setAttribute(k, String(v));
+      label.setAttribute("x", String(w / 2));
+      label.setAttribute("y", String(h / 2 + 0.5));
+      label.textContent = text;
+    }
+  }
+
+  function paintFocus(moving, waiting) {
+    const fm = pickFocus(moving);
+    focus = fm ? fm.o : null;
+    const top = fm ? prio(fm) : 0;
+    for (const m of moving) {
+      const dim = !!fm && prio(m) < top;
+      m.o.tile.classList.toggle("is-dim", dim);
+      m.o.trail.classList.toggle("is-dim", dim);
+      if (m.o.guide) m.o.guide.style.display = m.o === focus || !dim ? "" : "none";
+    }
+    // the byte counter: on the named hop only, so counters never pile up
+    let done = null, bytes = null;
+    for (const r of live.values()) {
+      if (r === focus && r.state === "run" && r.slow && r.bytes) {
+        done = r.bytes * Math.min(1, r.shown);
+        bytes = r.bytes;
+        setNote(r, `${sizeWord(done)}/${sizeWord(bytes)}`);
+      } else setNote(r, "");
+    }
+    let nWait = 0;
+    for (const n of waiting.values()) nWait += n;
+    if (!fm) { narrate(nWait ? { waiting: nWait } : null); return; }
+    const j = fm.job;
+    // the counter moves in steps (1/32 of the chunk, at least 1 KB) so the line does not churn every frame
+    const q = bytes ? Math.max(1024, bytes / 32) : 1;
+    const step = (b) => (b === null ? null : Math.round(b / q) * q);
+    narrate({ idx: j.idx ?? null, src: j.src, dst: j.dst, kind: CHUNK_COLOR[j.kind] ? j.kind : "peer",
+      done: step(done), bytes, others: moving.length - 1, waiting: nWait });
   }
 
   function setHot(k) {
@@ -1506,7 +1621,10 @@ export function createDiagram(host, opts = {}) {
         landChunk(f.job);
       }
     }
-    tickLive(now);
+    const { moving, waiting } = tickLive(now);
+    for (const f of cfly) moving.push({ o: f, job: f.job, at: f.t0 });
+    paintBadges(waiting);
+    paintFocus(moving, waiting);
     // the relay arcs a chunk is crossing right now glow
     const hot = new Set();
     for (const f of cfly) if (f.rk) hot.add(f.rk);
