@@ -13,7 +13,7 @@ from fleetcast.checker import Report, check
 from fleetcast.cluster import SimCluster, ask_many
 from fleetcast.config import BUG_NAMES, MIB, Bugs, demo_spec
 from fleetcast.judge import Judge, ScriptedJudge
-from fleetcast.net.base import pb
+from fleetcast.net.base import RemoteError, pb
 
 WEIGHTS = 1 * MIB
 CHUNK = 64 * 1024
@@ -39,7 +39,13 @@ async def traffic_until(cluster: SimCluster, done, timeout: float = 20.0) -> int
 async def release_v1(cluster: SimCluster) -> None:
     await cluster.wait_leader()
     await cluster.wait_groups()
-    await cluster.publish(cluster.demo_package(1, WEIGHTS), approve=True, notes="first release")
+    try:
+        await cluster.publish(cluster.demo_package(1, WEIGHTS), approve=True, notes="first release")
+    except RemoteError as exc:
+        # With the planted skip_approval bug the leader may open the barrier while v1 is
+        # still in trial, so the operator's approval arrives too late. Only that case.
+        if "skip_approval" not in cluster.bugs or "is committing" not in str(exc):
+            raise
     await cluster.wait_active(1)
     await cluster.wait_gateways(1)
 
@@ -150,12 +156,42 @@ async def trigger_skip_approval(bugs: Bugs) -> Report:
     return await finish(cluster, settle=0.3)
 
 
+async def trigger_stale_gateway(bugs: Bugs) -> Report:
+    """A gateway is cut off from every origin node while v2's barrier is open.
+
+    With the bug (the old "degraded mode") it keeps answering from its last view, so
+    requests that reach it after v2 was committed still get v1. Without it, its lease
+    runs out, it cannot read again, and it refuses instead.
+    """
+    from fleetcast.demo_data import QUESTIONS
+    from fleetcast.net.base import NetError, RemoteError
+
+    cluster = await SimCluster(small_spec(), bugs=bugs).start()
+    await release_v1(cluster)
+    cut = sorted(cluster.gateways)[0]
+    await cluster.publish(cluster.demo_package(2, WEIGHTS), notes="v2")
+    await traffic_until(cluster, lambda: cluster.state().open_tx() is not None
+                        or cluster.state().current == 2)
+    for origin in cluster.spec.origin_ids():
+        cluster.net.block(cut, origin)
+    await traffic_until(cluster, lambda: all(p.active == 2 for p in cluster.peers.values()))
+    for i in range(20):  # new sessions: no cookie that would make the gateway refuse anyway
+        try:
+            await cluster.ask(QUESTIONS[i % len(QUESTIONS)]["q"], gateway=cut, session=f"cut{i}")
+        except (NetError, RemoteError):
+            pass
+        await asyncio.sleep(0.02)
+    cluster.net.unblock_node(cut)
+    return await finish(cluster)
+
+
 TRIGGERS = {
     "no_term_check": (trigger_no_term_check, "I6"),
     "no_rehash": (trigger_no_rehash, "I2"),
     "allow_downgrade": (trigger_allow_downgrade, "I1"),
     "ignore_death_cert": (trigger_ignore_death_cert, "I3"),
     "skip_approval": (trigger_skip_approval, "I5"),
+    "stale_gateway": (trigger_stale_gateway, "I7"),
 }
 assert set(TRIGGERS) == set(BUG_NAMES)
 

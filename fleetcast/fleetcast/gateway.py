@@ -12,6 +12,14 @@ Design review issue 3 ("one commit point, no mixed versions"):
   behind, so two gateways never show one session an older version.
 * "Mixed" is defined per session: the version a session sees goes backwards.
   The checker tests exactly that on the ``user_reply`` events.
+* Read lease (design review A1, DS4 §7.4.3): a confirmed read comes with a lease,
+  counted from when the read was sent. Inside it the gateway answers from its view;
+  outside it, a request waits for a confirmed read sent after the request arrived.
+  The Raft leader commits a new current version only after every lease it granted
+  has run out, so a request that reaches the gateway after the commit is answered
+  with the new version (checker I7). There is no degraded mode: a gateway that
+  cannot reach the Raft majority refuses (``ORIGIN_UNREACHABLE``) instead of
+  answering from an old view; FleetCast picks consistency over availability here.
 
 While a trial exists, a share of requests is copied to the trial room
 ("shadow"). Those answers never reach users and are only counted by the
@@ -24,16 +32,17 @@ import asyncio
 import random
 import uuid
 
-from fleetcast.config import ClusterSpec
+from fleetcast.config import Bugs, ClusterSpec
 from fleetcast.eventlog import EventLog, LogSink
 from fleetcast.net.base import AppError, NetError, Network, RemoteError, control_handlers, pb
 from fleetcast.origin_client import OriginClient, OriginUnavailable
 from fleetcast.state import parse_summary
+from fleetcast.util import now_ms
 
 
 class Gateway:
     def __init__(self, spec: ClusterSpec, node_id: str, net: Network, sink: LogSink,
-                 seed: int | None = None):
+                 seed: int | None = None, bugs: Bugs = Bugs()):
         self.spec = spec
         self.id = node_id
         self.net = net
@@ -56,6 +65,10 @@ class Gateway:
         self.delivered = 0
         self.mirrored = 0
         self._refreshing: asyncio.Future | None = None
+        self._refresh_sent = 0.0
+        self.bugs = bugs
+        self.lease_until = 0.0  # loop time until which the view may be used without a read
+        self.fresh_sent = -1.0  # loop time when the newest successful confirmed read was sent
 
     def handlers(self):
         return {"Gateway/Ask": self.rpc_ask, **control_handlers(self.net, self.id, self.log)}
@@ -75,14 +88,33 @@ class Gateway:
             task.cancel()
         await self.net.unserve(self.id)
 
-    async def refresh(self) -> bool:
-        """One confirmed read; concurrent callers share it. True if the view moved on."""
-        if self._refreshing is not None and not self._refreshing.done():
-            return await asyncio.shield(self._refreshing)
-        self._refreshing = asyncio.ensure_future(self._refresh())
-        return await asyncio.shield(self._refreshing)
+    def _now(self) -> float:
+        return asyncio.get_running_loop().time()
 
-    async def _refresh(self) -> bool:
+    async def refresh(self, after: float | None = None) -> bool:
+        """One confirmed read; concurrent callers share it. True if the view moved on.
+
+        ``after``: share only a read sent at or after this loop time (a request that
+        arrived at ``after`` must not be answered from a read that started before it).
+        """
+        while True:
+            running = self._refreshing is not None and not self._refreshing.done()
+            if running and (after is None or self._refresh_sent >= after):
+                return await asyncio.shield(self._refreshing)
+            if running:
+                await asyncio.shield(self._refreshing)  # too old for us: wait, then read again
+                continue
+            self._refresh_sent = self._now()
+            self._refreshing = asyncio.ensure_future(self._refresh(self._refresh_sent))
+            return await asyncio.shield(self._refreshing)
+
+    def usable(self, arrived: float) -> bool:
+        """May a request that arrived at ``arrived`` be answered from the current view?"""
+        if "stale_gateway" in self.bugs:
+            return self.view_index > 0  # planted bug: the old degraded mode
+        return self._now() < self.lease_until or self.fresh_sent >= arrived
+
+    async def _refresh(self, sent: float) -> bool:
         try:
             reply = await self.origin.get_state(confirmed=True)
         except (OriginUnavailable, RemoteError, NetError):
@@ -90,6 +122,8 @@ class Gateway:
         if reply.applied_index < self.view_index:
             self.log.emit("stale_view_refused", offered=reply.applied_index, known=self.view_index)
             return False  # never go back to an older view of Raft
+        self.fresh_sent = sent
+        self.lease_until = sent + reply.lease_ms / 1000.0 if reply.lease_ms else 0.0
         moved = reply.applied_index > self.view_index
         self.view_index = reply.applied_index
         view = parse_summary(reply.state_json)
@@ -141,6 +175,7 @@ class Gateway:
 
     async def rpc_ask(self, request: pb.AskRequest) -> pb.AskReply:
         request_id = request.request_id or uuid.uuid4().hex[:12]
+        arrived, arrived_ms = self._now(), round(now_ms(), 3)
         if request.min_index > self.view_index:
             # The client has seen a newer state through another gateway: catch up first,
             # but answer quickly either way (the client can try the other gateway).
@@ -152,6 +187,16 @@ class Gateway:
             self.log.emit("behind_session", request_id=request_id, min_index=request.min_index,
                           known=self.view_index)
             raise AppError("BEHIND_SESSION", f"gateway at {self.view_index} < {request.min_index}")
+        if not self.usable(arrived):
+            # Lease ran out (or a commit is being fenced): read again, sent after arrival.
+            try:
+                await asyncio.wait_for(self.refresh(after=arrived), self.timing.rpc_timeout * 2)
+            except asyncio.TimeoutError:
+                pass
+            if not self.usable(arrived):
+                self.log.emit("origin_unreachable", request_id=request_id)
+                raise AppError("ORIGIN_UNREACHABLE",
+                               "cannot confirm the current version with a Raft majority")
         version, pinned = self.current, self.view_index
         if not version or version in self.dead:
             raise AppError("NO_VERSION", "no current version yet")
@@ -173,7 +218,7 @@ class Gateway:
                 self.log.emit(
                     "user_reply", request_id=request_id, version=version, served_by=host,
                     group=request.group or "", raft_index=pinned, session=request.session,
-                    min_index=request.min_index,
+                    min_index=request.min_index, arrived=arrived_ms,
                 )
                 if self.trial and self.trial not in self.dead and not request.group \
                         and self.rng.random() < self.spec.mirror_fraction:

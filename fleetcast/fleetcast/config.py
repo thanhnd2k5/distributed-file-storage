@@ -31,6 +31,9 @@ class Timing:
     prepare_cap: float = 180.0
     decision_wait: float = 3.0  # prepared participant asks Raft after this long
     gateway_poll: float = 0.25
+    # Read lease of a gateway (design review A1). The Raft leader commits a new current
+    # version only after every lease it granted on the old view has run out.
+    gateway_lease: float = 1.0
     judge_timeout: float = 30.0
     leaderless_fallback: float = 4.0  # members may use the origin if leaderless this long
     tpc_retry_backoff: float = 2.0
@@ -57,6 +60,7 @@ FAST = Timing(
     prepare_cap=40.0,
     decision_wait=0.6,
     gateway_poll=0.05,
+    gateway_lease=0.2,
     judge_timeout=2.0,
     leaderless_fallback=1.5,
     tpc_retry_backoff=0.5,
@@ -74,6 +78,7 @@ BUG_NAMES = (
     "allow_downgrade",  # a machine may move to an older version without a certificate
     "ignore_death_cert",  # death certificates are dropped
     "skip_approval",  # the leader runs 2PC for the trial without an approval
+    "stale_gateway",  # a gateway keeps serving its last view without a lease (degraded mode)
 )
 
 

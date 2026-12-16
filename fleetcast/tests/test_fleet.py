@@ -285,7 +285,9 @@ def test_cancelled_fetches_free_their_slots(run):
 
 def test_session_cookie_stops_a_stale_gateway_from_going_back(run):
     """Two gateways: G2 cannot reach Raft after the commit. A session that saw v2 through
-    G1 asks G2: G2 refuses instead of answering with v1 (issue 3, "mixed" per session)."""
+    G1 asks G2: G2 refuses instead of answering with v1 (issue 3, "mixed" per session).
+    A new session is refused too: G2's lease ran out and it cannot confirm the current
+    version, so it does not answer from its old view (design review A1, no degraded mode)."""
 
     async def scenario():
         cluster = await SimCluster(small_spec()).start()
@@ -306,8 +308,11 @@ def test_session_cookie_stops_a_stale_gateway_from_going_back(run):
             raise AssertionError("a stale gateway answered a session that had seen v2")
         except RemoteError as exc:
             assert exc.code == "BEHIND_SESSION"
-        # a fresh session may still be served by G2's (older, committed) view: not "mixed"
-        assert (await cluster.ask("Giá gói Pro?", gateway=g2, session="bob")).version == 1
+        try:
+            await cluster.ask("Giá gói Pro?", gateway=g2, session="bob")
+            raise AssertionError("a gateway cut off from Raft answered from its old view")
+        except RemoteError as exc:
+            assert exc.code == "ORIGIN_UNREACHABLE"
         cluster.heal()
         await cluster.wait_gateways(2)
         assert (await cluster.ask("Giá gói Pro?", gateway=g2, session="alice")).version == 2

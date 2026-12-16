@@ -67,8 +67,12 @@ class FleetState:
         keep_versions: int = 3,
         bugs: Bugs = Bugs(),
         quarantine_after: int = 2,
+        fleet: dict[str, list[str]] | None = None,
     ):
         self.keys = keys if isinstance(keys, Keys) else Keys.single(keys)
+        # Configured machines per room (static config, the same on every node). With it,
+        # a barrier needs enough participants: see ``quorum_problem``.
+        self.fleet = {room: sorted(ids) for room, ids in (fleet or {}).items()}
         self.keep_versions = keep_versions
         self.bugs = bugs
         self.quarantine_after = max(1, quarantine_after)
@@ -123,6 +127,25 @@ class FleetState:
     def participants(self) -> list[str]:
         """Who must be ready before a commit: live and not quarantined."""
         return [m for m in self.live_members() if m not in self.quarantined]
+
+    def quorum_problem(self, participants: list[str]) -> str:
+        """Why these participants are too few for a barrier, or "" if they are enough.
+
+        A barrier over an empty or tiny list would "commit" a version almost nobody has
+        (a new leader cut off from the fleet sees every machine as gone). So it needs at
+        least 2/3 of the configured machines and at least one in every room.
+        """
+        if not self.fleet:
+            return "" if participants else "no participants"
+        chosen = set(participants)
+        total = sum(len(ids) for ids in self.fleet.values())
+        need = -(-2 * total // 3)  # ceil(2/3 of the fleet)
+        if len(chosen) < need:
+            return f"{len(chosen)} participants, need at least {need} of {total}"
+        empty = sorted(room for room, ids in self.fleet.items() if not chosen & set(ids))
+        if empty:
+            return f"no participant in room {', '.join(empty)}"
+        return ""
 
     def retained_versions(self) -> set[int]:
         alive_history = [v for v in self.history if v not in self.deaths]
@@ -292,8 +315,9 @@ class FleetState:
         if self.open_tx() is not None:
             raise CommandRejected("another commit is open")
         participants = sorted(command["participants"])
-        if not participants:
-            raise CommandRejected("no participants")
+        problem = self.quorum_problem(participants)
+        if problem:
+            raise CommandRejected(problem)
         self._move(version, "committing", index)
         self.tpc[txid] = {
             "txid": txid,

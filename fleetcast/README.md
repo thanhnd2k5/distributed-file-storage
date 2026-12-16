@@ -31,11 +31,12 @@ Tài liệu:
   - khối đặt tên bằng SHA-256;
   - mỗi khối ghi lên ít nhất 2/3 node (W = 2), đọc 1 bản là đủ vì khối tự kiểm bằng hash;
   - leader định kỳ chép bù khối thiếu bản.
-- **Chỉ số Raft là đồng hồ chung.** Mọi quyết định toàn đội đều là một mục trong log Raft:
+- **Chỉ số Raft là số thứ tự chung do leader cấp** (không phải đồng hồ logic). Mọi quyết định
+  toàn đội đều là một mục trong log Raft:
   vòng đời phiên bản, phiếu duyệt, bản hiện hành, cờ thu hồi, danh sách máy sống, trưởng nhóm,
   máy bị cách ly. Máy, cổng và phiên người dùng chỉ đi tới trên trục này.
-- **Phòng máy và trưởng nhóm.** Raft chỉ định trưởng nhóm từ nhịp `Beat` của các máy; không có
-  bầu bully. Trưởng nhóm ưu tiên máy không chạy trợ lý.
+- **Phòng máy và trưởng nhóm.** Raft chỉ định trưởng nhóm từ nhịp `Beat` của các máy ("bầu nhờ
+  dịch vụ điều phối", DS4 §5.4.3); không có bầu bully. Trưởng nhóm ưu tiên máy không chạy trợ lý.
   - Chỉ trưởng nhóm lấy khối từ kho gốc, rồi đẩy mỗi khối cho đúng một máy khác theo vòng.
   - Trong phòng, các máy chia nhau khối: khối hiếm trước, hạn chờ mỗi khối, nguồn do bandit chọn.
 - **Số liệu đúng:**
@@ -46,7 +47,7 @@ Tài liệu:
   - So với P2P phẳng, FleetCast **không** thắng về byte từ kho hay thời gian xong khi đường giữa
     các phòng không bị giới hạn. Nó thắng ở **byte qua đường giữa các phòng**. E1 và E2 đo đúng
     số này và vẽ cận dưới của chính FleetCast.
-- **Một chỗ chốt: hàng rào sẵn sàng, quyết định ghi qua Raft.**
+- **Một chỗ chốt: đổi bản hai bước (mượn khung 2PC), quyết định ghi qua Raft.**
   1. Bản mới chạy thử ở phòng A; validator chấm nó.
   2. Phiếu duyệt có chữ ký được ghi vào Raft.
   3. Raft ghi `tpc_start` với danh sách máy tham gia.
@@ -56,9 +57,13 @@ Tài liệu:
   Rào theo tiến độ: máy còn tải thêm được khối thì leader chờ tiếp. Máy không trả lời hoặc
   đứng yên suốt `prepare_window` thì rào huỷ và thử lại, chỉ phạt máy đó. Máy bị phạt
   `quarantine_after` lần (mặc định 2) bị cách ly tới khi đuổi kịp, thay vì giữ cả đội lại.
+  Rào chỉ mở khi có ít nhất 2/3 số máy và ít nhất 1 máy mỗi phòng.
 - **Không lùi bản, không lẫn bản.**
   - Máy chỉ kích hoạt bản có chứng nhận của kho gốc, ở chỉ số Raft lớn hơn chỉ số đang chạy.
   - Cổng ghim mỗi yêu cầu vào `(bản, chỉ số Raft)` và chỉ đọc ở leader có xác nhận.
+  - Mỗi lần đọc kèm một **lease** ngắn; leader chỉ chốt bản mới khi mọi lease đã hết hạn. Yêu cầu
+    tới cổng sau lúc chốt luôn nhận bản mới (I7). Cổng mất liên lạc với kho thì báo bận
+    (`ORIGIN_UNREACHABLE`), không trả bản cũ.
   - Client mang cookie `min_index`.
   - Quay lui là phát một bản mới có cùng file.
 - **Cờ thu hồi.** Bản hỏng bị chặn bằng một mục Raft kèm chứng nhận của kho gốc. Máy không tải,
@@ -67,7 +72,11 @@ Tài liệu:
   - origin chứng nhận mục đã chốt;
   - người vận hành ký phát hành, duyệt tay và thu hồi;
   - validator ký kết luận chấm.
-- **Anti-entropy định kỳ ở mọi máy**, kích hoạt bởi chỉ số Raft trong nhịp `Beat`.
+- **Kéo định kỳ ở mọi máy, kết hợp leader đẩy thông báo**, kích hoạt bởi chỉ số Raft trong nhịp
+  `Beat` (code gọi là anti-entropy; khác anti-entropy của sách ở chỗ hỏi đích danh, không chọn
+  ngẫu nhiên).
+- **Mô hình đe dọa** và các giới hạn đã biết (chưa có mTLS, 3 node kho dùng chung khóa origin):
+  [`docs/contract.md` mục 10b](docs/contract.md).
 
 ## Cấu trúc
 
@@ -103,7 +112,7 @@ Tài liệu:
 | `fleetcast/runtime.py` | Dựng node thật (gRPC, đĩa), nạp khóa từng vai trò |
 | `fleetcast/cluster.py` | `SimCluster`: cả đội trong một tiến trình, nút gây lỗi |
 | `fleetcast/scenarios.py` | Kịch bản phát hành v1→v2→v3 và cách kích hoạt từng lỗi cài sẵn |
-| `fleetcast/checker.py` | Bộ kiểm tra bất biến I1–I6 trên log |
+| `fleetcast/checker.py` | Bộ kiểm tra bất biến I1–I8 trên log |
 | `fleetcast/experiments.py`, `charts.py` | Thí nghiệm E1–E9: CSV, biểu đồ SVG, `summary.md` |
 | `fleetcast/dashboard/` | Màn hình điều khiển FastAPI + WebSocket (`server.py`) và các cảnh demo (`scenes.py`) |
 | `tests/` | pytest: logic thuần, Raft, mạng giả lập, giám khảo, cả đội trên simulator, gRPC thật, bộ kiểm tra với 5 lỗi, dashboard |
@@ -162,7 +171,7 @@ Băng thông, Nhật ký. Trang tĩnh (ES module thuần, không CDN, không bư
 
 | Test | Kết quả |
 | --- | --- |
-| `python -m pytest -q tests/` (toàn bộ 90 test, sau khi thêm chế độ Giải thích) | 90 đạt |
+| `python -m pytest -q tests/` (toàn bộ 92 test, sau khi sửa theo bản soát lỗi thiết kế) | 92 đạt. Lần chạy trước đó: 90 đạt, 2 lỗi thời gian khi máy bận (`test_raft.py::test_partitioned_leader_cannot_confirm_reads_or_commit` và `test_skip_approval_bug_is_needed_to_leak_a_trial`); chạy riêng 3 lần đều đạt, test thứ hai đã được sửa cho khỏi đua |
 
 Chưa chạy lại ở lần này: Docker. Claude API thật chỉ chạy trong E9 và một lần tải ảnh qua dashboard
 (xem [Giám khảo](#giám-khảo) và [Ba loại gói ngoài mô hình](#ba-loại-gói-ngoài-mô-hình)).
@@ -292,7 +301,7 @@ Phần Docker **chưa được chạy thử** sau các thay đổi: Docker Deskt
 | `ask --spec S "câu hỏi" [--group A] [--gateway gw-2] [--min-index I]` | Hỏi trợ lý qua cổng; câu trả lời ghi phiên bản, máy trả lời và chỉ số Raft. `--min-index` là cookie phiên |
 | `status --spec S` | Leader Raft, bản hiện hành, vòng đời các bản, máy bị cách ly, và trạng thái từng máy |
 | `fault --spec S --target ID [--delay s] [--rate B] [--corrupt] [--judge-blocked 1\|-1] [--judge rules\|claude] [--block a,b] [--unblock]` | Gây lỗi trong tiến trình qua `Control/SetFault`. Mỗi lệnh đặt lại `delay` |
-| `check LOGDIR [--json] [--trial-group A] [--settle T]` | Bộ kiểm tra I1–I6; `--settle` là cửa sổ T giây của I4; mã thoát 1 nếu có vi phạm |
+| `check LOGDIR [--json] [--trial-group A] [--settle T]` | Bộ kiểm tra I1–I8; `--settle` là cửa sổ T giây của I4; mã thoát 1 nếu có vi phạm |
 | `judge-accuracy [--out DIR]` | E9: chấm 20 bản có nhãn bằng bộ luật offline |
 | `experiment [all\|E1,…] [--out runs] [--quick]` | Thí nghiệm E1–E9 trên simulator |
 | `dashboard [--mode sim\|live] [--host] [--port] [--spec S] [--logs L]` | Màn hình điều khiển |
@@ -451,15 +460,19 @@ Python 3.11), với `python -m fleetcast experiment all --out runs`. Bảng đ�
 | E1 · byte ra từ kho gốc (n = 12 / 24 / 48) | Tải thẳng gửi n bản. P2P phẳng gửi 5,6 / 10,5 / 20,2 bản. FleetCast luôn gửi 3 bản (1 bản mỗi phòng) và 0 byte khối giữa các phòng; P2P phẳng có 4,4 / 9,3 / 18,9 bản đi giữa phòng |
 | E2 · thời gian cả đội xong (30 máy, gói 8 MiB) | p50: tải thẳng 49,6 s, P2P phẳng 11,6 s, FleetCast 10,1 s. Khi mỗi phòng chỉ gửi ra 5 MiB/s: P2P phẳng 12,4 s, FleetCast 10,3 s |
 | E3 · v2 chỉ khác vài khối | Byte đo được bằng đúng byte tính trước ở mọi k (0 → 64 khối đổi) |
-| E4 · lỗi giữa lúc phát | 6 trường hợp (không lỗi; giết leader Raft; giết trưởng nhóm; cắt đôi nhóm; cô lập trưởng nhóm; chặn giám khảo 3 s) đều giữ đủ I1–I6. Phát xong sau 3,2–4,7 s, hồi phục sau 0,3–0,9 s |
+| E4 · lỗi giữa lúc phát | 6 trường hợp (không lỗi; giết leader Raft; giết trưởng nhóm; cắt đôi nhóm; cô lập trưởng nhóm; chặn giám khảo 3 s) đều giữ đủ I1–I6 (đo trước khi có I7, I8; chưa chạy lại). Phát xong sau 3,2–4,7 s, hồi phục sau 0,3–0,9 s |
 | E5 · đổi v1 → v2 qua cổng, giết leader giữa 2PC | 359 câu trả lời: 0 lùi bản, 0 câu v2 trước khi chốt. Leader mới (nhiệm kỳ 2) chốt giao dịch |
 | E6 · thu hồi v3 | Giám khảo đánh trượt v3 ở cổng bắt buộc. 0 câu trả lời v3 tới người dùng. Cờ thu hồi có sau 1,9 s. C2 tắt máy lúc đó, khi bật lại xoá 18 khối chỉ v3 dùng trong 0,03 s |
-| E7 · 5 lỗi cài sẵn | Cả 5 bị bộ kiểm tra bắt (I1, I2, I3, I5, I6). Khi tắt lỗi, cả 5 lần chạy đều sạch |
+| E7 · 5 lỗi cài sẵn | Cả 5 bị bộ kiểm tra bắt (I1, I2, I3, I5, I6). Khi tắt lỗi, cả 5 lần chạy đều sạch. Lỗi thứ 6, `stale_gateway` (I7), thêm sau: chỉ chạy trong `tests/test_checker.py`, chưa chạy lại E7 |
 | E8 · một máy bỗng chậm (12 máy) | Cả nhóm xong sau: ngẫu nhiên 20 s, ít tải nhất 13,5 s, trọng số cố định 13,4 s, bandit 13,1 s |
 | E9 · giám khảo trên 20 bản có nhãn | `rules` đúng 19/20 (1 bản tốt bị đánh trượt oan: bản viết số bằng chữ). `claude` (Haiku 5.5, đo thật) đúng 20/20 |
 | E9 · container (12 bản) và bộ ảnh (8 bản) | Container: `rules` 10/12, `claude` 12/12. Ảnh: `rules` 4/8 (lọt cả 4 ảnh sai), `claude` 8/8 (sau 2 lần sửa prompt/schema, xem trên) |
 
 Đọc số cho đúng:
+
+- E9 có ít bản nên khoảng tin cậy rộng. Khoảng 95 % (Wilson): 20/20 là 84–100 %, 12/12 là
+  76–100 %, 8/8 là 68–100 %, 19/20 là 76–99 %. "Đúng hết" trên bộ nhãn nhỏ không có nghĩa là giám
+  khảo luôn đúng.
 
 - Ưu thế của FleetCast so với P2P phẳng nằm ở **byte**: kho gốc chỉ gửi 3 bản, và không có khối nào
   đi giữa các phòng. Về **thời gian**, FleetCast chỉ nhanh hơn P2P phẳng khoảng 13–17 %.

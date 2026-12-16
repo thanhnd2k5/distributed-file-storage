@@ -43,6 +43,7 @@ BUG_LABELS = {
     "allow_downgrade": "cho phép lùi phiên bản",
     "ignore_death_cert": "bỏ qua cờ thu hồi",
     "skip_approval": "chốt khi chưa được duyệt",
+    "stale_gateway": "cổng mất liên lạc kho vẫn trả bản cũ",
 }
 STATE_NAMES = {
     "uploaded": "đã tải lên",

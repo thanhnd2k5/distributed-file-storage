@@ -1,6 +1,9 @@
-"""Invariant checker: reads every JSONL log of a run and decides I1-I6.
+"""Invariant checker: reads every JSONL log of a run and decides I1-I8.
 
-The shared clock is the Raft index (design review N7): fleet-wide facts
+The Raft index orders fleet-wide facts (design review N7). It is a sequence
+number handed out by the leader, not a Lamport clock (DS4 §5.2): it says nothing
+about when a request reached a gateway. So I7 uses wall time instead: every
+process runs on one laptop (one clock), and events carry ``ts``. Fleet-wide facts
 (approval, commit, revocation, room-leader assignment) come from the Raft log
 (``raft_commit`` events, ordered by index), every event carries ``ri`` (the
 index its node knew), and requests carry the index the gateway pinned them at.
@@ -22,6 +25,11 @@ I5  Nothing is activated without approval: every commit and every readiness
 I6  Room leaders follow Raft: the assignment a machine follows never goes back
     and matches a membership entry in the log; all origin nodes apply the same
     command at each Raft index.
+I7  Read latest (design review A4): a user request that reached a gateway after
+    the commit of version v was committed is answered with v or newer. Requests
+    that arrived before it (in flight during the switch) may still get the old
+    version and are only counted.
+I8  At most one Raft leader per term.
 
 Each finding keeps the offending log line so the dashboard can show it.
 """
@@ -44,6 +52,8 @@ NAMES = {
     "I4": "Máy sống hội tụ về bản hiện hành sau lỗi cuối",
     "I5": "Chưa duyệt thì không kích hoạt",
     "I6": "Trưởng nhóm theo Raft, log Raft thống nhất",
+    "I7": "Đọc mới nhất: hỏi sau lúc chốt thì nhận bản mới",
+    "I8": "Mỗi nhiệm kỳ Raft nhiều nhất một leader",
 }
 
 FAULT_EVENTS = {"node_killed", "node_restarted", "partition", "heal", "fault_set", "slow",
@@ -288,6 +298,9 @@ def check(events: list[dict[str, Any]], trial_group: str = "A",
                                      f"{pinned}", event)
                 pinned = max(pinned, event.get("raft_index", 0))
 
+    _check_read_latest(report, raft, events)
+    _check_one_leader_per_term(report, events)
+
     # ---- I5: approvals before every barrier and every commit ----
     for entry in raft.tpc_starts:
         report.checked["I5"] += 1
@@ -297,6 +310,55 @@ def check(events: list[dict[str, Any]], trial_group: str = "A",
             report.add("I5", f"readiness barrier for v{version} started at Raft index "
                              f"{entry['index']} without an approval before it", entry)
     return report
+
+
+def _commit_times(raft: RaftView, events: list[dict[str, Any]]) -> list[tuple[float, int]]:
+    """(wall time the commit entry was committed, version), oldest first.
+
+    Taken from the leader's ``raft_committed`` (the moment a majority held it) or,
+    without it, the first ``raft_commit`` (apply) of that index on any origin node.
+    """
+    by_index = {index: version for version, index in raft.commit_index.items()}
+    first: dict[int, float] = {}
+    for event in events:
+        if event["ev"] == "raft_committed":
+            low, high = event.get("first", event["index"]), event["index"]
+            for index in by_index:
+                if low <= index <= high:
+                    first[index] = min(first.get(index, event["ts"]), event["ts"])
+        elif event["ev"] == "raft_commit" and event.get("index") in by_index:
+            index = event["index"]
+            first[index] = min(first.get(index, event["ts"]), event["ts"])
+    return sorted((ts, by_index[index]) for index, ts in first.items())
+
+
+def _check_read_latest(report: Report, raft: RaftView, events: list[dict[str, Any]]) -> None:
+    commits = _commit_times(raft, events)
+    if not commits:
+        return
+    for event in events:
+        if event["ev"] != "user_reply" or "arrived" not in event:
+            continue
+        newest = 0
+        for ts, version in commits:
+            if ts > event["arrived"]:
+                break
+            newest = max(newest, version)
+        report.checked["I7"] += 1
+        if event["version"] < newest:
+            report.add("I7", f"{event['node']} answered v{event['version']} to a request that "
+                             f"arrived after v{newest} was committed", event)
+
+
+def _check_one_leader_per_term(report: Report, events: list[dict[str, Any]]) -> None:
+    leaders: dict[int, set[str]] = defaultdict(set)
+    for event in events:
+        if event["ev"] == "raft_leader":
+            leaders[event["term"]].add(event["node"])
+    for term, nodes in sorted(leaders.items()):
+        report.checked["I8"] += 1
+        if len(nodes) > 1:
+            report.add("I8", f"term {term} had {len(nodes)} leaders: {', '.join(sorted(nodes))}")
 
 
 def _check_snapshot(report: Report, raft: RaftView, node: str, snapshot: dict[str, Any],

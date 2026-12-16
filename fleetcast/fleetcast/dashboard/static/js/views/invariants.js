@@ -1,8 +1,8 @@
 /**
- * "Bất biến": six status tiles I1–I6 (frame.invariants.items) with checked / violation counts, a
+ * "Bất biến": eight status tiles I1–I8 (frame.invariants.items) with checked / violation counts, a
  * violations list (only while there are any, newest first), "Kiểm ngay" (POST /api/action/check)
  * and "Cài lỗi" (POST /api/reset with zero or one bug). A tile that turns red shakes and pulses once;
- * prefers-reduced-motion keeps the change instant. The header shows "x/6 đạt".
+ * prefers-reduced-motion keeps the change instant. The header shows "x/8 đạt".
  */
 import { el, icon, fmt, api, toast, setText, syncList, injectCSS, countUp, prefersReducedMotion } from "../core.js";
 
@@ -70,6 +70,8 @@ const SHORT = {
   I4: "Hội tụ sau lỗi",
   I5: "Duyệt rồi mới chạy",
   I6: "Trưởng phòng theo Raft",
+  I7: "Đọc mới nhất",
+  I8: "Một leader mỗi nhiệm kỳ",
 };
 const STATES = {
   pass: { word: "Đạt", dot: "status-dot status-dot--good" },
@@ -220,7 +222,7 @@ export function mount(container, ctx = {}) {
     syncList(tileGrid, items, "id", (item) => makeTile(item.id), (node, item) => updateTile(tiles.get(item.id), item));
     const pass = items.filter((it) => stateOf(it.state) === "pass").length;
     const fail = items.filter((it) => stateOf(it.state) === "fail").length;
-    const total = items.length || 6;
+    const total = items.length || 8;
     const tone = fail ? "badge badge--critical" : pass === total && items.length ? "badge badge--good" : "badge";
     const key = `${tone}|${pass}/${total}`;
     if (score.dataset.key !== key) {

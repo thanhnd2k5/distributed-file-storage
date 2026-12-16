@@ -6,7 +6,7 @@ live - a deployed cluster (cluster spec + gRPC): polls Origin/GetState and
        block table, judge). Killing containers is left to ``docker compose stop/start``.
 
 Both modes build the same frame (``GET /api/state``, pushed on ``/ws`` about
-five times a second). Invariants I1-I6 are re-checked every ~2 s off the loop.
+five times a second). Invariants I1-I8 are re-checked every ~2 s off the loop.
 
 Everything about versions comes from the Raft state: the lifecycle of each
 version, the room leader of each room with the Raft index that assigned it,

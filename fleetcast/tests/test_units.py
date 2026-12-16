@@ -203,3 +203,30 @@ def test_rollback_is_a_new_version_and_current_only_increases():
     index = _commit(state, signers, index, 3)  # "rollback to v1" = v3 with v1's files
     assert state.history == [1, 2, 3] and state.current_index > first
     assert state.lifecycle(1) == "retired" and state.lifecycle(2) == "retired"
+
+
+def test_a_barrier_needs_two_thirds_of_the_fleet_and_every_room():
+    """Design review A7: a leader cut off from the fleet must not commit to almost nobody."""
+    from fleetcast.state import Keys
+
+    keys = {role: generate_keypair() for role in ("origin", "operator", "validator")}
+    signers = {role: Signer(seed) for role, (seed, _) in keys.items()}
+    verifiers = Keys(*(Verifier(keys[r][1]) for r in ("origin", "operator", "validator")))
+    fleet = {room: [f"{room}{i}" for i in range(1, 5)] for room in "ABC"}
+    state = FleetState(verifiers, fleet=fleet)
+    state.apply(1, {"type": "create_version",
+                    "manifest": signers["operator"].sign("manifest", _manifest(1))})
+    state.apply(2, {"type": "set_trial", "version": 1})
+    state.apply(3, {"type": "verdict", "signed": signers["validator"].sign(
+        "verdict", {"version": 1, "baseline": 0, "verdict": "pass"})})
+    everyone = [m for ids in fleet.values() for m in ids]
+    for too_few, reason in ([], "need at least 8"), (everyone[:7], "need at least 8"), \
+            (fleet["A"] + fleet["B"], "no participant in room C"):
+        assert reason in state.quorum_problem(too_few)
+        with pytest.raises(CommandRejected, match=reason):
+            state.apply(4, {"type": "tpc_start", "txid": "t1", "version": 1,
+                            "participants": too_few})
+    assert state.quorum_problem(everyone[:3] + everyone[4:7] + everyone[8:10]) == ""
+    state.apply(4, {"type": "tpc_start", "txid": "t1", "version": 1,
+                    "participants": everyone[:3] + everyone[4:7] + everyone[8:10]})
+    assert state.lifecycle(1) == "committing"

@@ -73,7 +73,9 @@ class OriginNode:
         self.log = EventLog(node_id, sink)
         self.signer = signer
         self.keys = Keys.from_spec(spec, signer.public_hex)
-        self.state = FleetState(self.keys, spec.keep_versions, bugs, spec.quarantine_after)
+        self.state = FleetState(self.keys, spec.keep_versions, bugs, spec.quarantine_after,
+                                fleet={room: [m.id for m in members]
+                                       for room, members in spec.groups.items()})
         self.log.index_fn = lambda: self.state.applied_index
         self.storage = raft_storage if raft_storage is not None else RaftStorage()
         self.blobs = blobs if blobs is not None else MemoryBlobStore()
@@ -94,6 +96,11 @@ class OriginNode:
         self.suspect_extra: dict[str, float] = {}  # per machine, grows after a false suspicion
         self.removed: dict[str, int] = {}  # machine -> incarnation when it was dropped
         self.unacked: dict[str, set[str]] = {}  # txid -> participants that have not acked
+        self._quorum_logged = ""
+        # Read leases (design review A1): the latest expiry this leader may have granted,
+        # and whether a change of the current version is waiting for them to run out.
+        self.lease_until = 0.0
+        self.fencing = False
         self._last_resend = 0.0
         # Chunk safety.
         self.pins: dict[str, float] = {}  # chunk -> loop time of the last upload touch
@@ -281,6 +288,9 @@ class OriginNode:
             self._leader_task.cancel()
         self.beats.clear()
         self.leader_since = self._now()
+        # The previous leader may have granted leases we do not know about: assume the
+        # longest possible one, granted just now.
+        self.lease_until = self.leader_since + self._lease_span()
         # The log says which decisions exist; we do not know who heard them: resend all
         # participants of the latest decision until they acknowledge.
         decided = [tx for tx in self.state.tpc.values() if tx["state"] != "started"]
@@ -320,7 +330,13 @@ class OriginNode:
         )
         if version and ready and self._now() >= self._backoff_until:
             participants = state.participants()
-            if participants:
+            problem = state.quorum_problem(participants)
+            if problem:
+                if problem != self._quorum_logged:
+                    self._quorum_logged = problem
+                    self.log.emit("tpc_waiting_quorum", version=version, reason=problem)
+            else:
+                self._quorum_logged = ""
                 txid = f"tx-v{version}-i{state.applied_index + 1}"
                 await self._submit({"type": "tpc_start", "txid": txid, "version": version,
                                     "participants": participants})
@@ -468,7 +484,7 @@ class OriginNode:
                       seconds=round(loop.time() - start, 2))
         try:
             if not reason:
-                await self._submit({"type": "tpc_decide", "txid": txid, "decision": "commit"})
+                await self._commit_after_leases(txid)
             else:
                 _, result = await self._submit({"type": "tpc_decide", "txid": txid,
                                                 "decision": "abort", "reason": reason,
@@ -481,6 +497,28 @@ class OriginNode:
             return
         self.unacked = {txid: set(participants)}
         await self._resend_decisions(force=True)
+
+    def _lease_span(self) -> float:
+        # Grant side: the lease plus a margin for clock rate drift and scheduling.
+        return self.timing.gateway_lease * 1.1 + 0.02
+
+    async def _commit_after_leases(self, txid: str) -> None:
+        """Commit only once no gateway can still use a view from before it (A1).
+
+        While fencing, confirmed reads get no lease, so every gateway reads again for
+        each new request; once the commit is in, the next read carries the new version.
+        """
+        self.fencing = True
+        try:
+            wait = self.lease_until - self._now()
+            if wait > 0:
+                self.log.emit("lease_wait", txid=txid, seconds=round(wait, 3))
+                await asyncio.sleep(wait)
+            if not self.is_leader() or self.state.tpc[txid]["state"] != "started":
+                return
+            await self._submit({"type": "tpc_decide", "txid": txid, "decision": "commit"})
+        finally:
+            self.fencing = False
 
     def _decide_request(self, tx: dict[str, Any]) -> pb.DecideRequest:
         signed = ""
@@ -590,11 +628,16 @@ class OriginNode:
                 await self.raft.read_index()
             except NotLeader as exc:
                 raise AppError("NOT_LEADER", exc.leader_hint) from exc
+        lease_ms = 0
+        if request.confirmed and not self.fencing:
+            lease_ms = int(self.timing.gateway_lease * 1000)
+            self.lease_until = max(self.lease_until, self._now() + self._lease_span())
         return pb.StateReply(
             state_json=self.view_json(),
             leader=self.raft.leader_id or "",
             term=self.raft.term,
             applied_index=self.state.applied_index,
+            lease_ms=lease_ms,
         )
 
     async def rpc_get_decision(self, request: pb.DecisionRequest) -> pb.DecisionReply:

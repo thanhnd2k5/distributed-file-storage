@@ -1,9 +1,10 @@
 # Nâng cấp, sửa theo phản biện, và chỗ làm khác đề
 
-Tài liệu này đối chiếu hai nguồn với code:
+Tài liệu này đối chiếu ba nguồn với code:
 
 - bản "FleetCast – Dự án chốt" (đề);
-- bản "FleetCast – Phản biện và cách sửa" (phản biện: 6 tử huyệt, N1–N10, lỗi vừa và nhỏ).
+- bản "FleetCast – Phản biện và cách sửa" (phản biện: 6 tử huyệt, N1–N10, lỗi vừa và nhỏ);
+- bản "Soát lỗi thiết kế FleetCast" ngày 16/12/2026 (A1–A10, B, C, D; xem mục 4).
 
 Mỗi mục ghi file đã làm việc đó và test kiểm nó, nếu có.
 
@@ -112,3 +113,67 @@ Cột "Trạng thái":
 | Chế độ máy nhẹ: nhiều máy trong một container | `run --id A1,A2,...` chạy nhiều node id trong một tiến trình (spec `--style local`); E1, E2, E3, E8 dùng máy nhẹ trên simulator | Spec `--style docker` cho mỗi node cổng 7000 |
 | mTLS | Không có, đề cũng ghi là giới hạn | gRPC không mã hoá |
 | VPS tham gia nhóm C (tuỳ chọn) | Chưa làm | |
+
+## 4. Soát lỗi thiết kế (16/12/2026)
+
+Bản soát lỗi đọc **báo cáo thiết kế** (bản chatbot báo giá, 30 máy, llama.cpp). Code trong repo đã
+khác bản đó ở nhiều chỗ (sau bản phản biện ở mục 1), nên mỗi mục dưới đây ghi: code hiện tại đã có
+chưa, lần này sửa gì, và chỗ nào còn thiếu. Các mục về **câu chữ và con số trong báo cáo** (phần B,
+phần lớn phần C) nằm ngoài repo; nhóm sửa trong báo cáo.
+
+### A. Lỗi làm hệ chạy sai
+
+| # | Bản soát lỗi | Trạng thái trong code | Ở đâu |
+| --- | --- | --- | --- |
+| A1 | Cổng mất liên lạc với kho vẫn trả bản cũ ("chế độ suy giảm") | **Sửa lần này.** Code cũ có lỗi này thật: cổng trả lời bằng bản đọc lần cuối, kể cả khi không còn hỏi được kho, và cả trong khoảng giữa hai lần đọc sau khi bản mới đã chốt. Nay mỗi lần đọc có xác nhận kèm **lease**; leader chờ mọi lease hết hạn rồi mới ghi lệnh chốt; leader mới chờ một hạn lease trước lần chốt đầu. Hết lease mà không đọc lại được thì cổng trả `ORIGIN_UNREACHABLE`. Bỏ chế độ suy giảm, ghi rõ là chọn nhất quán (CAP). Cả hai cổng luôn "nóng" (đều đọc định kỳ) từ trước. Chưa làm: lưới an toàn phía máy (máy từ chối câu gắn bản cũ hơn lệnh chốt nó đã nhận) | `gateway.py` (`usable`, `refresh(after=)`), `origin.py` (`rpc_get_state`, `_commit_after_leases`), `proto` (`StateReply.lease_ms`), `config.Timing.gateway_lease`; test `test_session_cookie_stops_a_stale_gateway_from_going_back` (sửa: cổng bị cắt nay từ chối cả phiên mới), `tests/test_checker.py` với lỗi cài sẵn `stale_gateway` |
+| A2 | Leader mới chưa biết lệnh nào đã chốt | **Đã có từ trước.** Không bầu cho ứng viên có log cũ hơn; lệnh rỗng đầu nhiệm kỳ và chờ nó chốt (`leader_ready`) trước khi đọc hay làm tiếp rào; ReadIndex chờ áp dụng tới `commit_index`; nhiệm kỳ, phiếu bầu và log được fsync trước khi trả lời; máy chỉ kéo trạng thái đã áp dụng | `raft.py` (`rpc_request_vote`, `_become_leader`, `read_index`, `FileRaftStorage`); `tests/test_raft.py` |
+| A3 | Điều kiện của lệnh chỉ kiểm lúc ghi | **Đã có từ trước.** Mọi node kiểm lại điều kiện lúc áp dụng (`FleetState.apply`); lệnh không thỏa thành `rejected` giống nhau trên mọi node; leader trả kết quả sau khi áp dụng | `state.py`, `raft.py` (`CommandRejected`); `tests/test_units.py::test_state_machine_enforces_the_lifecycle` |
+| A4 | Bộ kiểm tra không thấy lỗi đọc cũ; thiếu bất biến cho Raft | **Sửa lần này.** Thêm **I7 "đọc mới nhất"** (so theo giờ máy lúc yêu cầu tới cổng, không theo chỉ số Raft cổng đã ghim) và **I8 "mỗi nhiệm kỳ một leader"**. Câu đang dở lúc chốt được phép. "Log Raft thống nhất" (I8 của bản soát lỗi) đã có trong I6. Câu của validator không đi qua cổng nên không vào I1/I3/I5. Chỉ số Raft được gọi lại là "số thứ tự chung", không phải đồng hồ logic. E7(c) của báo cáo không áp dụng: lỗi `ignore_death_cert` trong code có hậu quả thấy được (máy phòng thử đã nạp v3) | `checker.py` (`_check_read_latest`, `_check_one_leader_per_term`), `gateway.py` (`user_reply.arrived`), dashboard tab Bất biến |
+| A5 | Bản lỗi đã lên hiện hành không quay về nhanh được | **Một phần, cách khác.** Quay về = phát bản mới cùng file với bản tốt (`rollback --to N`), người vận hành ký duyệt luôn nên không chấm lại; khối trùng hash nên không tải lại; kho và máy giữ khối của `keep_versions` (3) bản gần nhất. Vẫn đi qua rào sẵn sàng, nên là vài lệnh Raft chứ không phải một. Không thêm lệnh "Quay về" một bước: rào bảo đảm mọi máy đã nạp lại bản tốt trước khi chốt | `publisher.rollback`, `state.retained_versions`; test `test_rollback_publishes_a_new_version_with_old_files` |
+| A6 | Bộ duyệt: câu rơi vào máy giả, nhiệt độ, bảng giá | **Phần lớn đã có hoặc không áp dụng.** Validator chỉ hỏi máy chạy ứng dụng của phòng thử. Claude không gửi tham số lấy mẫu; trả lời theo JSON schema; kiểm cứng là căn cứ chính; Claude lỗi hay quá hạn thì không có phán quyết và bản đứng chờ. Phiếu ghi `baseline` và chỉ nhận khi bản còn ở `trial`, nên phiếu trễ không đổi được kết quả. Còn mở: đổi sang giám khảo `rules` là thao tác của người vận hành và `rules` *có* quyền cho đạt; bộ đề nằm trong gói do chính người phát hành ký (chưa có người ký thứ hai) | `validator.py`, `judge.py`, `state._apply_verdict` |
+| A7 | Rào: chốt khi không máy nào sẵn sàng; phiếu không gắn lần chốt | **Sửa lần này:** rào cần ít nhất 2/3 số máy trong cấu hình và ít nhất 1 máy mỗi phòng, kiểm cả lúc leader định mở rào và lúc Raft áp dụng `tpc_start`. **Đã có:** phiếu chỉ đếm trong lượt pha 1 của đúng `txid` (leader mới hỏi lại từ đầu); máy trượt hạn bị cách ly bằng lệnh Raft và được bỏ cách ly khi đuổi kịp; không chốt bản cũ hơn bản hiện hành; thu hồi được bản ở `uploaded`. Chưa làm: phiếu chưa mang số lần khởi động của máy; đổi theo nửa đội (K5) | `state.quorum_problem`, `origin._leader_step`; test `tests/test_units.py::test_a_barrier_needs_two_thirds_of_the_fleet_and_every_room` |
+| A8 | Trưởng nhóm chết thì cả phòng đổ về kho; bully | **Đã có phần chính:** không có bully; leader Raft chỉ định trưởng nhóm mới khi trưởng nhóm cũ vắng mặt. Còn mở: trong lúc chưa có trưởng nhóm mới, sau `leaderless_fallback` (4 s) mọi máy của phòng được lấy thẳng từ kho; chưa giới hạn "mỗi khối mỗi phòng một máy". Chuyền khối giữa các phòng (K2) chưa làm | `origin._membership`, `peer._may_use_origin` |
+| A9 | Chưa có mô hình đe dọa | **Sửa lần này (tài liệu):** thêm mục mô hình đe dọa. Đã có: người vận hành ký manifest bằng khóa không nằm trên kho, máy kiểm chữ ký đó; validator ký phiếu. Giới hạn ghi rõ: chưa có mTLS, mã phiên chưa ký HMAC, 3 node kho dùng chung khóa origin, máy chưa tự kiểm chữ ký validator | `docs/contract.md` mục 10b |
+| A10 | Khối ghi dở được tính là bản sao; dọn khối đua với tải lên | **Đã có từ trước:** ghi tệp tạm, fsync, đổi tên nguyên tử, xoá tệp tạm khi khởi động; kho băm lại khối khi nhận; khối được ghim khi tải lên và có khoảng chờ trước khi xoá. Còn thiếu test riêng cho cuộc đua tải lên với dọn rác (như N6) | `blobstore.py`, `origin.py` (`_pin`, `_gc_loop`) |
+
+### B. Con số trong báo cáo
+
+B1–B9 là con số và giả định trong báo cáo, không nằm trong repo; nhóm sửa trong báo cáo. Trong repo:
+
+- B9 (bảng tham số thời gian): đã có ở `docs/contract.md`, bảng `Timing`; thêm `gateway_lease`.
+- B10 (E9 quá ít bản): README ghi thêm khoảng tin cậy 95 % cho mọi kết quả E9.
+- Số liệu README (kho gửi khoảng một bản mỗi phòng, 1,3–2,6 TB ở quy mô thật) đã theo bản phản biện.
+
+### C. Gọi tên lệch giáo trình
+
+| # | Sửa trong repo |
+| --- | --- |
+| C1 "2PC" | README và `docs/contract.md` mục 6 gọi là "đổi bản hai bước, mượn khung 2PC"; bỏ so sánh với Spanner và Paxos Commit |
+| C2 "Bully" | Code đã bỏ bully từ trước; README ghi "bầu nhờ dịch vụ điều phối" (DS4 §5.4.3) |
+| C3 "Anti-entropy" | README gọi là "kéo định kỳ kết hợp leader đẩy thông báo"; tên trong code giữ nguyên |
+| C4 "Siêu nút thỏa Note 5.7" | `docs/contract.md` đã ghi không dùng cách nào trong Note 5.7 |
+| C5 "Đồng hồ logic" | README, `checker.py` và bảng trích dẫn gọi là "số thứ tự chung" |
+| C6 "Quorum ghi" | Repo chỉ ghi "W = 2" |
+| C7 Mô hình nhất quán | `docs/contract.md` mục 8: tính tuyến tính của con trỏ "bản hiện hành"; đọc đơn điệu là lưới an toàn |
+| C8 Giấy chứng tử | Đã đổi thành "cờ thu hồi" từ trước |
+| C9 và "tập trung có nhân bản" | Thuộc báo cáo |
+
+### D. Demo và phạm vi
+
+- Cảnh có lỗi theo sự kiện, đưa cụm về đầu, trình chiếu từng bước: có trong dashboard (cảnh 1–9,
+  `POST /api/reset`, chế độ Giải thích).
+- Cảnh 3 cho thấy cờ thu hồi có tác dụng: máy phòng thử A4 đã nạp v3 rồi gỡ v3 khi nhận cờ (bước
+  "nạp v3 bên cạnh bản đang chạy" và "nhận cờ thu hồi" trong chế độ Giải thích); I3 kiểm máy đã
+  biết cờ thì không nạp hay phục vụ bản đó.
+- Thu nhỏ theo tỉ lệ: demo và thí nghiệm chạy trên simulator, phụ đề biểu đồ ghi "Dữ liệu mô phỏng".
+- Docker, laptop thứ hai, llama.cpp: chưa chạy lại (mục 1, "Chưa làm hoặc chưa kiểm").
+
+### E. Quyết định của nhóm (code chưa đổi)
+
+| Việc | Bản soát lỗi đề xuất | Hiện tại |
+| --- | --- | --- |
+| Bandit | Bỏ khỏi lõi | Giữ làm một lựa chọn; E8 đo bandit ngang "ít tải nhất" (13,1 s so với 13,5 s), không hơn rõ |
+| Chạy bóng | Bỏ | Giữ, chỉ đếm, không gửi câu hỏi người dùng tới giám khảo |
+| Chế độ suy giảm của cổng | Lease, hoặc bỏ hẳn | Đã làm lease và bỏ chế độ suy giảm |
+| Trưởng nhóm | Leader chỉ định | Đã làm từ trước |
+| Bảo mật | Mô hình đe dọa, người vận hành ký | Đã có; mTLS chưa làm |

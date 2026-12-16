@@ -1,7 +1,7 @@
 # Log JSONL và bất biến
 
 Mã nguồn: [`fleetcast/eventlog.py`](../fleetcast/eventlog.py) (ghi và đọc) và
-[`fleetcast/checker.py`](../fleetcast/checker.py) (kiểm I1–I6).
+[`fleetcast/checker.py`](../fleetcast/checker.py) (kiểm I1–I8).
 
 ## 1. Định dạng
 
@@ -44,7 +44,10 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `node_start` | `role="origin"`, `chunks` | |
 | `raft_role` | `role="follower"`, `term` | |
 | `raft_election` | `term` | |
-| `raft_leader` | `term` | |
+| `raft_leader` | `term` | I8 |
+| `raft_committed` | `index`, `first`, `term`, `acked` (follower đã ghi). Leader ghi lúc đa số đã có mục, tức lúc mục được chốt | I7 |
+| `lease_wait` | `txid`, `seconds`: leader chờ lease đọc của cổng hết hạn trước khi ghi lệnh chốt | |
+| `tpc_waiting_quorum` | `version`, `reason`: chưa đủ 2/3 số máy hoặc có phòng không còn máy nào, nên chưa mở rào | |
 | `raft_follow` | `term`, `leader` | |
 | `raft_commit` | `index`, `term`, `cmd` (kiểu lệnh), `version`, `digest` (16 ký tự hex đầu của SHA-256 của lệnh dạng canonical JSON), `rejected` (`null` hoặc lý do), `result` (dict kết quả của `FleetState.apply` hoặc `null`; lệnh lặp lại có `duplicate: true`) | I1, I3, I4, I5, I6 |
 | `publish` | `version`, `chunks` | |
@@ -104,7 +107,8 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `gateway_view` | `current`, `trial`, `current_index`, `raft_index` | |
 | `stale_view_refused` | `offered`, `known`: bản tóm tắt cũ hơn bản đã thấy, bị bỏ | |
 | `behind_session` | `request_id`, `min_index`, `known`: trả `BEHIND_SESSION` | |
-| `user_reply` | `request_id`, `version`, `served_by`, `group`, `raft_index` (chỉ số đã ghim), `session`, `min_index` | I1, I3, I5 |
+| `origin_unreachable` | `request_id`: hết lease và không đọc lại được ở leader, trả `ORIGIN_UNREACHABLE` | |
+| `user_reply` | `request_id`, `version`, `served_by`, `group`, `raft_index` (chỉ số đã ghim), `session`, `min_index`, `arrived` (giờ máy, ms, lúc yêu cầu tới cổng) | I1, I3, I5, I7 |
 | `mixed_blocked` | `request_id`, `wanted`, `got`. Câu trả lời sai bản bị chặn, không tới người dùng | |
 | `shadow_reply` | `request_id`, `version`, `served_by` | |
 
@@ -138,7 +142,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
   chúng; xem mục 4.
 - `checker.FAULT_EVENTS` còn liệt kê `slow`, nhưng lõi không ghi sự kiện này.
 
-## 3. Bất biến I1–I6 và cách bộ kiểm tra kiểm
+## 3. Bất biến I1–I8 và cách bộ kiểm tra kiểm
 
 `check(events, trial_group="A", settle_window=None)` làm hai bước:
 
@@ -164,6 +168,8 @@ i" nghĩa là chỉ số chốt của bản đó nhỏ hơn hoặc bằng i (`Ra
 | I4 | Máy sống hội tụ về bản hiện hành trong T giây sau lỗi cuối | `state_snapshot` cuối của mỗi máy phải có `active` bằng bản hiện hành dựng lại từ log Raft. Bỏ qua 3 loại máy: máy bị cách ly (theo snapshot hoặc theo Raft), máy bị giết tới cuối, và với `--settle T` thì máy có snapshot ghi chưa tới T giây sau sự kiện gây lỗi cuối cùng (`FAULT_EVENTS`), vì lúc đó chưa quyết được |
 | I5 | Chưa duyệt thì không kích hoạt; bản thử không ra khỏi phòng thử | (a) Mỗi `tpc_start` phải có phiếu duyệt của bản đó ở chỉ số Raft nhỏ hơn. (b) Mỗi `version_switch` tới bản v với `raft_index` i: v phải chốt trước i. (c) Mỗi `serve` không phải shadow và mỗi `user_reply`: bản phải chốt trước chỉ số đã ghim. (d) `app_load` với `role="trial"` chỉ được xảy ra ở phòng thử. Tải trước và nạp sẵn (`role="prepare"`) ở mọi phòng là hợp lệ: đó là tầng "tải trước", không phải tầng kích hoạt |
 | I6 | (thêm) Trưởng nhóm theo Raft; log Raft thống nhất | (a) Mọi node kho gốc ghi `raft_commit` ở cùng `index` phải có cùng `digest`. (b) Ở mỗi máy, `assign_index` của các `leader_follow` không giảm. (c) Nếu log Raft có lệnh `members` ở đúng chỉ số đó thì `leader` của `leader_follow` phải trùng trưởng nhóm lệnh đó chỉ định |
+| I7 | (thêm, bản soát lỗi A4) Đọc mới nhất: yêu cầu tới cổng **sau** lúc lệnh chốt bản v được chốt phải nhận v hoặc mới hơn | Lúc chốt lấy từ `raft_committed` của leader (hoặc `raft_commit` sớm nhất của chỉ số đó). Mỗi `user_reply` có `arrived` được so với các lúc chốt theo giờ máy (`ts`), không theo chỉ số Raft: so theo chỉ số cổng đã ghim thì chính lỗi đọc cũ bị che mất. Yêu cầu tới trước lúc chốt (đang dở khi đổi bản) được phép nhận bản cũ. Mọi tiến trình chạy trên một máy nên dùng chung đồng hồ |
+| I8 | (thêm) Mỗi nhiệm kỳ Raft nhiều nhất một leader | Các `raft_leader` cùng `term` phải cùng một node |
 
 **Khi nào kiểm cuối lượt.**
 
@@ -186,6 +192,7 @@ E7 và `tests/test_checker.py` chạy từng tình huống kích lỗi hai lần
 | `allow_downgrade` | nhận bản tóm tắt cũ hơn và kích hoạt ở chỉ số Raft nhỏ hơn | sau khi v2 chốt, phát lại tới B1 bản tóm tắt thật, có chữ ký, chụp lúc "hiện hành = v1" | I1 |
 | `ignore_death_cert` | bỏ qua cờ thu hồi (tên lỗi giữ từ thời "giấy chứng tử") | v3 hỏng bị giám khảo đánh trượt | I3 |
 | `skip_approval` | leader và state cho hàng rào chạy khi bản thử chưa có phiếu duyệt | giám khảo không bao giờ trả lời | I5 |
+| `stale_gateway` | cổng bỏ qua lease, trả lời bằng bản đã đọc lần cuối dù không hỏi được kho (chế độ suy giảm cũ) | cắt một cổng khỏi cả 3 node kho lúc rào v2 đang mở, rồi hỏi qua cổng đó sau khi v2 chốt | I7 |
 
 ## 4. Chạy bộ kiểm tra
 

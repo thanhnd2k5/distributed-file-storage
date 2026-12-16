@@ -114,7 +114,7 @@ export function mount(container, ctx = {}) {
   /* ---- KPI 4: invariants passing */
   const kInv = tile({
     label: "Bất biến đạt", href: "#/invariants",
-    tip: "6 bất biến I1–I6 được kiểm trực tiếp trên sự kiện của cả đội máy",
+    tip: "8 bất biến I1–I8 được kiểm trực tiếp trên sự kiện của cả đội máy",
   });
   const invBadge = el("span", { class: "badge" });
   kInv.sub.append(invBadge);
@@ -216,7 +216,7 @@ export function mount(container, ctx = {}) {
     const failing = items.filter((it) => it.state === "fail").map((it) => it.id);
     const waiting = items.length - pass - failing.length;
     countUp(kInv.value, pass);
-    setText(kInv.unit, `/${items.length || 6}`);
+    setText(kInv.unit, `/${items.length || 8}`);
     const tone = failing.length ? "critical" : items.length && !waiting ? "good" : "idle";
     kInv.value.classList.toggle("text-critical", tone === "critical");
     const key = `${tone}|${failing.join(",")}|${waiting}`;

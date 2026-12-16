@@ -95,6 +95,10 @@ message StateReply {
   string leader = 2;
   uint64 term = 3;
   uint64 applied_index = 4;
+  // Confirmed reads only: how long the reader may keep using this view, counted from
+  // when it SENT the request. 0 = no lease (a change of the current version is about to
+  // be committed): use the view for requests that arrived before this read, then read again.
+  uint32 lease_ms = 5;
 }
 
 message DecisionRequest {

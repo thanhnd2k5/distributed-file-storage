@@ -104,7 +104,7 @@ class SimCluster:
         if with_gateways:
             for node in self.spec.gateways:
                 self.gateways[node.id] = Gateway(self.spec, node.id, self.net, self.sink,
-                                                 seed=hash((self.seed, node.id)))
+                                                 seed=hash((self.seed, node.id)), bugs=self.bugs)
                 await self.gateways[node.id].start()
             if self.spec.validator:
                 self.validator = ValidatorService(self.spec, self.spec.validator.id, self.net,
@@ -151,7 +151,7 @@ class SimCluster:
             node = self._make_peer(node_id)
             self.peers[node_id] = node
         else:
-            node = Gateway(self.spec, node_id, self.net, self.sink)
+            node = Gateway(self.spec, node_id, self.net, self.sink, bugs=self.bugs)
             self.gateways[node_id] = node
         self.hlog.emit("node_restarted", target=node_id)
         await node.start()

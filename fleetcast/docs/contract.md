@@ -324,7 +324,7 @@ uploaded → trial → approved → committing → current → retired
 | `verdict` | chữ ký validator; bản ở `trial`; với `pass`: `baseline == current` | `pass`: ghi phiếu duyệt (`approvals`, gồm `baseline`, `judge`, `score`), chuyển sang `approved`. `fail`: chuyển sang `dead`, ghi cờ thu hồi (`by="validator"`) |
 | `approve` | chữ ký người vận hành; bản ở `trial`; `baseline == current` | như `verdict` `pass`, với `judge="operator"` |
 | `revoke` | chữ ký người vận hành; bản đang phát hoặc `retired` (không phải `current`) | chuyển sang `dead`, ghi cờ thu hồi (`by="operator"`); huỷ 2PC đang mở của bản đó |
-| `tpc_start` | `txid` mới; bản ở `approved` (thêm `trial` khi bật lỗi cài sẵn `skip_approval`); không có 2PC nào khác đang mở; danh sách tham gia không rỗng | mở giao dịch `started` với danh sách tham gia; bản sang `committing` |
+| `tpc_start` | `txid` mới; bản ở `approved` (thêm `trial` khi bật lỗi cài sẵn `skip_approval`); không có 2PC nào khác đang mở; danh sách tham gia có ít nhất 2/3 số máy trong cấu hình và ít nhất 1 máy mỗi phòng (`FleetState.quorum_problem`) | mở giao dịch `started` với danh sách tham gia; bản sang `committing` |
 | `tpc_decide` | giao dịch đang mở. Với `commit`: bản ở `committing` và lớn hơn `current` | `commit`: **quyết định và bản hiện hành trong cùng một lệnh**. Bản cũ sang `retired`, bản mới sang `current`; `current_index` = chỉ số của lệnh này; xoá bản thử; xoá điểm phạt của các máy tham gia. `abort`: bản trở về trạng thái trước đó; mỗi máy trong `blame` bị cộng một điểm phạt; đủ `quarantine_after` điểm thì bị cách ly |
 | `unquarantine` | máy đang bị cách ly | bỏ cách ly, xoá điểm phạt |
 | `members` | trưởng nhóm (nếu có) nằm trong danh sách máy sống | ghi danh sách máy sống và trưởng nhóm của phòng; chỉ số của lệnh là `assign_index` (mục 7) |
@@ -362,7 +362,14 @@ sẵn sàng**: chỉ chốt khi mọi máy tham gia đã có đủ khối và đ
 
 - Phần bắt đầu, danh sách tham gia và quyết định đều nằm trong log Raft.
 - Điều phối viên là leader Raft. Leader chết thì leader mới đọc log và làm tiếp.
-- Ghép 2PC với một log nhân bản không phải ý mới; Spanner và Paxos Commit đã làm vậy.
+- Gọi đúng tên: **đổi bản hai bước, mượn khung 2PC**. Máy không có phiếu chống, và máy chậm bị
+  loại (cách ly) rồi đội vẫn chốt, nên đây không còn là "tất cả hoặc không" của 2PC trong sách.
+  Cái Raft thật sự giúp là đợt đổi bản không bị treo khi leader chết.
+- Rào cần đủ người: ít nhất 2/3 số máy trong cấu hình và ít nhất 1 máy mỗi phòng. Thiếu thì
+  leader không mở rào (`tpc_waiting_quorum`), và Raft cũng từ chối `tpc_start` lúc áp dụng. Nếu
+  không, một leader mới bị cắt khỏi cả đội sẽ thấy mọi máy "vắng mặt" và chốt một bản gần như
+  không máy nào có.
+- Trước khi ghi `tpc_decide commit`, leader chờ mọi lease đọc của cổng hết hạn (mục 8).
 
 **Vòng lặp leader** (`_leader_step`, mỗi `heartbeat`). Bốn việc luôn chạy theo thứ tự:
 
@@ -551,19 +558,41 @@ Cách làm hiện tại:
 - Cổng không giữ trạng thái bền; spec demo chạy 2 cổng, `gw-1` và `gw-2`.
 - Mỗi `gateway_poll`, cổng làm hai việc:
   - đọc `Origin/GetState(confirmed=true)`, tức đọc ở leader có xác nhận (ReadIndex). Các lần đọc
-    đồng thời dùng chung một lần gọi;
+    đồng thời dùng chung một lần gọi, nhưng một yêu cầu chỉ dùng chung lần đọc **gửi sau lúc nó
+    tới**;
   - hỏi `Peer/Status` các máy chạy ứng dụng.
 - Cổng **không bao giờ nhận chỉ số Raft nhỏ hơn chỉ số đã thấy** (`stale_view_refused`). Vì vậy
   cổng khởi động lại hay đọc trúng node trễ cũng không lật bản về quá khứ.
+
+**Lease đọc** (bản soát lỗi A1; lease: DS4 §7.4.3). Lần đọc có xác nhận trả kèm `lease_ms`
+(`gateway_lease`: 1,0 s, chế độ nhanh 0,2 s), tính từ lúc cổng **gửi** lần đọc. Trong hạn đó cổng
+trả lời bằng bản đã đọc.
+
+- Leader ghi lại hạn xa nhất đã cấp. Trước khi ghi lệnh chốt, leader vào trạng thái "rào"
+  (`fencing`): ngừng cấp lease mới (`lease_ms = 0`) và chờ hạn xa nhất trôi qua (`lease_wait`).
+- Leader mới coi như leader cũ vừa cấp một lease dài nhất, nên cũng chờ một hạn lease trước lần
+  chốt đầu tiên.
+- Hết lease, yêu cầu tới cổng phải chờ một lần đọc có xác nhận gửi sau lúc nó tới. Không đọc được
+  (cổng mất liên lạc với đa số kho gốc) thì trả `ORIGIN_UNREACHABLE` (`origin_unreachable`).
+- **Không có chế độ suy giảm.** Cổng không bao giờ trả lời bằng bản cũ chỉ vì không hỏi được kho.
+  Đây là chọn tính nhất quán hơn tính sẵn sàng khi mạng bị chia (CAP, DS4 tr. 505–506): trong lúc
+  bầu lại leader (chừng 1–2 s) người dùng có thể bị báo bận.
+- Giả định: tốc độ đồng hồ các máy lệch nhau có giới hạn. Leader cộng thêm 10% và 20 ms vào hạn.
+  Demo chạy trên một máy nên mọi tiến trình dùng chung đồng hồ.
+- Kết quả: yêu cầu tới cổng **sau** lúc lệnh chốt được chốt luôn nhận bản mới. Bộ kiểm tra kiểm
+  điều này là I7. Yêu cầu tới trước lúc chốt (đang dở khi đổi bản) vẫn có thể nhận bản cũ.
+- Lỗi cài sẵn `stale_gateway` bật lại chế độ suy giảm cũ để cho thấy I7 bắt được nó.
 
 Với mỗi `Ask`:
 
 1. **Cookie phiên.** Nếu `min_index` lớn hơn chỉ số cổng biết, cổng đọc lại, chờ tối đa
    `2 × rpc_timeout`. Vẫn thấp hơn thì trả `BEHIND_SESSION` (`behind_session`) thay vì trả lời
    bằng bản cũ hơn bản phiên đã thấy.
-2. **Ghim** `(version = current, raft_index = chỉ số cổng biết)`. Chưa có bản hiện hành thì trả
+2. **Lease.** Hết lease thì cổng đọc lại như trên, chờ tối đa `2 × rpc_timeout`; vẫn không có lần
+   đọc nào gửi sau lúc yêu cầu tới thì trả `ORIGIN_UNREACHABLE`.
+3. **Ghim** `(version = current, raft_index = chỉ số cổng biết)`. Chưa có bản hiện hành thì trả
    `NO_VERSION`.
-3. **Chọn máy** có bản đó trong `loaded` và đáp ứng mọi điều kiện sau:
+4. **Chọn máy** có bản đó trong `loaded` và đáp ứng mọi điều kiện sau:
    - bản đó chưa bị thu hồi;
    - máy không bị cách ly (theo Raft và theo chính máy);
    - `active_version >= version`;
@@ -571,14 +600,14 @@ Với mỗi `Ask`:
    - nếu có `group` thì máy thuộc phòng đó.
 
    Thứ tự các máy được xáo trộn.
-4. **Gửi** `Peer/Serve(version, raft_index)`.
+5. **Gửi** `Peer/Serve(version, raft_index)`.
    - Câu trả lời mang bản khác thì **không giao** cho người dùng: cổng ghi `mixed_blocked` rồi thử
      máy khác.
    - Hết máy thì chờ một `heartbeat` và thử lại một lượt; vẫn không được thì trả
      `NO_READY_MACHINE`.
-5. **Giao** câu trả lời. Cổng ghi `user_reply`, gồm `session`, `min_index` và `raft_index`. Câu
+6. **Giao** câu trả lời. Cổng ghi `user_reply`, gồm `session`, `min_index` và `raft_index`. Câu
    trả lời có `raft_index` để client gửi lại làm cookie.
-6. **Nhân đôi.** Có bản thử còn sống, yêu cầu không ép phòng, và rút ngẫu nhiên trúng
+7. **Nhân đôi.** Có bản thử còn sống, yêu cầu không ép phòng, và rút ngẫu nhiên trúng
    `mirror_fraction` thì cổng nhân đôi yêu cầu sang một máy của phòng thử, với `shadow=true`.
    Câu trả lời của bản thử chỉ đi tới `Validator/SubmitPair` để đếm, không bao giờ tới người dùng
    hay giám khảo.
@@ -590,7 +619,12 @@ Phía máy, `Peer/Serve` không phải shadow bị từ chối khi bản đượ
 Bộ kiểm tra kiểm đúng điều này trên các sự kiện `user_reply` (I1, xem `docs/log.md`). Test:
 
 - `tests/test_fleet.py::test_session_cookie_stops_a_stale_gateway_from_going_back`;
-- `tests/test_fleet.py::test_zero_mixed_replies_while_switching_and_raft_leader_dies_mid_2pc`.
+- `tests/test_fleet.py::test_zero_mixed_replies_while_switching_and_raft_leader_dies_mid_2pc`;
+- `tests/test_checker.py` với `stale_gateway` (I7).
+
+**Mô hình nhất quán.** Lời hứa chính là tính tuyến tính của con trỏ "bản hiện hành" (DS4 tr. 400):
+đọc qua leader có xác nhận và lease. Đọc đơn điệu theo phiên (cookie, mục 9) là lưới an toàn khi
+khách đổi cổng. Phần đọc qua leader dựa theo bài báo Raft (Ongaro & Ousterhout 2014, mục 8).
 
 ## 9. Đọc đơn điệu và không lùi bản
 
@@ -669,6 +703,25 @@ chỉ số mới.
 - **Máy** giữ thêm bản đang chạy, các bản đã vote yes và các bản mới hơn bản hiện hành.
 - **Khối mồ côi.** Máy dọn khối không thuộc bản nào nó biết, nhưng chỉ khi đã có manifest của mọi
   bản Raft còn giữ. Trường hợp này gặp khi máy tắt lúc bản bị thu hồi.
+
+## 10b. Mô hình đe dọa (bản soát lỗi A9)
+
+- **Tài sản:** nội dung gói (manifest và khối), con trỏ "bản hiện hành", cờ thu hồi.
+- **Kẻ tấn công:** ở trong mạng nội bộ, nghe và sửa được gói tin nhưng không có khóa nào.
+- **Đã chặn:**
+  - Khối sửa trên đường đi bị loại vì máy băm lại từng khối.
+  - Manifest giả bị loại vì máy chỉ nhận manifest có chữ ký người vận hành. Khóa này không nằm
+    trên kho gốc, nên chiếm một node kho không đưa được nội dung lạ lên máy.
+  - Phiếu "đạt" giả bị loại vì leader kiểm chữ ký validator trước khi ghi.
+  - Lệnh "bản hiện hành = vN" giả bị loại vì máy cần chứng nhận của kho gốc kèm chỉ số Raft và
+    nhiệm kỳ, và không nhận chỉ số nhỏ hơn chỉ số đã thấy.
+- **Ngoài phạm vi (giới hạn đã biết):**
+  - Máy bị chiếm quyền.
+  - Tin Raft giữa 3 node, câu hỏi cổng gửi máy và mã phiên của khách **không được xác thực**:
+    chưa bật mTLS cho gRPC, mã phiên chưa ký HMAC.
+  - 3 node kho dùng chung một khóa origin. Chiếm một node thì ký được "bản hiện hành = vN" cho
+    một bản đã có manifest hợp lệ (kể cả bản đang thử chưa duyệt), dù không đưa được nội dung lạ.
+    Máy chưa tự kiểm chữ ký validator trên phiếu duyệt.
 
 ## 11. Giao diện cắm
 
@@ -788,10 +841,19 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | 2PC | DS4 §8.5; 2PC bị kẹt khi điều phối viên chết lúc mọi máy đã ở READY: tr. 530–531; 3PC: Note 8.11, tr. 534–535. Phần của nhóm là log quyết định được nhân bản bằng Raft, nên leader mới làm tiếp *khi còn ít nhất 2/3 node kho gốc*. Huỷ khi hết giờ là đúng sách; cách ly máy chậm sau K lần là phần thêm của nhóm |
 | Siêu nút | DS4 §2.4.3; yêu cầu khi chọn siêu nút: Note 5.7, tr. 293. FleetCast chọn theo phòng máy, do Raft chỉ định, không dùng cách nào trong Note 5.7 |
 | Hạn chờ thích nghi sau lần nghi oan | DS4 Note 8.7 |
-| Anti-entropy | DS4 §4.4.3. Sách chọn máy trao đổi ngẫu nhiên; FleetCast hỏi đích danh kho gốc hoặc trưởng nhóm |
+| Anti-entropy | DS4 §4.4.3. Sách chọn máy trao đổi ngẫu nhiên; FleetCast hỏi đích danh kho gốc hoặc trưởng nhóm, nên gọi đúng là "kéo định kỳ kết hợp leader đẩy thông báo" (tên `anti-entropy` trong code giữ lại) |
+| Lease | DS4 §7.4.3 (tr. 433) |
+| CAP: chọn nhất quán khi mạng bị chia | DS4 tr. 505–506 |
+| Chỉ số Raft | số thứ tự chung do leader cấp, không phải đồng hồ logic: không thỏa điều kiện đồng hồ Lamport (DS4 tr. 261–262) |
+| Trưởng nhóm do Raft chỉ định | "bầu nhờ dịch vụ điều phối", DS4 §5.4.3 (tr. 286) |
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.2**, theo bản soát lỗi thiết kế 16/12/2026: `StateReply.lease_ms` (lease đọc của cổng); mã lỗi
+`ORIGIN_UNREACHABLE` của `Gateway/Ask`; `tpc_start` cần ít nhất 2/3 số máy và 1 máy mỗi phòng;
+`Timing.gateway_lease`; lỗi cài sẵn `stale_gateway`; bất biến I7, I8; sự kiện `lease_wait`,
+`origin_unreachable`, `tpc_waiting_quorum`, `user_reply.arrived`.
 
 **v2.1**, thêm loại gói (không đổi dây gRPC, không đổi lệnh Raft): `fleetcast.json`; trường
 manifest `package_kind`; tài liệu ký `verdict` thêm `package_kind`; `Validator/Status` thêm

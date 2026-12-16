@@ -109,16 +109,18 @@ class StateRequest(_message.Message):
     def __init__(self, requester: _Optional[str] = ..., known_index: _Optional[int] = ..., confirmed: _Optional[bool] = ...) -> None: ...
 
 class StateReply(_message.Message):
-    __slots__ = ("state_json", "leader", "term", "applied_index")
+    __slots__ = ("state_json", "leader", "term", "applied_index", "lease_ms")
     STATE_JSON_FIELD_NUMBER: _ClassVar[int]
     LEADER_FIELD_NUMBER: _ClassVar[int]
     TERM_FIELD_NUMBER: _ClassVar[int]
     APPLIED_INDEX_FIELD_NUMBER: _ClassVar[int]
+    LEASE_MS_FIELD_NUMBER: _ClassVar[int]
     state_json: str
     leader: str
     term: int
     applied_index: int
-    def __init__(self, state_json: _Optional[str] = ..., leader: _Optional[str] = ..., term: _Optional[int] = ..., applied_index: _Optional[int] = ...) -> None: ...
+    lease_ms: int
+    def __init__(self, state_json: _Optional[str] = ..., leader: _Optional[str] = ..., term: _Optional[int] = ..., applied_index: _Optional[int] = ..., lease_ms: _Optional[int] = ...) -> None: ...
 
 class DecisionRequest(_message.Message):
     __slots__ = ("txid",)

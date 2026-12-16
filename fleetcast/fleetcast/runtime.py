@@ -100,7 +100,7 @@ def build_node(
             DiskBlobStore(base / "chunks") if base else None, disk, app,
         )
     if role == "gateway":
-        return Gateway(spec, node_id, net, sink)
+        return Gateway(spec, node_id, net, sink, bugs=bugs)
     if validator_signer is None or validator_signer.public_hex != spec.validator_public_key:
         raise SystemExit("the validator key does not match the spec's validator_public_key")
     return ValidatorService(spec, node_id, net, sink, BlockableJudge(judge or judge_from_env()),
