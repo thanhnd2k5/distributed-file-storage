@@ -17,7 +17,14 @@
  *             machine shows a ring of the chunks it holds; the machine × chunk matrix is a collapsible card in
  *             card (js/views/live/chunks.js) in the diagram's free slot while chunks move
  *   narration one line above the diagram naming the chunk hop worth watching (a relay hop first, then one from
- *             the origins, then one inside a room), with its bytes so far and how many others move or wait
+ *             the origins, then one inside a room), with its bytes so far and how many others move or wait; its
+ *             chunk number is a button that opens the chunk's journey
+ *   journey   click a block (or Enter), a column of "Khối trên từng máy" or the narration's chunk number: the slot
+ *             shows "Hành trình khối N" (live/trace.js, GET /api/chunks/trace) instead of the matrix, every other
+ *             block steps back and the chunk's hops are drawn with their step numbers; "Tất cả khối" or Esc closes
+ *   replay    "Thời gian thực | Mô phỏng" in the toolbar: "Mô phỏng" plays a recorded release step by step
+ *             (live/replay.js, GET /api/sim/run) with "Danh sách sự kiện" under the diagram; the rest of the page
+ *             stays live
  *   relay     "Relay liên phòng: bật" in the legend once a chunk goes from one room to another
  *   judge     a compact card in the free slot under "Kiểm định" (validation.js createVerdictCard): one dot per
  *             question, the current question and answer, the verdict; "Xem từng câu" opens the full exchange
@@ -38,6 +45,8 @@ import { createValidation, createVerdictCard } from "./live/validation.js";
 import { createToolbar } from "./live/toolbar.js";
 import { createSplit } from "./live/split.js";
 import { createWatchCard } from "./live/watch.js";
+import { createTraceCard } from "./live/trace.js";
+import { createReplay } from "./live/replay.js";
 
 injectCSS("system", `
 .v-system { max-width: none; height: 100%; min-height: 0; gap: 10px; padding: 12px 16px 12px; }
@@ -77,11 +86,18 @@ injectCSS("system", `
   font-size: 14px; line-height: 20px; color: var(--text); white-space: nowrap; overflow: hidden;
 }
 .v-system .sy-narr[data-empty] { visibility: hidden; }
+/* "Mô phỏng": the replay's controls end the line, so it stays visible (and a little taller) */
+.v-system .sy-narr.is-sim { height: 32px; }
+.v-system .sy-narr.is-sim[data-empty] { visibility: visible; }
 .v-system .sy-narr-k {
   flex: none; display: inline-grid; place-items: center; min-width: 24px; height: 20px; padding: 0 5px; border-radius: 4px;
-  border: 2px solid var(--c); background: var(--panel); color: var(--c); font-size: 12px; font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  border: 2px solid var(--c); background: var(--panel); color: var(--c); font: inherit; font-size: 12px; font-weight: 700;
+  line-height: 1; font-variant-numeric: tabular-nums; cursor: pointer;
 }
+.v-system .sy-narr-k:hover { background: var(--c); color: #fff; }
+.v-system .sy-narr-k[hidden] { display: none; }
+.v-system .sy-narr-m { flex: none; width: 9px; height: 9px; border-radius: 1px; transform: rotate(45deg); background: var(--c); }
+.v-system .sy-narr-m[hidden] { display: none; }
 .v-system .sy-narr-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .v-system .sy-narr-x { color: var(--text-3); }
 
@@ -158,7 +174,7 @@ const STORY_NOISE = new Set(["ack", "commit", "room", "chunk", "push", "repair"]
 /* Per-node timelines survive tab switches (until the page reloads). */
 const memory = {
   timelines: new Map(), seen: new Set(), seenOrder: [], presenter: false, firstSeen: new Map(),
-  valClosed: 0, pkg: null, relaySeen: false, sources: new Map(), storyFed: new Set(),
+  valClosed: 0, pkg: null, relaySeen: false, sources: new Map(), storyFed: new Set(), mode: "live", run: 0,
 };
 
 const LOADED_AT = Date.now();
@@ -479,7 +495,11 @@ export function mount(container, ctx = {}) {
   /* ---- operator toolbar and the uploaded package */
   const split = createSplit({ mini: true, onClose: () => { memory.pkg = null; }, onChange: () => paint() });
   if (memory.pkg) split.restore(memory.pkg.name, memory.pkg.reply);
-  const toolbar = createToolbar({ split, onPackage: (pkg) => { memory.pkg = pkg; } });
+  let replay = null;  // "Mô phỏng" (created with the diagram, below)
+  const toolbar = createToolbar({
+    split, onPackage: (pkg) => { memory.pkg = pkg; },
+    onMode: (m) => setMode(m), onRun: (v) => { memory.run = v; if (replay) replay.load(v); },
+  });
   container.append(toolbar.root);
 
   /* ---- diagram + drawer */
@@ -498,16 +518,65 @@ export function mount(container, ctx = {}) {
       el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng", onclick: () => openDrawer("") }, icon("x", 14))),
     drNow, drH2, drEmpty, drList, drVal);
   const main = el("div", { class: "sy-main" });
-  const narr = el("div", { class: "sy-narr", "data-empty": "" });
-  const diagram = createDiagram(main, { onNode: (id) => openDrawer(drawerId === id ? "" : id), onNarrate: (n) => paintNarration(n) });
+  // the narration line: the chunk's number (a button: its journey), a milestone mark in "Mô phỏng", the words
+  const narrChip = el("button", { class: "sy-narr-k", type: "button", hidden: true, onclick: () => { if (narrChip._sel) selectChunk(narrChip._sel); } });
+  const narrMark = el("i", { class: "sy-narr-m", hidden: true, "aria-hidden": "true" });
+  const narrText = el("span", { class: "sy-narr-t" });
+  const narr = el("div", { class: "sy-narr", "data-empty": "" }, narrChip, narrMark, narrText);
+  const diagram = createDiagram(main, {
+    onNode: (id) => openDrawer(drawerId === id ? "" : id),
+    // in "Mô phỏng" the line tells the replay's current event, not the fleet's
+    onNarrate: (n) => { if (memory.mode !== "sim") paintNarration(n); },
+    onChunk: (c) => selectChunk(c),
+    onRelayout: () => { if (replay) replay.redraw(); },
+  });
   main.insertBefore(narr, diagram.root);
   main.append(drawer);
+
+  /* ---- "Mô phỏng": a recorded release, step by step, with its event list under the diagram */
+  replay = createReplay({
+    diagram,
+    mapNode: (id) => (id === "publisher" ? (topo && topo.publisher) || "publisher" : id),
+    onPick: (ev) => selectChunk({ idx: ev.chunk, version: ev.version }),
+    onNarrate: (n) => { if (memory.mode === "sim") paintNarration(n); },
+    onRuns: (runs, v) => { memory.run = v; toolbar.setSim({ mode: memory.mode, runs, version: v }); },
+    onOpen: (on) => { show(evDrawer, on); if (on) openDrawer(""); },
+  });
+  // the controls sit on the narration line (the diagram keeps the whole height); the event list opens on demand
+  // in a side panel over the diagram's right edge, like a node's details
+  replay.slot(toolbar.runPicker);
+  narr.append(replay.head);
+  const evDrawer = el("aside", { class: "sy-drawer sy-evdrawer", hidden: true, "aria-label": "Danh sách sự kiện" },
+    el("div", { class: "sy-dr-head" },
+      el("div", { style: "flex: 1 1 auto; min-width: 0" }, el("div", { class: "sy-dr-title" }, "Danh sách sự kiện"),
+        el("div", { class: "sy-dr-sub" }, "Bấm một dòng để xem hành trình của khối")),
+      el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng", onclick: () => replay.setOpen(false) }, icon("x", 14))),
+    replay.body);
+  main.append(evDrawer);
+  function paintSimChrome() {
+    const sim = memory.mode === "sim";
+    replay.head.hidden = !sim;
+    narr.classList.toggle("is-sim", sim);
+    if (!sim) replay.setOpen(false);
+  }
+  paintSimChrome();
 
   /* ---- chunks: tiles on the diagram, the matrix in a small card */
   const chunkPanel = createChunkPanel({
     mini: true,
     onJobs: (jobs) => sendChunks(jobs),
     onChange: () => paint(),
+    onPick: (idx) => selectChunk({ idx, version: chunkPanel.version }),
+  });
+  /* ---- one chunk's journey: takes the matrix's place while a chunk is selected */
+  const traceCard = createTraceCard({
+    groupOf: (id) => ((live && (live.peers || []).find((p) => p.id === id)) || {}).group || "",
+    onBack: () => selectChunk(null),
+    onHop: (step) => diagram.highlightHop(step),
+    onData: (d) => {
+      diagram.selectChunk({ idx: d.chunk, version: d.version });
+      diagram.showJourney(journeyOf(d));
+    },
   });
   /* ---- the judge: a compact card under "Kiểm định" (below the diagram where there is no room) */
   let cardDocked = false;
@@ -519,7 +588,7 @@ export function mount(container, ctx = {}) {
   // the judge while it judges, else the chunks while they spread; where the layout has no slot, below the diagram
   const watchCard = createWatchCard();
   const dockStack = el("div", { class: "sy-dock", "aria-label": "Gói, kiểm định, khối và giám sát" },
-    split.root, watchCard.root, verdictCard.root, chunkPanel.root);
+    traceCard.root, split.root, watchCard.root, verdictCard.root, chunkPanel.root);
   diagram.dock(dockStack, (docked) => {
     cardDocked = docked;
     if (!docked) {
@@ -546,12 +615,53 @@ export function mount(container, ctx = {}) {
     presBtn.replaceChildren(icon(memory.presenter ? "minus" : "plus", 14), memory.presenter ? "Hiện khung" : "Toàn màn hình");
   }
   setPresenter(memory.presenter || ctx.params?.get("bare") === "1");
+  toolbar.setSim({ mode: memory.mode, runs: [], version: memory.run });
   const onKey = (e) => {
     if (e.key === "Escape") {
-      if (drawerId) openDrawer("");
+      if (traceCard.active) selectChunk(null);
+      else if (drawerId) openDrawer("");
       else if (memory.presenter) setPresenter(false);
     }
   };
+
+  /* ---- a chunk's journey */
+  /** Open "Hành trình khối N" for { idx, version } (null closes it). */
+  function selectChunk(c) {
+    if (!c || c.idx === null || c.idx === undefined) {
+      const had = traceCard.active;
+      traceCard.close();
+      diagram.selectChunk(null);
+      diagram.showJourney(null);
+      diagram.highlightHop(null);
+      if (had) paint();
+      return;
+    }
+    const s = { idx: Number(c.idx), version: Number(c.version) || chunkPanel.version || 0 };
+    const was = traceCard.sel;
+    if (!was || was.idx !== s.idx || (s.version && was.version !== s.version)) diagram.showJourney(null);
+    diagram.selectChunk(s);
+    traceCard.open(s);
+    paint();
+  }
+
+  /** The trace's hops as diagram hops (node ids, the diagram's colour kinds). */
+  function journeyOf(d) {
+    const kind = { relay: "cross", push: "peer" };
+    return (d.hops || []).map((h) => ({
+      step: h.step, state: h.state, dst: h.dst, kind: kind[h.kind] || h.kind,
+      src: h.src === "publisher" ? (topo && topo.publisher) || "publisher" : h.src,
+    }));
+  }
+
+  /** "live": the diagram follows the fleet; "sim": a recorded run plays on it (the rest of the page stays live). */
+  function setMode(m) {
+    memory.mode = m === "sim" ? "sim" : "live";
+    toolbar.setSim({ mode: memory.mode, runs: [], version: memory.run });
+    paintNarration(null);
+    replay.setActive(memory.mode === "sim", memory.mode === "sim" ? memory.run : 0);
+    paintSimChrome();
+    paint();
+  }
   document.addEventListener("keydown", onKey);
 
   /* ---- timelines */
@@ -807,13 +917,19 @@ export function mount(container, ctx = {}) {
 
   /* ---- chunk tiles */
   /** Where a chunk hop starts on the diagram: a push comes from its room's leader (flow.from when the server
-   *  knows it), "@origin" is the origins' Raft leader. */
-  function chunkSrc(raw, from, dst, f) {
+   *  knows it); "@origin" is the chunk's first home node in the origin (origin_order: the origin list rotated
+   *  by the hash, the node machines ask first, as the trace says), else the origins' Raft leader. */
+  function chunkSrc(raw, from, dst, f, hash) {
     if (raw === "@push") {
       if (from) return String(from);
       const room = ((f.peers || []).find((p) => p.id === dst) || {}).group;
       const lead = (((f.raft && f.raft.rooms) || []).find((r) => r.room === room) || {}).leader;
       if (lead && lead !== dst) return lead;
+    }
+    if (raw === "@origin" && hash) {
+      const ids = (f.origins || []).map((o) => o.id);
+      const n = parseInt(String(hash).slice(0, 8), 16);
+      if (ids.length) return ids[Number.isFinite(n) ? n % ids.length : 0];
     }
     return nodeId(raw, f);
   }
@@ -834,7 +950,7 @@ export function mount(container, ctx = {}) {
     for (const x of f.transfers) {
       if (!x || !x.id || !x.dst) continue;
       const raw = String(x.src || "");
-      const src = chunkSrc(raw, x.from, x.dst, f);
+      const src = chunkSrc(raw, x.from, x.dst, f, x.hash);
       if (!src || src === x.dst) continue;
       const idx = x.chunk === undefined ? null : x.chunk;
       out.push({ id: String(x.id), src, dst: String(x.dst), idx, kind: chunkKind(raw, src, x.dst, f),
@@ -849,7 +965,7 @@ export function mount(container, ctx = {}) {
     const groups = Object.fromEntries((f.peers || []).map((p) => [p.id, p.group]));
     const out = [];
     for (const j of jobs) {
-      const src = chunkSrc(j.src, j.from, j.dst, f);
+      const src = chunkSrc(j.src, j.from, j.dst, f, j.hash);
       if (!src || !j.dst || src === j.dst) { chunkPanel.landed(j); continue; }
       const kind = chunkKind(j.src, src, j.dst, f);
       if (kind === "cross") memory.relaySeen = true;
@@ -868,13 +984,25 @@ export function mount(container, ctx = {}) {
     return `${n(done)}/${n(total)} ${mb ? "MB" : "KB"}`;
   }
 
-  /** The narration line: the hop the diagram names, in plain words. */
+  /** The narration line: the hop the diagram names (or the replay's current event), in plain words. */
   function paintNarration(n) {
     const f = live;
     if (!n || !f) {
       narr.setAttribute("data-empty", "");
-      narr.replaceChildren();
+      narrChip.hidden = true;
+      narrMark.hidden = true;
+      setText(narrText, "");
       narr.removeAttribute("title");
+      return;
+    }
+    if (n.text) {
+      // a milestone of the replay: Raft, the barrier, the judge, the package in the origin
+      narr.removeAttribute("data-empty");
+      narrChip.hidden = true;
+      narrMark.hidden = false;
+      narrMark.style.setProperty("--c", "var(--text-2)");
+      narr.setAttribute("title", n.text);
+      narrText.replaceChildren(n.text);
       return;
     }
     const groups = Object.fromEntries((f.peers || []).map((p) => [p.id, p.group]));
@@ -900,9 +1028,17 @@ export function mount(container, ctx = {}) {
     const tail = extra.length && n.kind ? ` Cùng lúc: ${extra.join(", ")}.` : "";
     narr.removeAttribute("data-empty");
     narr.setAttribute("title", text + tail);
-    const chip = n.kind && n.idx !== null && n.idx !== undefined
-      ? el("span", { class: "sy-narr-k", style: { "--c": CHUNK_KIND[n.kind] || CHUNK_KIND.peer } }, String(n.idx)) : null;
-    narr.replaceChildren(...[chip, el("span", { class: "sy-narr-t" }, text, tail ? el("span", { class: "sy-narr-x" }, tail) : null)].filter(Boolean));
+    const hasChip = !!n.kind && n.idx !== null && n.idx !== undefined;
+    narrChip.hidden = !hasChip;
+    narrMark.hidden = true;
+    if (hasChip) {
+      narrChip._sel = { idx: n.idx, version: n.version || 0 };
+      setText(narrChip, String(n.idx));
+      narrChip.style.setProperty("--c", CHUNK_KIND[n.kind] || CHUNK_KIND.peer);
+      narrChip.setAttribute("aria-label", `Xem hành trình khối ${n.idx}`);
+      narrChip.title = `Xem hành trình khối ${n.idx}`;
+    }
+    narrText.replaceChildren(text, tail ? el("span", { class: "sy-narr-x" }, tail) : "");
   }
 
   /** Per machine: counts of chunks by where they came from, for the release shown (the drawer's summary). */
@@ -944,6 +1080,11 @@ export function mount(container, ctx = {}) {
     let wantChunks = chunksWanted(f);
     const watch = watchCard.update(f);
     let wantWatch = watch.show;
+    // a chunk's journey was asked for: it takes the slot (and the place below the diagram) alone. In "Mô phỏng"
+    // only the journey is shown: the replay's event list already sits under the diagram, and a live card there
+    // would squeeze the diagram on a laptop screen
+    const wantTrace = traceCard.active;
+    if (wantTrace || memory.mode === "sim") { wantPkg = false; wantVal = false; wantChunks = false; wantWatch = false; }
     if (cardDocked) {
       // the slot holds one card: the package, else an alert waiting for a person, else the chunks while they
       // spread, the judge's once answers come in (or it holds), else the post-release watch
@@ -960,8 +1101,9 @@ export function mount(container, ctx = {}) {
     show(watchCard.root, wantWatch);
     show(verdictCard.root, !!wantVal);
     show(chunkPanel.root, wantChunks);
+    show(traceCard.root, wantTrace);
     if (drawerId === "@validation") valView.update(f);
-    show(dockStack, wantPkg || wantChunks || !!wantVal || wantWatch);
+    show(dockStack, wantTrace || wantPkg || wantChunks || !!wantVal || wantWatch);
     const held = !!holdOf(f).waiting;
     show(goBtn, held);
     // relay between rooms: from the frame when it says so, else once a chunk went from one room to another
@@ -1069,6 +1211,7 @@ export function mount(container, ctx = {}) {
   let drawerTimer = 0;
   function openDrawer(id) {
     drawerId = id || "";
+    if (drawerId && replay) replay.setOpen(false);  // one side panel at a time
     const isVal = drawerId === "@validation";
     diagram.setSelected(isVal ? "" : drawerId);
     show(drawer, !!drawerId);
@@ -1299,6 +1442,8 @@ export function mount(container, ctx = {}) {
   }) : null;
   if (ro) ro.observe(diagram.root);
 
+  if (memory.mode === "sim") setMode("sim");  // back on this tab in "Mô phỏng"
+
   const onStory = () => { fromStory(); };
   STORY.onChange = onStory;
   let tick = setInterval(paint, 500);  // touched highlights fade even without new frames
@@ -1327,6 +1472,8 @@ export function mount(container, ctx = {}) {
       document.removeEventListener("keydown", onKey);
       document.documentElement.classList.remove(PRESENTER);
       if (STORY.onChange === onStory) STORY.onChange = null;
+      traceCard.destroy();
+      replay.destroy();
       diagram.destroy();
       chunkPanel.destroy();
       watchCard.destroy();

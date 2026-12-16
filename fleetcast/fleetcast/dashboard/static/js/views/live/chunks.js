@@ -3,11 +3,12 @@
  * architecture diagram (diagram.js sendChunks); this module turns frame.flows into hops and keeps the
  * compact machine × chunk matrix in a collapsible card.
  *
- *   createChunkPanel({ onJobs, onChange, mini }) → { root, update(frame), landed(job), moving, lastFlowAt, open, destroy() }
+ *   createChunkPanel({ onJobs, onChange, onPick, mini }) → { root, update(frame), landed(job), moving, lastFlowAt, open, version, destroy() }
  *     onJobs(jobs)   new hops since the last frame, oldest first: [{ src, dst, idx, key, version, id, from }]
  *                    (src as in the frame: "@origin", "@push", "publisher" or a node id; from: a push's leader;
  *                    id: the hop's transfer id, the same as in frame.transfers)
  *     landed(job)    the tile of a hop has arrived: its matrix cell fills
+ *     onPick(idx)    a chunk's column was clicked: show that chunk's journey
  *     moving         chunks of the shown release moved in the last few seconds, are on their way
  *                    (frame.transfers) or tiles are still flying
  *
@@ -75,6 +76,10 @@ injectCSS("live-chunks", `
 .ckp--mini .ck-c.is-arriving { box-shadow: none; background: color-mix(in srgb, var(--c) 45%, transparent); }
 .ckp--mini .ck-rl { font-size: 10px; line-height: 5px; overflow: visible; color: var(--text-2); }
 .ckp--mini :is(.ck-rc, .ck-key, .ck-head-row) { display: none; }
+/* a column is one chunk: clicking it shows that chunk's journey */
+.ck-mx.is-pick .ck-c { cursor: pointer; }
+.ck-mx.is-pick .ck-c.is-col { box-shadow: inset 0 0 0 1px var(--text-2); }
+.ckp--mini .ck-mx.is-pick .ck-c.is-col:not(.is-have):not(.is-reused) { background: var(--text-3); }
 `);
 
 export function createChunkPanel(opts = {}) {
@@ -97,7 +102,24 @@ export function createChunkPanel(opts = {}) {
     class: "ckp-head", type: "button", "aria-expanded": "false",
     onclick: () => { userSet = rcKey; setOpen(!open); },
   }, title, sum, el("span", { class: "ckp-chev", "aria-hidden": "true" }, icon("chevronDown", 16)));
-  const mx = el("div", { class: "ck-mx", role: "table", "aria-label": "Khối trên từng máy" });
+  const mx = el("div", { class: ["ck-mx", opts.onPick && "is-pick"], role: "table", "aria-label": "Khối trên từng máy" });
+  if (opts.onPick) {
+    mx.title = "Bấm vào một cột để xem hành trình của khối đó";
+    const colOf = (e) => {
+      const c = e.target && e.target.closest ? e.target.closest(".ck-c[data-i]") : null;
+      return c && mx.contains(c) ? c.getAttribute("data-i") : null;
+    };
+    let hot = null;
+    const mark = (i) => {
+      if (i === hot) return;
+      for (const n of mx.querySelectorAll(".ck-c.is-col")) n.classList.remove("is-col");
+      hot = i;
+      if (i !== null) for (const n of mx.querySelectorAll(`.ck-c[data-i="${i}"]`)) n.classList.add("is-col");
+    };
+    mx.addEventListener("click", (e) => { const i = colOf(e); if (i !== null) opts.onPick(Number(i)); });
+    mx.addEventListener("pointermove", (e) => mark(colOf(e)));
+    mx.addEventListener("pointerleave", () => mark(null));
+  }
   const still = el("div", { class: "ck-still", hidden: true, role: "note" },
     el("span", null, "Chuyển động đang tắt, nên khối không bay trên sơ đồ."),
     el("button", { class: "btn btn--sm", type: "button", onclick: () => { const b = document.getElementById("tb-motion"); if (b) b.click(); if (live) update(live); } }, "Bật chuyển động"));
@@ -131,7 +153,7 @@ export function createChunkPanel(opts = {}) {
       const dst = String(x.dst || "");
       const src = String(x.src || "");
       const row = origins.has(dst) ? "@origin" : dst;
-      jobs.push({ src, dst, idx, key: `${row}:${idx}`, version: x.version, file: x.file || "",
+      jobs.push({ src, dst, idx, key: `${row}:${idx}`, version: x.version, file: x.file || "", hash: x.hash ? String(x.hash) : "",
         id: x.id ? String(x.id) : "", from: x.from ? String(x.from) : "" });
     }
     lastSeq = Math.max(lastSeq, top);

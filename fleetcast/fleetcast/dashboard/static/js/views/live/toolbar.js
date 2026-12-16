@@ -11,11 +11,15 @@
  *                           "Báo lỗi bản này" (staff report, POST /api/action/report {note}: an alert at once),
  *                           a damaged system prompt on one app host (POST /api/action/corrupt_prompt {node, on}),
  *                           probing on/off (POST /api/action/monitor {on}) and, in sim, scenes 10 and 11
+ *   Thời gian thực|Mô phỏng the diagram follows the fleet, or plays a recorded release step by step (replay.js);
+ *                           in "Mô phỏng" a picker chooses the run ("Lần phát v17", newest first)
  *   right end               the release in flight: "Duyệt tay" and "Thu hồi" (two-step)
  *
- *   createToolbar({ split, onPackage }) → { root, update(frame), destroy() }
+ *   createToolbar({ split, onPackage, onMode, onRun }) → { root, update(frame), setSim({ mode, runs, version }),
+ *                                                         destroy() }
  *     split       js/views/live/split.js instance that shows the upload on the page (begin/sending/result/fail)
  *     onPackage   ({ name, reply } | null) after an upload, so the page can show it again after a tab switch
+ *     onMode(m)   "live" | "sim" picked; onRun(v) a recorded run picked
  *
  * Risky actions confirm inline in two steps (confirm.js); Esc cancels an armed action, then closes the menu.
  * Toasts repeat the button's words: "Phát hành bản mới" → "Đã phát hành v4", "Cô lập" → "Đã cô lập A1".
@@ -56,7 +60,9 @@ injectCSS("live-toolbar", `
 .tl .switch[aria-checked="true"]::after { transform: translateX(14px); background: var(--on-primary); }
 .tl .switch[disabled] { opacity: 0.45; cursor: not-allowed; }
 .tl-label { font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-2); white-space: nowrap; }
-.tl-judge, .tl-pace { display: inline-flex; align-items: center; gap: 8px; }
+.tl-judge, .tl-pace, .tl-mode { display: inline-flex; align-items: center; gap: 8px; }
+.tl .tl-run { height: 28px; min-width: 128px; font-size: var(--fs-md); }
+.tl .tl-run[hidden] { display: none; }
 .tl-pace { gap: 6px; }
 .tl .tl-pace .seg > button { padding: 0 7px; }
 .tl .seg > button { height: 26px; font-size: var(--fs-md); }
@@ -304,6 +310,32 @@ export function createToolbar(opts = {}) {
   nodeSel.addEventListener("change", () => { arming.disarm(); faultPop._k = ""; repaint(); });
   gwSel.addEventListener("change", () => { arming.disarm(); faultPop._k = ""; repaint(); });
 
+  /* ------------------------------------------- live or a recorded run */
+  let simMode = "live";
+  const modeBtns = [["live", "Thời gian thực", "Sơ đồ theo đúng đội máy lúc này"], ["sim", "Mô phỏng", "Xem lại một lần phát từng bước"]].map(([key, label, tip]) =>
+    el("button", { type: "button", "aria-pressed": String(key === simMode), "data-tip": tip, "data-tip-pos": "bottom", onclick: () => { if (opts.onMode) opts.onMode(key); } }, label));
+  modeBtns.forEach((b, i) => { b._key = i ? "sim" : "live"; });
+  const modeSeg = el("div", { class: "seg", role: "group", "aria-labelledby": `${id}-mode` }, modeBtns);
+  const runSel = el("select", { class: "select tl-run", "aria-label": "Lần phát để xem lại", hidden: true,
+    onchange: () => { if (opts.onRun) opts.onRun(Number(runSel.value) || 0); } });
+  // the run picker sits in the replay's own header (runPicker), so the toolbar stays on one row
+  const modeBox = el("span", { class: "tl-mode" }, el("span", { class: "sr-only", id: `${id}-mode` }, "Cách xem sơ đồ"), modeSeg);
+
+  /** The page's mode and the recorded runs ([{ version }], newest first) with the one shown. */
+  function setSim(o = {}) {
+    simMode = o.mode === "sim" ? "sim" : "live";
+    for (const b of modeBtns) b.setAttribute("aria-pressed", String(b._key === simMode));
+    const runs = o.runs || [];
+    const k = JSON.stringify([simMode, runs.map((r) => r.version), o.version]);
+    if (runSel._k === k) return;
+    runSel._k = k;
+    runSel.hidden = simMode !== "sim";
+    runSel.replaceChildren(...(runs.length ? runs.map((r) => el("option", { value: String(r.version) }, `Lần phát v${r.version}`))
+      : [el("option", { value: "0" }, "Chưa có lần phát")]));
+    runSel.disabled = !runs.length;
+    if (o.version) runSel.value = String(o.version);
+  }
+
   /* ------------------------------------------------- release in flight */
   const flight = el("div", { class: "tl-g tl-g--flight", "aria-label": "Bản đang phát hành" });
 
@@ -312,6 +344,7 @@ export function createToolbar(opts = {}) {
     el("div", { class: "tl-g" }, paceRow, holdRow),
     el("div", { class: "tl-g" }, judgeBox),
     el("div", { class: "tl-g" }, el("span", { class: "tl-anchor" }, faultBtn, faultPop)),
+    el("div", { class: "tl-g" }, modeBox),
     flight);
 
   /* ------------------------------------------------------- menus */
@@ -665,6 +698,8 @@ export function createToolbar(opts = {}) {
 
   return {
     root,
+    setSim,
+    runPicker: runSel,
     update(frame) {
       if (!alive || !frame) return;
       live = frame;

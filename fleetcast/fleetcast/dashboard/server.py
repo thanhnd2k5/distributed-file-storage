@@ -68,7 +68,7 @@ from fleetcast.eventlog import EventLog, LogSink
 from fleetcast.judge import make_judge
 from fleetcast.monitor import Monitor, staff_alert
 from fleetcast.net.base import NetError, RemoteError, pb
-from fleetcast.origin_client import OriginClient, OriginUnavailable
+from fleetcast.origin_client import OriginClient, OriginUnavailable, origin_order
 from fleetcast.package import package_from_bytes
 from fleetcast.peer import ORIGIN, PUSH
 from fleetcast.publisher import (
@@ -133,9 +133,28 @@ def report_threshold() -> int:
         return REPORT_THRESHOLD
 SETTLED_SHOWN = 120.0  # s a decided release stays in frame["release_chunks"]
 KEEP_VALIDATIONS = 6  # versions whose question-by-question validation is kept
+# Per-chunk trace (GET /api/chunks/trace) and recorded runs (GET /api/sim/run): every stored hop
+# of the newest versions, bounded.
+TRACE_VERSIONS = 4  # versions whose hops are kept
+TRACE_HOPS = 64  # hops kept per chunk
+TRACE_CHUNKS = 4096  # chunks kept per version
+TRACE_LOOSE = 512  # chunks stored before their version was known (kept apart, looked up later)
+RUN_EVENTS = 4000  # events at most in one recorded run
+RUN_MARKS = 40  # milestones kept per version
+UPLOAD_LEAD = 300.0  # s before the package is in the origin that its upload may have started
+MARK_EVENTS = {"publish", "raft_commit", "judge_verdict", "tpc_phase1", "tpc_votes"}
 
 
 # ------------------------------------------------------------------ helpers --
+def _wall_ms(event: dict[str, Any]) -> float | None:
+    """An event's wall-clock time (epoch ms), or None."""
+    try:
+        ts = float(event.get("ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    return ts if ts > 0 else None
+
+
 def _short(value: Any) -> str:
     if isinstance(value, str):
         if len(value) == 64 and all(c in "0123456789abcdef" for c in value):
@@ -922,6 +941,16 @@ class Backend:
         # Hops in progress (chunk_fetch / chunk_push until chunk_stored or *_dropped), keyed
         # "<receiver>|<hash>", for an animation that follows the transfer (frame["transfers"]).
         self.transfers: dict[str, dict[str, Any]] = {}
+        # Per-chunk trace: the version that introduced a chunk -> its hash -> the hops that stored
+        # it (oldest first); the last TRACE_VERSIONS versions. Version 0 holds the chunks stored
+        # before their manifest was known. run_marks: a release's milestones, by version.
+        self.hop_log: dict[int, dict[str, deque[dict[str, Any]]]] = {}
+        self.run_marks: dict[int, list[dict[str, Any]]] = {}
+        self.mark_seen: set[tuple[Any, ...]] = set()
+        self.tx_version: dict[str, int] = {}
+        self.room_leaders: dict[str, str] = {}  # room -> leader, from the last frame
+        self.trace_peers: list[dict[str, Any]] = []  # machines of the last frame (id, alive, active)
+        self.trace_frame_at = float("-inf")
         self.link_free: dict[str, float] = {}  # sender -> when its last big hop landed
         self.raft_seen: set[int] = set()
         self.manifests: dict[int, dict[str, Any]] = {}
@@ -995,7 +1024,7 @@ class Backend:
         self.transfers[key] = {"id": key, "src": src, "dst": dst, "kind": kind, "hash": digest,
                                "chunk": index, "version": version, "file": path,
                                "bytes": int(event.get("bytes") or spec.chunk_size),
-                               "t_req": self.event_time(event)}
+                               "t_req": self.event_time(event), "ts_req": _wall_ms(event)}
 
     def link_rate(self, node: str) -> float:
         """Upload cap of a node as the dashboard set it (0 = none): pace, else the spec's rate."""
@@ -1023,6 +1052,11 @@ class Backend:
         out = []
         by_sender: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for hop in self.transfers.values():
+            if hop.get("chunk") is None:
+                # started before this dashboard read the version's manifest: place it now
+                version, index, path = self.chunk_place(hop["hash"])
+                if index is not None:
+                    hop.update(chunk=index, version=version, file=path)
             by_sender[hop["src"]].append(hop)
         origin_links = max(1, len(self._origin_id_set()))
         for sender, hops in by_sender.items():
@@ -1103,10 +1137,15 @@ class Backend:
             if event.get("ms") is not None:
                 flow["ms"] = event.get("ms")
             self.flows.append(flow)
+            self.note_hop(event, node, source, digest, size, version, hop)
         elif ev == "peer_state":
             self.last_progress[node] = event
         elif ev in VALIDATION_EVENTS:
             self.on_validation(ev, event)
+            if ev == "judge_verdict":
+                self.note_mark(ev, node, event)
+        elif ev in MARK_EVENTS:
+            self.note_mark(ev, node, event)
         elif ev in ("gateway_view", "user_reply", "shadow_reply"):
             seen = self.gateway_seen.setdefault(node, {"current": None, "trial": None,
                                                        "current_index": 0, "delivered": 0,
@@ -1185,6 +1224,338 @@ class Backend:
             return None, None, None
         index, path = self.positions(version).get(digest, (None, None))
         return version, index, path
+
+    # ------------------------------------------------------- chunk trace --
+    def note_hop(self, event: dict[str, Any], node: str, source: Any, digest: str, size: int,
+                 version: int | None, hop: dict[str, Any] | None) -> None:
+        """Log one stored hop of a chunk (``GET /api/chunks/trace``, ``GET /api/sim/run``).
+
+        ``@origin`` is drawn from the chunk's first home node (``origin_order``): the event does
+        not say which origin node served it, so the hop carries ``via_origin_home``. Times:
+        ``t_req`` (asked), ``t_move`` (bytes start moving on the sender's paced link, an
+        estimate), ``t_land`` (stored), on the frame clock; ``ts_req``/``ts_land`` wall clock ms.
+        """
+        spec = self.current_spec()
+        rec: dict[str, Any] = {"dst": node, "bytes": size, "t_land": self.event_time(event),
+                               "ts_land": _wall_ms(event)}
+        sender = str(source or "")
+        if source == ORIGIN:
+            home = origin_order(digest, spec.origin_ids())
+            rec.update(src=home[0] if home else ORIGIN, kind="origin", via_origin_home=True)
+        elif source == "publisher":
+            rec.update(src="publisher", kind="upload")
+        elif source == PUSH:
+            sender = hop["src"] if hop is not None and hop.get("kind") == "push" else ""
+            rec.update(src=sender or self.room_leaders.get(spec.group_of(node)) or PUSH, kind="push")
+        else:
+            a, b = spec.group_of(sender), spec.group_of(node)
+            rec.update(src=sender, kind="relay" if a and b and a != b else "peer")
+        if event.get("ms") is not None:
+            with suppress(TypeError, ValueError):
+                rec["ms"] = round(float(event["ms"]), 1)
+        if hop is not None:
+            # the two events are mapped onto the frame clock one by one: a few ms of skew must not
+            # put the request after the landing
+            rec["t_req"] = min(hop["t_req"], rec["t_land"])
+            ts_req = hop.get("ts_req")
+            rec["ts_req"] = min(ts_req, rec["ts_land"]) if ts_req and rec["ts_land"] else ts_req
+        elif rec.get("ms") is not None:
+            rec["t_req"] = round(rec["t_land"] - rec["ms"] / 1000, 3)
+            if rec["ts_land"]:
+                rec["ts_req"] = round(rec["ts_land"] - rec["ms"], 1)
+        rate = self.link_rate(ORIGIN if source == ORIGIN else sender) if sender else 0.0
+        if rec.get("t_req") is not None:
+            moving = size / rate if rate > 0 and size >= 16 * 1024 else 0.0
+            rec["t_move"] = round(max(rec["t_req"], rec["t_land"] - moving), 3)
+        key = int(version or 0)
+        bucket = self.hop_log.get(key)
+        if bucket is None:
+            bucket = self.hop_log[key] = {}
+            for old in sorted(v for v in self.hop_log if v)[:-TRACE_VERSIONS]:
+                del self.hop_log[old]
+        hops = bucket.get(digest)
+        if hops is None:
+            if len(bucket) >= (TRACE_CHUNKS if key else TRACE_LOOSE):
+                bucket.pop(next(iter(bucket)))
+            hops = bucket[digest] = deque(maxlen=TRACE_HOPS)
+        hops.append(rec)
+
+    def note_mark(self, ev: str, node: str, event: dict[str, Any]) -> None:
+        """A release milestone for its recorded run: the package in the origin, the Raft commands
+        about the version, the judge's verdict, the readiness barrier (first of each)."""
+        result = event.get("result") if isinstance(event.get("result"), dict) else {}
+        txid = str(event.get("txid") or result.get("txid") or "")
+        version = event.get("version") or result.get("version")
+        if not version and txid:
+            version = (self.tx_version.get(txid) or (0, 0))[0]
+        try:
+            version = int(version or 0)
+        except (TypeError, ValueError):
+            return
+        if not version:
+            return
+        kind, text, key = "", "", ()
+        if ev == "publish":
+            kind, key = "upload", ("publish",)
+            text = f"Gói v{version} đã vào kho gốc: {event.get('chunks')} khối"
+        elif ev == "raft_commit" and not event.get("rejected"):
+            cmd, index = event.get("cmd"), event.get("index")
+            words = {"create_version": f"tạo v{version}", "set_trial": f"đưa v{version} vào phòng thử",
+                     "approve": f"duyệt v{version}", "verdict": f"ghi phán quyết v{version}",
+                     "tpc_start": f"mở hàng rào cho v{version}", "revoke": f"thu hồi v{version}"}
+            key = ("raft", index)
+            if cmd == "tpc_decide":
+                kind = "raft"
+                text = (f"Ghi Raft #{index}: chốt, v{version} thành bản hiện hành"
+                        if result.get("decision") == "commit" else f"Ghi Raft #{index}: huỷ hàng rào")
+            elif cmd in words:
+                kind, text = "raft", f"Ghi Raft #{index}: {words[cmd]}"
+        elif ev == "judge_verdict":
+            kind, key = "judge", ("verdict",)
+            word = "đạt" if event.get("verdict") == "pass" else "trượt"
+            text = f"Giám khảo: {word} {event.get('passed')}/{event.get('total')}"
+        elif ev == "tpc_phase1":
+            n = len(event.get("participants") or [])
+            if txid:
+                self.tx_version[txid] = (version, n)
+                while len(self.tx_version) > 64:
+                    self.tx_version.pop(next(iter(self.tx_version)))
+            kind, key = "barrier", ("phase1", txid)
+            text = f"Hàng rào: hỏi {n} máy đã đủ khối chưa"
+        elif ev == "tpc_votes":
+            yes = len(event.get("yes") or [])
+            n = (self.tx_version.get(txid) or (0, 0))[1]
+            of = f"/{n}" if n else ""
+            kind, key = "barrier", ("votes", txid)
+            text = (f"Hàng rào: {yes}{of} máy sẵn sàng" if not event.get("reason")
+                    else f"Hàng rào: mới {yes}{of} máy sẵn sàng, chưa chốt")
+        if not kind or (version, *key) in self.mark_seen:
+            return
+        self.mark_seen.add((version, *key))
+        marks = self.run_marks.setdefault(version, [])
+        if len(marks) < RUN_MARKS:
+            marks.append({"kind": kind, "text": text, "node": node, "t": self.event_time(event),
+                          "ts": _wall_ms(event)})
+        old = sorted(self.run_marks)[:-(TRACE_VERSIONS + 2)]
+        if old:
+            for v in old:
+                del self.run_marks[v]
+            self.mark_seen = {k for k in self.mark_seen if k[0] in self.run_marks}
+
+    def trace_versions(self) -> list[int]:
+        """Versions with hops in the log, newest first."""
+        return sorted((v for v, bucket in self.hop_log.items() if v and bucket), reverse=True)
+
+    def hops_of(self, digest: str) -> list[dict[str, Any]]:
+        """Every logged hop of one chunk, in landing order."""
+        found: list[dict[str, Any]] = []
+        for key in {int(self.version_of(digest) or 0), 0}:
+            found.extend((self.hop_log.get(key) or {}).get(digest, ()))
+        return sorted(found, key=lambda h: (h["t_land"], h.get("t_req") or h["t_land"]))
+
+    def peers_now(self) -> list[dict[str, Any]]:
+        """The machines (id, room, alive, active version) as the last frame had them."""
+        if time.monotonic() - self.trace_frame_at > 1.0:
+            with suppress(Exception):
+                self.frame()
+        return self.trace_peers
+
+    def _trace_version(self, version: int) -> int:
+        if version:
+            return int(version)
+        runs = self.trace_versions()
+        return runs[0] if runs else max(self.manifests, default=0)
+
+    def chunk_trace(self, version: int = 0, chunk: str = "") -> dict[str, Any]:
+        """``GET /api/chunks/trace?version=&chunk=<index or hash>``: one chunk's journey (stored
+        hops in time order, then the hops in progress), who holds it and who still misses it, the
+        hops by kind and plain reasons for the route. Without ``chunk``: the version's chunks
+        with their holder counts."""
+        version = self._trace_version(version)
+        manifest = self.manifest_for(version) if version else None
+        if manifest is None:
+            raise HTTPException(404, f"không có phiên bản v{version}" if version else "chưa có phiên bản nào")
+        chunks = list(manifest.get("chunks", []))
+        sizes = manifest.get("sizes", {})
+        position = self.positions(version)
+        peers = self.peers_now()
+        spec = self.current_spec()
+        origin_ids = spec.origin_ids()
+        held: dict[int, set[str]] = {}
+
+        def holds(v: int) -> set[str]:
+            if v not in held:
+                held[v] = set((self.manifest_for(v) or {}).get("chunks", []))
+            return held[v]
+
+        def holders(digest: str) -> tuple[list[str], list[str]]:
+            stored = self.chunk_holders.get(digest, ())
+            have = [p["id"] for p in peers
+                    if p["id"] in stored or (p["active"] and digest in holds(p["active"]))]
+            missing = [p["id"] for p in peers if p["alive"] and p["id"] not in have]
+            return have, missing
+
+        if not chunk:
+            listing = []
+            for i, digest in enumerate(chunks):
+                have, missing = holders(digest)
+                listing.append({"index": i, "hash": digest, "file": position.get(digest, (0, None))[1],
+                                "bytes": sizes.get(digest), "holders": len(have), "missing": len(missing),
+                                "hops": len(self.hops_of(digest))})
+            return {"version": version, "machines": len(peers), "chunks": listing}
+        text = str(chunk).strip()
+        if text.isdigit() and int(text) < len(chunks):
+            index = int(text)
+        elif text in chunks:
+            index = chunks.index(text)
+        else:
+            raise HTTPException(404, f"v{version} không có khối {text[:16]}")
+        digest = chunks[index]
+        path = position.get(digest, (0, None))[1]
+        entry = next((f for f in manifest.get("files", []) if f.get("path") == path), {})
+        own = list(entry.get("chunks", []))
+        done = self.hops_of(digest)
+        hops = [{**h, "state": "done", "step": i + 1} for i, h in enumerate(done)]
+        now = self.now()
+        moving = []
+        for x in self.transfer_frame():
+            if x.get("hash") != digest:
+                continue
+            item = {k: x.get(k) for k in ("src", "dst", "kind", "bytes", "t_req", "ts_req", "t_start",
+                                          "t_end")}
+            if item["src"] == ORIGIN:
+                home = origin_order(digest, origin_ids)
+                item.update(src=home[0] if home else ORIGIN, via_origin_home=True)
+            started = now >= x["t_start"]
+            span = max(0.05, x["t_end"] - x["t_start"])
+            item["state"] = "moving" if started else "waiting"
+            item["progress"] = round(min(1.0, max(0.0, (now - x["t_start"]) / span)), 3) if started else 0.0
+            moving.append(item)
+        moving.sort(key=lambda h: (h["t_start"], h["t_req"] or 0))
+        hops += [{**h, "step": len(hops) + i + 1} for i, h in enumerate(moving)]
+        counts = {k: 0 for k in ("upload", "origin", "relay", "peer", "push")}
+        for h in done:
+            counts[h["kind"]] = counts.get(h["kind"], 0) + 1
+        have, missing = holders(digest)
+        return {
+            "version": version, "chunk": index, "hash": digest, "file": path, "size": sizes.get(digest),
+            "file_pos": own.index(digest) + 1 if digest in own else None, "file_chunks": len(own) or None,
+            "chunks": len(chunks), "introduced": self.version_of(digest),
+            "relay": spec.relay_active(),
+            "home_room": spec.home_room(digest) if spec.relay_active() else None,
+            "home_origins": origin_order(digest, origin_ids)[:2], "leaders": dict(self.room_leaders),
+            "now": now, "now_ms": round(time.time() * 1000), "hops": hops, "counts": counts,
+            "holders": {"have": have, "missing": missing, "machines": len(peers),
+                        "origins": sorted(set(self.chunk_holders.get(digest, ())) & set(origin_ids))},
+            "why": self.route_reasons(digest, index, done, spec),
+        }
+
+    def route_reasons(self, digest: str, index: int, hops: list[dict[str, Any]],
+                      spec: ClusterSpec) -> list[str]:
+        """"Vì sao đi đường này": plain reasons from the spec (home origin nodes, home room) and
+        the kinds of the hops that happened. A hop whose reason is not known gets none."""
+        out: list[str] = []
+
+        def add(text: str) -> None:
+            if text not in out:
+                out.append(text)
+
+        name = f"khối {index}"
+        leaders = self.room_leaders
+        relay = spec.relay_active()
+        home_room = spec.home_room(digest) if relay else ""
+        homes = origin_order(digest, spec.origin_ids())[:2]
+        uploads = [h["dst"] for h in hops if h["kind"] == "upload"]
+        if uploads and len(homes) == 2 and set(uploads) <= set(homes):
+            add(f"{homes[0]} và {homes[1]} là hai nút nhà của {name} trong kho gốc, nên người phát hành "
+                "gửi khối lên đúng hai nút này")
+        for h in hops:
+            if h["kind"] != "origin":
+                continue
+            dst, room = h["dst"], spec.group_of(h["dst"])
+            if relay and room == home_room and leaders.get(room) == dst:
+                add(f"{dst} là trưởng phòng {room} và phòng {room} là phòng nhà của {name}, nên chỉ "
+                    f"{dst} lấy khối này từ kho gốc")
+            elif relay and room and room != home_room:
+                add(f"{dst} không lấy được {name} qua relay từ phòng {home_room}, nên xuống kho gốc")
+            elif not relay and room and not (spec.flat or spec.direct):
+                add(f"{dst} lấy từ kho gốc vì lúc đó chưa máy nào trong phòng {room} có {name}")
+        if homes and any(h["kind"] == "origin" for h in hops):
+            add(f"Trong kho gốc, {homes[0]} là nút nhà đầu tiên của {name}, nên máy hỏi {homes[0]} trước")
+        for h in hops:
+            if h["kind"] == "relay":
+                add(f"{h['dst']} lấy từ {h['src']} qua relay thay vì xuống kho gốc")
+        for kind, verb in (("peer", "lấy từ"), ("push", "nhận từ")):
+            by_src: dict[str, list[str]] = {}
+            for h in hops:
+                if h["kind"] == kind:
+                    by_src.setdefault(h["src"], []).append(h["dst"])
+            for src, dsts in by_src.items():
+                how = " (trưởng phòng đẩy sang)" if kind == "push" else ""
+                add(f"{', '.join(dsts)} {verb} {src} trong phòng{how}")
+        return out[:10]
+
+    def run_hops(self, version: int) -> list[tuple[str, dict[str, Any]]]:
+        """(hash, hop) of every logged hop of the chunks a version introduced."""
+        recs: list[tuple[str, dict[str, Any]]] = []
+        for key in dict.fromkeys((version, 0)):
+            for digest, hops in (self.hop_log.get(key) or {}).items():
+                if key == 0 and self.version_of(digest) != version:
+                    continue
+                recs.extend((digest, h) for h in hops)
+        return recs
+
+    def sim_run(self, version: int = 0) -> dict[str, Any]:
+        """``GET /api/sim/run?version=``: one release as an ordered list of events, times in
+        seconds from the run start (its first hop): every stored hop (``t_req`` asked,
+        ``t_start`` bytes start moving, ``t_end`` stored) and the milestones the dashboard saw
+        (upload, Raft, judge, barrier). ``runs``: the versions that can be replayed."""
+        runs = self.trace_versions()
+        version = int(version or 0) or (runs[0] if runs else 0)
+        listed = [{"version": v, "hops": len(self.run_hops(v))} for v in runs]
+        if version and version not in runs and version not in self.run_marks:
+            raise HTTPException(404, f"chưa ghi lại lần phát v{version}")
+        positions = self.positions(version) if version else {}
+        recs = self.run_hops(version) if version else []
+        marks = list(self.run_marks.get(version, [])) if version else []
+        # A chunk the version shares with an earlier one (an unchanged file) is logged under its hash, so its
+        # hops from that earlier release would open this run minutes early: with the package's arrival in the
+        # origin known, keep only the upload into the origin just before it and every hop after it.
+        published = [m["t"] for m in marks if m["kind"] == "upload"]
+        if published:
+            cut = min(published)
+            recs = [(d, h) for d, h in recs if h["t_land"] >= cut - 1.0
+                    or (h["kind"] == "upload" and h["t_land"] >= cut - UPLOAD_LEAD)]
+        starts = [h.get("t_req") if h.get("t_req") is not None else h["t_land"] for _, h in recs]
+        t0 = min(starts or [m["t"] for m in marks] or [self.now()])
+        if marks and starts:
+            t0 = min(t0, min(m["t"] for m in marks))
+        rel = lambda t: round(max(0.0, t - t0), 3)  # noqa: E731
+        hop_events = []
+        for digest, h in recs:
+            t_req = h.get("t_req") if h.get("t_req") is not None else h["t_land"]
+            item = {"type": "hop", "kind": h["kind"], "src": h["src"], "dst": h["dst"],
+                    "chunk": positions.get(digest, (None, None))[0], "hash": digest,
+                    "file": positions.get(digest, (None, None))[1], "bytes": h["bytes"],
+                    "t_req": rel(t_req), "t_start": rel(h.get("t_move", t_req)), "t_end": rel(h["t_land"])}
+            if h.get("via_origin_home"):
+                item["via_origin_home"] = True
+            hop_events.append(item)
+        hop_events.sort(key=lambda e: (e["t_start"], e["t_end"]))
+        truncated = len(hop_events) + len(marks) > RUN_EVENTS
+        if truncated:
+            hop_events = hop_events[:max(0, RUN_EVENTS - len(marks))]
+        mark_events = [{"type": "mark", "kind": m["kind"], "text": m["text"], "node": m["node"],
+                        "t": rel(m["t"]), "t_start": rel(m["t"]), "t_end": rel(m["t"])} for m in marks]
+        events = sorted(hop_events + mark_events,
+                        key=lambda e: (e["t_start"], e["type"] == "hop", e["t_end"]))
+        for i, e in enumerate(events):
+            e["i"] = i
+        moving = sum(1 for x in self.transfers.values() if version and x.get("version") == version)
+        return {"version": version, "runs": listed, "events": events, "truncated": truncated,
+                "duration": max((e["t_end"] for e in events), default=0.0), "moving": moving,
+                "t0_ms": round(time.time() * 1000 - (self.now() - t0) * 1000),
+                "relay": self.current_spec().relay_active()}
 
     # ------------------------------------------------------- validation --
     def on_validation(self, ev: str, event: dict[str, Any]) -> None:
@@ -1307,6 +1678,12 @@ class Backend:
         if pending is not None and pending[0] in self.manifests:
             self.pending_manifest = None
         frame["release_chunks"] = self.release_chunks(frame)
+        # for the chunk trace (holders, who pushed): the machines and room leaders of this frame
+        self.trace_peers = [{"id": p.get("id"), "group": p.get("group"), "alive": bool(p.get("alive")),
+                             "active": int(p.get("active") or 0)} for p in frame.get("peers") or []]
+        self.room_leaders = {r["room"]: r["leader"] for r in (frame.get("raft") or {}).get("rooms") or []
+                             if r.get("room") and r.get("leader")}
+        self.trace_frame_at = time.monotonic()
         frame["validation"] = self.validation_frame()
         frame["hold"] = self.hold_frame(frame.get("validator") or {})
         return frame
@@ -1629,9 +2006,10 @@ class SimBackend(Backend):
     mode = "sim"
 
     def __init__(self, weights: int = 4 * MIB, peer_rate: float = 2 * MIB,
-                 origin_rate: float = 1.5 * MIB, apps: str = "last"):
+                 origin_rate: float = 1.5 * MIB, apps: str = "last", relay: bool = False):
         super().__init__()
         self.apps = apps  # demo_spec(apps=...): "all" = every machine runs the assistant
+        self.relay = relay  # relay chunks between room leaders (ClusterSpec.relay), as deploy/ does
         self.weights = weights
         self.peer_rate = peer_rate
         self.origin_rate = origin_rate
@@ -1642,7 +2020,7 @@ class SimBackend(Backend):
 
     def default_spec(self) -> ClusterSpec:
         return demo_spec(timing="fast", chunk_size=64 * 1024, peer_rate=self.peer_rate,
-                         origin_rate=self.origin_rate, apps=self.apps)
+                         origin_rate=self.origin_rate, apps=self.apps, relay=self.relay)
 
     def make_cluster(self, spec: ClusterSpec | None = None, bugs: Bugs = Bugs(),
                      judge: Any = None, hold_stop: bool = False, **kwargs: Any) -> DashCluster:
@@ -2840,7 +3218,7 @@ def _json(data: Any) -> str:
 
 
 def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "logs",
-               apps: str = "last") -> FastAPI:
+               apps: str = "last", relay: bool = False) -> FastAPI:
     if mode not in ("sim", "live"):
         raise ValueError("mode must be 'sim' or 'live'")
     if mode == "live" and not spec_path:
@@ -2848,7 +3226,8 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        backend: Backend = SimBackend(apps=apps) if mode == "sim" else LiveBackend(spec_path, logs)
+        backend: Backend = (SimBackend(apps=apps, relay=relay) if mode == "sim"
+                            else LiveBackend(spec_path, logs))
         await backend.start()
         app.state.backend = backend
         try:
@@ -2918,6 +3297,17 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
     async def component(node: str, version: int = 0) -> Response:
         """One component in full; ``?version=`` picks the release of an origin's placement map."""
         return Response(_json(await backend_of().component(node, version)), media_type="application/json")
+
+    @app.get("/api/chunks/trace")
+    async def chunk_trace(version: int = 0, chunk: str = "") -> Response:
+        """One chunk's journey (``?chunk=<index or hash>``), or the version's chunks with their
+        holder counts (no ``chunk``); ``version`` 0 = the newest version with hops."""
+        return Response(_json(backend_of().chunk_trace(version, chunk)), media_type="application/json")
+
+    @app.get("/api/sim/run")
+    async def sim_run(version: int = 0) -> Response:
+        """A recorded release for the step-by-step replay: its hops and milestones in order."""
+        return Response(_json(backend_of().sim_run(version)), media_type="application/json")
 
     @app.post("/api/release/demo")
     async def release_demo(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
@@ -3041,10 +3431,11 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
 
 
 def serve(mode: str = "sim", host: str = "127.0.0.1", port: int = 8080,
-          spec_path: str | None = None, logs: str = "logs", apps: str = "last") -> None:
+          spec_path: str | None = None, logs: str = "logs", apps: str = "last",
+          relay: bool = False) -> None:
     import uvicorn
 
     if mode == "live" and not spec_path:
         raise SystemExit("dashboard --mode live needs --spec cluster.json")
     print(f"FleetCast dashboard ({mode}) on http://{host}:{port}", flush=True)
-    uvicorn.run(create_app(mode, spec_path, logs, apps), host=host, port=port, log_level="warning")
+    uvicorn.run(create_app(mode, spec_path, logs, apps, relay), host=host, port=port, log_level="warning")

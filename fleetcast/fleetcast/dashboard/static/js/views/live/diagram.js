@@ -8,21 +8,29 @@
  *     paint(views, { touched })  views[id] = { parts: [{ t, tone }], vc, ring: { p, c } | null, lead, off, cut }
  *     play(messages, opts)       messages [{ from, to[], label, mk, w, v?, n? }]; waves play one after the
  *                                other, a wave in parallel; opts { instant, onDone } → { finish(), cancel() }
- *     sendChunks(jobs, { onLand })  numbered chunk tiles along the connectors, one hop each: jobs [{ src, dst,
- *                                idx, key, id?, kind: origin | peer | cross | upload }]. A job whose id matches a
- *                                transfer on screen lands that tile; any other job is queued (≥ 900 ms a hop, a hop
- *                                out of a machine waits until the same chunk has landed there); onLand(job) on arrival
+ *     sendChunks(jobs, { onLand })  numbered chunk blocks along the connectors, one hop each: jobs [{ src, dst,
+ *                                idx, key, id?, version?, kind: origin | peer | cross | upload }]. A job whose id
+ *                                matches a transfer on screen lands that block; any other job is queued (≥ 900 ms a
+ *                                hop, a hop out of a machine waits until the same chunk has landed there); onLand(job)
+ *                                on arrival
  *     syncTransfers(list, t, { onLand })  the hops in progress (frame.transfers, mapped to node ids: [{ id, src,
- *                                dst, idx, kind, t_start, t_end, bytes }], times on the frame clock t): a tile waits
- *                                at the sender until t_start, then moves with (now − t_start) / (t_end − t_start),
- *                                easing to a stop near the end until its flow arrives; a hop that disappears with no
- *                                flow fades out
+ *                                dst, idx, version, kind, t_start, t_end, bytes }], times on the frame clock t): a
+ *                                block waits at the sender until t_start, then moves with (now − t_start) / (t_end −
+ *                                t_start), easing to a stop near the end until its flow arrives; a hop that
+ *                                disappears with no flow fades out
  *     setRelay(on)               show the relay arcs between the room leaders (cross-room hops always use them)
- *     opts.onNarrate(n)          the hop worth naming right now (relay first, then kho gốc, then inside a room),
- *                                n = { idx, src, dst, kind, done, bytes, others, waiting } or null when nothing
- *                                moves; called when it changes. Only that hop carries a byte counter; lesser hops
- *                                moving at the same time are dimmed; hops waiting at a sender show as one
- *                                "+n chờ" badge on it
+ *     opts.onNarrate(n)          the hop worth naming right now (the selected chunk's, then relay, then kho gốc, then
+ *                                inside a room), n = { idx, version, src, dst, kind, done, bytes, others, waiting } or
+ *                                null when nothing moves; called when it changes. Only that hop carries a byte
+ *                                counter; lesser hops moving at the same time are dimmed; hops waiting at a sender
+ *                                show as a small stack of mini blocks by it
+ *     opts.onChunk({ idx, version, src, dst, kind })  a block (or a waiting stack) was clicked or Entered
+ *     selectChunk({ idx, version } | null)  every other block and trail steps back to about a quarter
+ *     showJourney(hops | null)   a chunk's hops [{ step, src, dst, kind, state: done | moving | waiting }]: each along
+ *                                its route in the hop colour with its step number; highlightHop(step | null)
+ *     setReplay(on), replayDraw(items)  "Mô phỏng": the fleet's own hops are not drawn; items [{ key, src, dst, kind,
+ *                                idx, version, p, cur }] are blocks at p (0..1) along their routes; flash(ids)
+ *     opts.onRelayout()          after a new layout (a replay that is paused draws itself again)
  *     dock(node, onDock(bool))   keep node in the free slot of the right column (under "Kiểm định"); onDock(false)
  *                                when the layout has no such slot (narrow): the caller places it elsewhere
  *     wouldDock(extraH)          whether the slot would exist with the canvas extraH px taller
@@ -31,7 +39,7 @@
  *
  * A room is a ring: its machines sit on a circle, the room leader (crown) at the top facing the origins and
  * the other leaders, the app host at the foot facing the customers' lane (system.js puts the leader first).
- * Chunks move in three colours: kho gốc → trưởng phòng in blue (one trunk dropping onto every leader), trưởng
+ * Chunks move as small isometric blocks numbered with their chunk, in the legend's colours: kho gốc → trưởng phòng in blue (one trunk dropping onto every leader), trưởng
  * phòng → trưởng phòng in purple (arcs over the rooms: the relay), and inside a room in orange (chords across
  * the ring).
  *
@@ -172,34 +180,81 @@ injectCSS("diagram", `
   filter: drop-shadow(0 0 4px color-mix(in srgb, var(--cat-network) 70%, transparent));
 }
 .dg-svg--tiles { z-index: 6; }
-/* a tile: a light chip with the trail's colour as its border, so it stands out on its own coloured trail */
-.dg-ct rect { fill: var(--panel); stroke-width: 2; filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.25)); }
-.dg-ct text { font-size: 11px; font-weight: 700; text-anchor: middle; dominant-baseline: central; font-variant-numeric: tabular-nums; }
-.dg-ct.is-cross rect { stroke-width: 2.5; }
-.dg-ct.is-cross text { font-size: 12px; }
+/* a chunk block: solid faces in the hop colour (front), lighter (top), darker (side), the number in white */
+.dg-pk {
+  --pk-front: var(--c);
+  --pk-top: color-mix(in srgb, var(--c) 65%, #fff);
+  --pk-side: color-mix(in srgb, var(--c) 80%, #000);
+  --pk-edge: color-mix(in srgb, var(--c) 55%, #000);
+  transition: opacity 400ms var(--ease, ease);
+}
+[data-theme="dark"] .dg-pk {
+  /* the dark theme's hop colours are light: a deeper front keeps the white number readable */
+  --pk-front: color-mix(in srgb, var(--c) 62%, #000);
+  --pk-top: color-mix(in srgb, var(--c) 92%, #fff);
+  --pk-side: color-mix(in srgb, var(--c) 42%, #000);
+  --pk-edge: color-mix(in srgb, var(--c) 30%, #000);
+}
+.dg-pk[role="button"] { pointer-events: auto; cursor: pointer; outline: none; }
+.dg-pk .pk-front { fill: var(--pk-front); }
+.dg-pk .pk-top { fill: var(--pk-top); }
+.dg-pk .pk-side { fill: var(--pk-side); }
+.dg-pk :is(.pk-front, .pk-top, .pk-side) { stroke: var(--pk-edge); stroke-width: 0.75; stroke-linejoin: round; }
+.dg-pk .pk-shadow { fill: rgb(0 0 0 / 0.2); stroke: none; }
+[data-theme="dark"] .dg-pk .pk-shadow { fill: rgb(0 0 0 / 0.55); }
+.dg-pk .pk-num {
+  fill: #fff; font-size: 12px; font-weight: 700; text-anchor: middle; dominant-baseline: central;
+  font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.dg-pk.is-lg .pk-num { font-size: 13px; }
+.dg-pk .pk-ring { fill: none; stroke: var(--accent, #338ced); stroke-width: 2; opacity: 0; }
+.dg-pk:focus-visible .pk-ring, .dg-qs:focus-visible .dg-qs-ring { opacity: 1; }
+.dg-pk.is-cur .pk-ring { opacity: 1; stroke: var(--text); stroke-width: 1.5; }
+/* landing: the block shrinks and fades into the receiver's tile */
+.dg-pk .pk-body { transform-box: fill-box; transform-origin: center; transition: transform 300ms var(--ease, ease), opacity 300ms var(--ease, ease); }
+.dg-pk.is-sink .pk-body { transform: scale(0.3); opacity: 0; }
+.dg-pk.is-sink .dg-pk-note { opacity: 0; }
+.dg-pk-note {
+  font-size: 11px; font-weight: 600; fill: var(--text); text-anchor: middle; dominant-baseline: alphabetic;
+  paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round;
+}
 .dg-ctrail { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; opacity: 0.55; transition: opacity 900ms var(--ease, ease); }
 .dg-ctrail.is-cross { stroke-width: 3.5; opacity: 0.8; }
 /* while a more important hop moves (the one the narration names), the others step back */
 .dg-ctrail.is-dim { opacity: 0.18; }
 .dg-ctrail.is-out { opacity: 0; }
-/* a hop waiting in the sender's queue: dashed chip at the sender, its route dotted */
-.dg-ct { transition: opacity 500ms var(--ease, ease); }
-.dg-ct.is-q rect { stroke-dasharray: 3 2; }
-.dg-ct.is-q { opacity: 0.85; }
-.dg-ct.is-dim { opacity: 0.4; }
-.dg-ct.is-out { opacity: 0; }
+.dg-pk.is-dim { opacity: 0.4; }
+.dg-pk.is-out { opacity: 0; }
+/* a chunk is selected: every other block and trail at about a quarter */
+.dg-pk.is-faded, .dg-qs.is-faded { opacity: 0.25; }
+.dg-ctrail.is-faded { opacity: 0.12; }
 .dg-cguide { fill: none; stroke-width: 1.5; stroke-dasharray: 1 5; stroke-linecap: round; opacity: 0.55; transition: opacity 500ms var(--ease, ease); }
 .dg-cguide.is-out { opacity: 0; }
-/* hops waiting at a sender: one small dashed badge by the sender's tile ("+3 chờ") */
-.dg-qb rect { fill: var(--panel); stroke: var(--text-3); stroke-width: 1.2; stroke-dasharray: 3 2; }
-.dg-qb text {
-  font-size: 11px; font-weight: 600; fill: var(--text-2); text-anchor: middle; dominant-baseline: central;
+/* hops waiting at a sender: a stack of mini blocks beside its tile, "+n" past three */
+.dg-qs { pointer-events: auto; cursor: pointer; outline: none; transition: opacity 400ms var(--ease, ease); }
+.dg-qs-n {
+  font-size: 11px; font-weight: 600; fill: var(--text-2); dominant-baseline: central; font-variant-numeric: tabular-nums;
+  paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round;
+}
+.dg-qs-ring { fill: none; stroke: var(--accent, #338ced); stroke-width: 2; opacity: 0; }
+/* a chunk's journey: each hop along its route in the hop colour, its step number at the middle */
+.dg.has-journey .dg-e:not(.is-relay) { opacity: 0.55; }
+.dg-jr { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; opacity: 0.9; transition: opacity 200ms var(--ease, ease), stroke-width 200ms var(--ease, ease); }
+.dg-jr.is-cross { stroke-width: 3.5; }
+.dg-jr.is-moving { stroke-dasharray: 6 5; opacity: 0.75; }
+.dg-jr.is-waiting { stroke-width: 1.5; stroke-dasharray: 2 5; opacity: 0.6; }
+.dg-jr.is-hl { stroke-width: 5.5; opacity: 1; }
+.dg-jr.is-low { opacity: 0.25; }
+.dg-jm circle { fill: var(--panel); stroke: var(--c); stroke-width: 2; }
+.dg-jm text {
+  fill: var(--text); font-size: 11px; font-weight: 700; text-anchor: middle; dominant-baseline: central;
   font-variant-numeric: tabular-nums;
 }
-.dg-ct .dg-ct-note {
-  font-size: 11px; font-weight: 600; fill: var(--text); dominant-baseline: alphabetic;
-  paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round;
-}
+.dg-jm.is-waiting circle { stroke-dasharray: 2 2; }
+.dg-jm { transition: opacity 200ms var(--ease, ease); }
+.dg-jm.is-hl circle { fill: var(--c); }
+.dg-jm.is-hl text { fill: #fff; }
+.dg-jm.is-low { opacity: 0.35; }
 .dg-dock { position: absolute; z-index: 7; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .dg-pills { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 5; pointer-events: none; }
 .dg-pill {
@@ -222,12 +277,11 @@ injectCSS("diagram", `
 .dg-legend .dg-lg-line { width: 22px; height: 0; border-top: 3px solid var(--c); border-radius: 2px; }
 .dg-legend .dg-lg-line.is-ctl { border-top-style: dashed; }
 .dg-legend .dg-lg-line.is-relay { border-top-style: dotted; }
-.dg-legend .dg-lg-chip { width: 16px; height: 11px; border-radius: 3px; background: var(--c); }
-.dg-legend .dg-lg-chip.is-q { background: transparent; border: 1.5px dashed var(--c); }
 .dg-legend svg { flex: none; }
 @media (prefers-reduced-motion: reduce) {
-  html:not([data-motion="full"]) :is(.dg-fp, .dg-pill, .dg-tile > svg.fc-tile) { transition: none; }
+  html:not([data-motion="full"]) :is(.dg-fp, .dg-pill, .dg-tile > svg.fc-tile, .dg-pk .pk-body, .dg-jr, .dg-jm) { transition: none; }
 }
+[data-motion="reduced"] :is(.dg-pk .pk-body, .dg-jr, .dg-jm) { transition: none; }
 `);
 
 const SVG = (tag, attrs, ...kids) => el(`svg:${tag}`, attrs, ...kids);
@@ -689,6 +743,60 @@ function narrowLayout(topo, W) {
   return L;
 }
 
+/* ---------------------------------------------------------- chunk blocks */
+
+/** Hop colours, the legend's: kho gốc → trưởng phòng, relay between leaders, inside a room, upload. */
+const CHUNK_COLOR = { origin: "var(--cat-storage)", peer: "var(--cat-compute)", cross: "var(--cat-network)", upload: "var(--cat-people)" };
+const HOP_WORD = { origin: "từ kho gốc", cross: "relay giữa hai phòng", peer: "trong phòng", upload: "tải lên kho gốc" };
+/** Block sizes: front face height, depth (top and side faces), px per digit, padding, narrowest front. */
+const PK = {
+  md: { h: 18, d: 6, cw: 7, pad: 9, min: 20 },   // ~26 px with its shadow
+  lg: { h: 21, d: 7, cw: 8, pad: 10, min: 24 },  // a hop between rooms, ~30 px
+  sm: { h: 9, d: 4, cw: 0, pad: 0, min: 10 },    // waiting stacks, the legend
+};
+const SINK_MS = 300;  // a landed block shrinks into the receiver
+
+/**
+ * A small isometric block centred on (0, 0): the front face in the hop colour with the chunk number in white,
+ * the top face lighter, the side darker, a soft shadow under it. Solid faces, so it reads on a thin line and
+ * on either theme. → <g class="dg-pk"> with _top (y of its upper edge, for a note above it).
+ */
+function packet(label, color, size = "md") {
+  const S = PK[size] || PK.md;
+  const w = Math.max(S.min, String(label || "").length * S.cw + S.pad);
+  const x0 = -(w + S.d) / 2, y0 = -(S.h - S.d) / 2;
+  const P = (pts) => pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const body = SVG("g", { class: "pk-body" },
+    SVG("ellipse", { class: "pk-shadow", cx: (x0 + (w + S.d) / 2 + S.d * 0.25).toFixed(1), cy: (y0 + S.h + (size === "sm" ? 1.5 : 2.5)).toFixed(1), rx: ((w + S.d) / 2 + 1).toFixed(1), ry: size === "sm" ? "1.6" : "2.8" }),
+    SVG("polygon", { class: "pk-top", points: P([[x0, y0], [x0 + S.d, y0 - S.d], [x0 + w + S.d, y0 - S.d], [x0 + w, y0]]) }),
+    SVG("polygon", { class: "pk-side", points: P([[x0 + w, y0], [x0 + w + S.d, y0 - S.d], [x0 + w + S.d, y0 - S.d + S.h], [x0 + w, y0 + S.h]]) }),
+    SVG("rect", { class: "pk-front", x: x0.toFixed(1), y: y0.toFixed(1), width: w, height: S.h }));
+  if (size !== "sm") {
+    body.append(SVG("rect", { class: "pk-ring", x: (x0 - 3.5).toFixed(1), y: (y0 - S.d - 3.5).toFixed(1), width: (w + S.d + 7).toFixed(1), height: (S.h + S.d + 7).toFixed(1), rx: "5" }));
+  }
+  if (label) {
+    const t = SVG("text", { class: "pk-num", x: (x0 + w / 2).toFixed(1), y: (y0 + S.h / 2 + 0.5).toFixed(1) });
+    t.textContent = String(label);
+    body.append(t);
+  }
+  const g = SVG("g", { class: `dg-pk is-${size}`, style: `--c: ${color}` }, body);
+  g._top = y0 - S.d;
+  return g;
+}
+
+/** A mini block as a legend swatch (n blocks stacked 4 px apart). */
+function blockSwatch(color, n = 1, colors = null) {
+  const S = PK.sm;
+  const W = S.min + S.d + (n - 1) * 4 + 2, H = S.h + S.d + (n - 1) * 4 + 3;
+  const svg = SVG("svg", { class: "dg-lg-pk", width: W, height: H, viewBox: `0 0 ${W} ${H}`, "aria-hidden": "true" });
+  for (let i = 0; i < n; i++) {
+    const m = packet("", (colors && colors[i]) || color, "sm");
+    m.setAttribute("transform", `translate(${((S.min + S.d) / 2 + 1 + i * 4).toFixed(1)} ${(H - (S.h + S.d) / 2 - 2 - i * 4).toFixed(1)})`);
+    svg.append(m);
+  }
+  return svg;
+}
+
 /* ---------------------------------------------------------------- diagram */
 
 export function createDiagram(host, opts = {}) {
@@ -703,9 +811,13 @@ export function createDiagram(host, opts = {}) {
   const labelLayer = el("div", { class: "dg-labels", "aria-hidden": "true" });
   const relayG = SVG("g");
   const trailG = SVG("g");
+  const journeyG = SVG("g", { class: "dg-jrs" });  // a selected chunk's journey: one line per hop
+  const markG = SVG("g", { class: "dg-jms" });     // and its step numbers (above the tiles)
   edgeSvg.insertBefore(relayG, flowG);
-  edgeSvg.append(trailG);
-  const tileSvg = SVG("svg", { class: "dg-svg dg-svg--tiles", "aria-hidden": "true" });
+  edgeSvg.append(journeyG, trailG);
+  dotSvg.append(markG);
+  // the moving blocks are buttons (a chunk's journey), so this layer is not hidden from assistive tech
+  const tileSvg = SVG("svg", { class: "dg-svg dg-svg--tiles", role: "group", "aria-label": "Khối đang chuyển" });
   const canvas = el("div", { class: "dg-canvas" }, groupLayer, edgeSvg, labelLayer, nodeLayer, dotSvg, tileSvg, pillLayer);
   const root = el("div", { class: "dg", role: "group", "aria-label": "Sơ đồ hệ thống" }, canvas);
   host.append(root);
@@ -860,6 +972,8 @@ export function createDiagram(host, opts = {}) {
     placeDock();
     for (const n of nodes.values()) if (!n.node.hidden) fit(n);
     labelLayer.replaceChildren(...(L.wide ? L.labels : []).map((l) => el("div", { class: "dg-lane-label", style: { left: `${l.x}px`, top: `${l.y}px` } }, l.text)));
+    drawJourney();
+    if (opts.onRelayout) { try { opts.onRelayout(); } catch (err) { console.error(err); } }
   }
 
   /* ---- paint */
@@ -994,7 +1108,7 @@ export function createDiagram(host, opts = {}) {
     for (const t of timers) clearTimeout(t);
     timers.clear();
     flowG.replaceChildren();
-    dotSvg.replaceChildren();
+    dotSvg.replaceChildren(markG);
     pillLayer.replaceChildren();
     for (const n of nodes.values()) n.node.classList.remove("is-hit");
   }
@@ -1248,17 +1362,16 @@ export function createDiagram(host, opts = {}) {
     if (L) placeDock();
   }
 
-  /* ---- chunk tiles: one numbered tile per hop. A hop the server reports in progress (frame.transfers) follows
+  /* ---- chunk blocks: one numbered block per hop. A hop the server reports in progress (frame.transfers) follows
    *      the real transfer; any other hop is queued and drawn after the fact, causally (a hop out of a machine
-   *      waits for the chunk). */
-  const CHUNK_COLOR = { origin: "var(--cat-storage)", peer: "var(--cat-compute)", cross: "var(--cat-network)", upload: "var(--cat-people)" };
-  const LAND_MS = 420;    // a transfer tile's last stretch once its chunk is stored
+   *      waits for the chunk). A block can be clicked (or Enter) to ask for its chunk's journey (opts.onChunk). */
+  const LAND_MS = 420;    // a transfer block's last stretch once its chunk is stored
   const GONE_MS = 2500;   // a transfer that vanished with no stored chunk this long ago was dropped
   const MIN_HOP_S = 0.9;  // the shortest a followed hop takes on screen
   const STALE_S = 20;     // a hop this far past its estimated end with nothing stored is taken off the diagram
   const cq = [];          // queued jobs
-  const cfly = [];        // tiles in flight
-  const live = new Map(); // transfer id → a tile following that transfer
+  const cfly = [];        // blocks in flight
+  const live = new Map(); // transfer id → a block following that transfer
   const stale = new Set(); // transfer ids taken off as stale (not drawn again while the server lists them)
   const inbound = new Map(); // "<node>:<idx>" → hops not yet landed there
   let clock = { t: 0, at: 0 };  // the frame clock (seconds) at a performance.now()
@@ -1267,9 +1380,12 @@ export function createDiagram(host, opts = {}) {
   let landCb = null;
   let relayOn = false;
   let hotKey = "";
-  const badges = new Map(); // sender → its "+n chờ" badge
-  let focus = null;         // the tile the narration names
+  const stacks = new Map(); // sender → its stack of waiting blocks
+  let focus = null;         // the block the narration names
   let narrKey = "";
+  let sel = null;           // the chunk whose journey is shown: { idx, version }
+  let replayOn = false;     // "Mô phỏng": blocks come from a recorded run (replayDraw), not from the fleet
+  const rtiles = new Map(); // replay key → block
 
   const inKey = (node, idx) => `${node}:${idx}`;
   function addInbound(job) {
@@ -1294,7 +1410,32 @@ export function createDiagram(host, opts = {}) {
     return `${String(Math.round((b / 1048576) * 10) / 10).replace(".", ",")} MB`;
   }
 
-  /** The tile, its trail (drawn as it moves) and optionally the dotted route it will take. */
+  /** Does a hop carry the selected chunk? */
+  function matches(job) {
+    if (!sel || !job || job.idx === null || job.idx === undefined) return false;
+    if (Number(job.idx) !== Number(sel.idx)) return false;
+    return !sel.version || !job.version || Number(job.version) === Number(sel.version);
+  }
+
+  function pick(job) {
+    if (!opts.onChunk || job.idx === null || job.idx === undefined) return;
+    try {
+      opts.onChunk({ idx: job.idx, version: job.version ?? null, src: job.src, dst: job.dst, kind: job.kind });
+    } catch (err) { console.error(err); }
+  }
+
+  /** Make a block a button: click or Enter / Space asks for its chunk's journey. */
+  function pickable(node, job, label) {
+    node.setAttribute("tabindex", "0");
+    node.setAttribute("role", "button");
+    node.setAttribute("aria-label", label);
+    node.addEventListener("click", (e) => { e.stopPropagation(); pick(job); });
+    node.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(job); }
+    });
+  }
+
+  /** The block, its trail (drawn as it moves) and optionally the dotted route it will take. */
   function buildTile(job, pts, o = {}) {
     const kind = CHUNK_COLOR[job.kind] ? job.kind : "peer";
     const color = CHUNK_COLOR[kind];
@@ -1308,16 +1449,26 @@ export function createDiagram(host, opts = {}) {
     trail.style.strokeDasharray = `${len} ${len}`;
     trail.style.strokeDashoffset = String(len);
     const label = job.idx === null || job.idx === undefined ? "" : String(job.idx);
-    const w = (cross ? 8 : 6) + Math.max(2, label.length) * (cross ? 8 : 7);
-    const h = cross ? 22 : 18;
-    const tile = SVG("g", { class: `dg-ct${cross ? " is-cross" : ""}`, transform: `translate(${pts[0].x} ${pts[0].y})` },
-      SVG("rect", { x: -w / 2, y: -h / 2, width: w, height: h, rx: 4, style: `stroke: ${color}` }));
-    if (label) { const t = SVG("text", { style: `fill: ${color}` }); t.textContent = label; tile.append(t); }
-    // bytes so far ("31 KB/64 KB") on the hops between buildings only: inside a ring the machines' own rings tell it
-    const note = o.note && (kind === "cross" || kind === "origin") ? SVG("text", { class: "dg-ct-note", x: 0, y: -h / 2 - 4 }) : null;
+    const tile = packet(label, color, cross ? "lg" : "md");
+    tile.setAttribute("transform", `translate(${pts[0].x} ${pts[0].y})`);
+    const who = (id) => (id === ((topo && topo.publisher) || "publisher") ? "người phát hành" : id);
+    if (label) pickable(tile, job, `Khối ${label}, ${HOP_WORD[kind]}: ${who(job.src)} tới ${job.dst}. Xem hành trình`);
+    // bytes so far ("31 KB/64 KB") on the hops between buildings only, above the block: inside a ring the
+    // machines' own rings tell it
+    const note = o.note && (kind === "cross" || kind === "origin") ? SVG("text", { class: "dg-pk-note", x: 0, y: tile._top - 5 }) : null;
     if (note) tile.append(note);
+    if (sel && !matches(job)) { tile.classList.add("is-faded"); trail.classList.add("is-faded"); }
     tileSvg.append(tile);
     return { trail, guide, tile, len, cross, note, rk: cross ? relayKey(job.src, job.dst) : "" };
+  }
+
+  /** A block that has arrived shrinks and fades into the receiver (~300 ms); reduced motion: it just goes. */
+  function sink(tile) {
+    if (!tile || !tile.isConnected) return;
+    tile.removeAttribute("tabindex");
+    if (prefersReducedMotion()) { tile.remove(); return; }
+    tile.classList.add("is-sink");
+    later(() => tile.remove(), SINK_MS + 40);
   }
 
   function flushChunks() {
@@ -1325,15 +1476,16 @@ export function createDiagram(host, opts = {}) {
     for (const f of cfly) landChunk(f.job);
     cfly.length = 0;
     for (const j of cq.splice(0)) landChunk(j);
-    // tiles that follow a transfer come back with the next frame (their place is read from the clock)
+    // blocks that follow a transfer come back with the next frame (their place is read from the clock)
     for (const r of live.values()) { r.tile.remove(); r.trail.remove(); if (r.guide) r.guide.remove(); }
     for (const r of live.values()) if (r.state === "land") landChunk(r.landJob);
     live.clear();
+    rtiles.clear();
     inbound.clear();
     setHot("");
     trailG.replaceChildren();
     tileSvg.replaceChildren();
-    badges.clear();
+    stacks.clear();
     focus = null;
     narrate(null);
     if (craf) cancelAnimationFrame(craf);
@@ -1346,9 +1498,10 @@ export function createDiagram(host, opts = {}) {
 
   function sendChunks(jobs, o = {}) {
     if (o.onLand) landCb = o.onLand;
-    const instant = prefersReducedMotion() || document.hidden || !L;
+    // in "Mô phỏng" the fleet's hops are not drawn: they land at once (the matrix still fills)
+    const instant = prefersReducedMotion() || document.hidden || !L || replayOn;
     for (const job of jobs) {
-      // the tile of this hop is already on screen, following the transfer: it lands now
+      // the block of this hop is already on screen, following the transfer: it lands now
       const r = job.id ? live.get(job.id) : null;
       if (r && r.state !== "land") {
         if (instant) { endLive(r); landChunk(job); continue; }
@@ -1381,12 +1534,12 @@ export function createDiagram(host, opts = {}) {
   function syncTransfers(list, t, o = {}) {
     if (o.onLand) landCb = o.onLand;
     clock = { t: Number(t) || 0, at: performance.now() };
-    if (prefersReducedMotion() || document.hidden || !L) {
+    if (prefersReducedMotion() || document.hidden || !L || replayOn) {
       // nothing travels: the matrix fills when the chunk is stored
       for (const r of [...live.values()]) { endLive(r); if (r.state === "land") landChunk(r.landJob); else dropInbound(r.job); }
-      paintBadges(new Map());
+      paintStacks(new Map());
       focus = null;
-      narrate(null);
+      if (!replayOn) narrate(null);
       return;
     }
     const seen = new Set();
@@ -1419,13 +1572,13 @@ export function createDiagram(host, opts = {}) {
     kick();
   }
 
-  /** Take a followed tile off the diagram (its trail fades). */
+  /** Take a followed block off the diagram (its trail fades): it sinks into the receiver, or fades out. */
   function endLive(r, fade) {
     live.delete(r.id);
     if (r.guide) { r.guide.classList.add("is-out"); later(() => r.guide.remove(), 600); }
     r.trail.classList.add("is-out");
     later(() => r.trail.remove(), r.cross ? 1800 : 950);
-    if (fade) { r.tile.classList.add("is-out"); later(() => r.tile.remove(), 600); } else r.tile.remove();
+    if (fade) { r.tile.classList.add("is-out"); later(() => r.tile.remove(), 600); } else sink(r.tile);
   }
 
   function placeLive(r, s) {
@@ -1441,7 +1594,7 @@ export function createDiagram(host, opts = {}) {
     r.note.textContent = text;
   }
 
-  /** Move the followed tiles; → { moving: [{ o, job, at }], waiting: Map(sender → n) }. */
+  /** Move the followed blocks; → { moving: [{ o, job, at }], waiting: Map(sender → jobs) }. */
   function tickLive(now) {
     const tNow = clock.t + (now - clock.at) / 1000;
     const moving = [];
@@ -1469,11 +1622,12 @@ export function createDiagram(host, opts = {}) {
         continue;
       }
       if (tNow < r.t0) {
-        // waiting at the sender: counted on the sender's badge, the tile itself stays off the diagram
+        // waiting at the sender: in the sender's stack, the block itself stays off the diagram
         r.tile.classList.add("is-q");
         r.tile.style.display = "none";
         if (r.guide) r.guide.style.display = "none";
-        waiting.set(r.job.src, (waiting.get(r.job.src) || 0) + 1);
+        if (!waiting.has(r.job.src)) waiting.set(r.job.src, []);
+        waiting.get(r.job.src).push(r.job);
         setNote(r, "");
         continue;
       }
@@ -1490,10 +1644,10 @@ export function createDiagram(host, opts = {}) {
     return { moving, waiting };
   }
 
-  /* ---- the hop worth naming: a relay hop first, then one from the origins, then one inside a room; the
-   *      named hop stays named until it lands unless a more important one starts */
+  /* ---- the hop worth naming: the selected chunk's first, then a relay hop, then one from the origins, then
+   *      one inside a room; the named hop stays named until it lands unless a more important one starts */
   const PRIO = { cross: 3, origin: 2, upload: 2, peer: 1 };
-  const prio = (m) => PRIO[m.job.kind] || 1;
+  const prio = (m) => (matches(m.job) ? 10 : 0) + (PRIO[m.job.kind] || 1);
 
   function pickFocus(moving) {
     let best = null;
@@ -1509,33 +1663,53 @@ export function createDiagram(host, opts = {}) {
     if (opts.onNarrate) { try { opts.onNarrate(n); } catch (err) { console.error(err); } }
   }
 
-  /** One small "+n chờ" badge per sender with hops waiting, next to its tile. */
-  function paintBadges(waiting) {
-    for (const [src, b] of badges) if (!waiting.has(src)) { b.remove(); badges.delete(src); }
-    for (const [src, n] of waiting) {
+  /**
+   * Hops waiting at a sender: a small stack of mini blocks beside its tile (three at most, 4 px apart, then
+   * "+n"), coloured by the hop each will make; its title lists the chunks. Click or Enter: the top one's journey.
+   */
+  function paintStacks(waiting) {
+    for (const [src, b] of stacks) if (!waiting.has(src)) { b.remove(); stacks.delete(src); }
+    for (const [src, jobs] of waiting) {
       const nb = L && L.nodes[src];
       if (!nb) continue;
-      let b = badges.get(src);
-      if (!b) {
-        b = SVG("g", { class: "dg-qb" }, SVG("rect", { rx: 8 }), SVG("text"));
-        tileSvg.append(b);
-        badges.set(src, b);
+      const fade = !!sel && !jobs.some(matches);
+      const key = `${jobs.map((j) => `${j.idx}:${j.kind}`).join(",")}|${fade}`;
+      let b = stacks.get(src);
+      if (b && b._k === key) continue;
+      if (b) b.remove();
+      const shown = jobs.slice(0, 3);
+      const more = jobs.length - shown.length;
+      // one line per send: the same chunk can wait for two receivers
+      const sends = jobs.filter((j) => j.idx !== null && j.idx !== undefined).slice(0, 8).map((j) => `khối ${j.idx} tới ${j.dst}`);
+      if (sends.length && jobs.length > sends.length) sends.push(`và ${jobs.length - sends.length} lượt nữa`);
+      const words = `${jobs.length} lượt gửi đang chờ ở ${src}${sends.length ? `: ${sends.join(", ")}` : ""}`;
+      // the stack's footprint: mini block 10 + 4 deep, 4 px per extra block; "+n" after it
+      const S = PK.sm;
+      const w = S.min + S.d + (shown.length - 1) * 4 + (more > 0 ? 6 + String(more).length * 7 + 7 : 0);
+      const h = S.h + S.d + (shown.length - 1) * 4;
+      b = SVG("g", { class: ["dg-qs", fade && "is-faded"] }, SVG("title", null, words),
+        SVG("rect", { class: "dg-qs-ring", x: "-3", y: "-3", width: String(w + 6), height: String(h + 6), rx: "4" }));
+      shown.forEach((j, i) => {
+        const m = packet("", CHUNK_COLOR[j.kind] || CHUNK_COLOR.peer, "sm");
+        m.setAttribute("transform", `translate(${((S.min + S.d) / 2 + i * 4).toFixed(1)} ${(h - (S.h + S.d) / 2 - i * 4).toFixed(1)})`);
+        b.append(m);
+      });
+      if (more > 0) {
+        const t = SVG("text", { class: "dg-qs-n", x: S.min + S.d + (shown.length - 1) * 4 + 5, y: h / 2 + 0.5 });
+        t.textContent = `+${more}`;
+        b.append(t);
       }
-      if (b._n === n) continue;
-      b._n = n;
-      const text = `+${n} chờ`;
-      const w = Math.round(text.length * 6.3 + 12), h = 16;
+      const lead = jobs.find(matches) || jobs[0];
+      pickable(b, lead, lead.idx !== null && lead.idx !== undefined ? `${words}. Xem hành trình khối ${lead.idx}` : words);
       // label beside the tile (room leaders, origins): under the label, clear of the room's name; label under
-      // the tile: on the tile's lower-left corner, clear of the label
+      // the tile: by the tile's lower-left corner, clear of the label
       const side = nb.lab === "r";
-      const x = side ? nb.cx + L.T / 2 + LG - 3 : nb.cx - L.T / 2 + 10 - w;
+      const x = side ? nb.cx + L.T / 2 + LG - 3 : nb.cx - L.T / 2 + 6 - w;
       const y = side ? nb.cy + L.T / 2 + 6 - h / 2 : nb.cy + L.T / 2 - 4 - h / 2;
       b.setAttribute("transform", `translate(${x.toFixed(1)} ${y.toFixed(1)})`);
-      const [rect, label] = b.children;
-      for (const [k, v] of Object.entries({ x: 0, y: 0, width: w, height: h })) rect.setAttribute(k, String(v));
-      label.setAttribute("x", String(w / 2));
-      label.setAttribute("y", String(h / 2 + 0.5));
-      label.textContent = text;
+      b._k = key;
+      tileSvg.append(b);
+      stacks.set(src, b);
     }
   }
 
@@ -1544,10 +1718,15 @@ export function createDiagram(host, opts = {}) {
     focus = fm ? fm.o : null;
     const top = fm ? prio(fm) : 0;
     for (const m of moving) {
-      const dim = !!fm && prio(m) < top;
+      // a chunk is selected: every other block and trail steps back to about a quarter; else the lesser hops
+      // moving next to the named one are dimmed
+      const fade = !!sel && !matches(m.job);
+      const dim = !sel && !!fm && prio(m) < top;
+      m.o.tile.classList.toggle("is-faded", fade);
+      m.o.trail.classList.toggle("is-faded", fade);
       m.o.tile.classList.toggle("is-dim", dim);
       m.o.trail.classList.toggle("is-dim", dim);
-      if (m.o.guide) m.o.guide.style.display = m.o === focus || !dim ? "" : "none";
+      if (m.o.guide) m.o.guide.style.display = (m.o === focus || !dim) && !fade ? "" : "none";
     }
     // the byte counter: on the named hop only, so counters never pile up
     let done = null, bytes = null;
@@ -1559,13 +1738,13 @@ export function createDiagram(host, opts = {}) {
       } else setNote(r, "");
     }
     let nWait = 0;
-    for (const n of waiting.values()) nWait += n;
+    for (const jobs of waiting.values()) nWait += jobs.length;
     if (!fm) { narrate(nWait ? { waiting: nWait } : null); return; }
     const j = fm.job;
     // the counter moves in steps (1/32 of the chunk, at least 1 KB) so the line does not churn every frame
     const q = bytes ? Math.max(1024, bytes / 32) : 1;
     const step = (b) => (b === null ? null : Math.round(b / q) * q);
-    narrate({ idx: j.idx ?? null, src: j.src, dst: j.dst, kind: CHUNK_COLOR[j.kind] ? j.kind : "peer",
+    narrate({ idx: j.idx ?? null, version: j.version ?? null, src: j.src, dst: j.dst, kind: CHUNK_COLOR[j.kind] ? j.kind : "peer",
       done: step(done), bytes, others: moving.length - 1, waiting: nWait });
   }
 
@@ -1615,7 +1794,7 @@ export function createDiagram(host, opts = {}) {
       f.trail.style.strokeDashoffset = String(f.len * (1 - e));
       if (k >= 1) {
         cfly.splice(i, 1);
-        f.tile.remove();
+        sink(f.tile);
         f.trail.classList.add("is-out");
         later(() => f.trail.remove(), f.cross ? 1800 : 950);
         landChunk(f.job);
@@ -1623,7 +1802,7 @@ export function createDiagram(host, opts = {}) {
     }
     const { moving, waiting } = tickLive(now);
     for (const f of cfly) moving.push({ o: f, job: f.job, at: f.t0 });
-    paintBadges(waiting);
+    paintStacks(waiting);
     paintFocus(moving, waiting);
     // the relay arcs a chunk is crossing right now glow
     const hot = new Set();
@@ -1639,6 +1818,119 @@ export function createDiagram(host, opts = {}) {
     root.classList.toggle("is-relay", relayOn);
   }
 
+  /* ---- a chunk's journey: while a chunk is selected every other block steps back, and each hop it made is drawn
+   *      along the route its block used, in the hop's colour, with its step number at the middle */
+  let journey = null;
+  let hlStep = null;
+
+  function selectChunk(s) {
+    sel = s && s.idx !== null && s.idx !== undefined ? { idx: Number(s.idx), version: s.version ? Number(s.version) : null } : null;
+    root.classList.toggle("has-sel", !!sel);
+    for (const b of stacks.values()) b._k = "";  // repainted with the next tick
+    const all = [...cfly, ...live.values(), ...rtiles.values()];
+    for (const o of all) {
+      const fade = !!sel && !matches(o.job);
+      o.tile.classList.toggle("is-faded", fade);
+      o.trail.classList.toggle("is-faded", fade);
+      if (sel) { o.tile.classList.remove("is-dim"); o.trail.classList.remove("is-dim"); }
+    }
+    if (!sel) showJourney(null);
+    kick();
+  }
+
+  /** hops [{ step, src, dst, kind: origin | cross | peer | upload, state: done | moving | waiting }] (node ids), or null. */
+  function showJourney(hops) {
+    journey = hops && hops.length ? hops : null;
+    drawJourney();
+  }
+
+  function drawJourney() {
+    journeyG.replaceChildren();
+    markG.replaceChildren();
+    root.classList.toggle("has-journey", !!journey);
+    if (!journey || !L) return;
+    const placed = [];
+    for (const h of journey) {
+      const pts = route(h.src, h.dst);
+      if (!pts || pts.length < 2) continue;
+      const kind = CHUNK_COLOR[h.kind] ? h.kind : "peer";
+      const color = CHUNK_COLOR[kind];
+      const state = h.state === "moving" || h.state === "waiting" ? h.state : "done";
+      const path = SVG("path", { class: `dg-jr is-${state}${kind === "cross" ? " is-cross" : ""}`, d: pathD(pts), style: `stroke: ${color}`, "data-step": String(h.step) });
+      journeyG.append(path);
+      const len = path.getTotalLength() || 1;
+      // the step number at the middle of the hop, moved along it when another number sits there
+      let at = null;
+      for (const t of [0.5, 0.38, 0.62, 0.28, 0.72, 0.2, 0.8]) {
+        const pt = path.getPointAtLength(len * t);
+        if (!at) at = pt;
+        if (!placed.some((q) => Math.hypot(q.x - pt.x, q.y - pt.y) < 20)) { at = pt; break; }
+      }
+      placed.push(at);
+      const num = SVG("text");
+      num.textContent = String(h.step);
+      markG.append(SVG("g", { class: `dg-jm is-${state}`, "data-step": String(h.step), transform: `translate(${at.x.toFixed(1)} ${at.y.toFixed(1)})`, style: `--c: ${color}` },
+        SVG("circle", { r: "9" }), num));
+    }
+    applyHl();
+  }
+
+  /** Bring one step of the journey forward (hovering its row in the timeline); null: all steps alike. */
+  function highlightHop(step) {
+    hlStep = step === null || step === undefined ? null : String(step);
+    applyHl();
+  }
+  function applyHl() {
+    for (const n of [...journeyG.children, ...markG.children]) {
+      const on = hlStep !== null && n.getAttribute("data-step") === hlStep;
+      n.classList.toggle("is-hl", on);
+      n.classList.toggle("is-low", hlStep !== null && !on);
+    }
+  }
+
+  /* ---- "Mô phỏng": the blocks of a recorded run, placed by the caller's replay clock */
+  function setReplay(on) {
+    on = !!on;
+    if (on === replayOn) return;
+    replayOn = on;
+    flushChunks();  // the live blocks go (their hops land), or the replay's
+    root.classList.toggle("is-replay", on);
+  }
+
+  /** items [{ key, src, dst, kind, idx, version, p (0..1), cur }]: one block per item at p along its route; blocks
+   *  no longer listed sink into their receiver (or just go, if they had not got there). */
+  function replayDraw(items) {
+    if (!L || !replayOn) return;
+    const seen = new Set();
+    const hot = new Set();
+    for (const it of items || []) {
+      let r = rtiles.get(it.key);
+      if (!r) {
+        const pts = route(it.src, it.dst);
+        if (!pts || pts.length < 2) continue;
+        r = Object.assign({ key: it.key, job: it, shown: 0 }, buildTile(it, pts));
+        rtiles.set(it.key, r);
+      }
+      seen.add(it.key);
+      r.job = it;
+      const s = Math.max(0, Math.min(1, Number(it.p) || 0));
+      placeLive(r, s);
+      r.tile.classList.toggle("is-cur", !!it.cur);
+      const fade = !!sel && !matches(it);
+      r.tile.classList.toggle("is-faded", fade);
+      r.trail.classList.toggle("is-faded", fade);
+      if (r.rk && s > 0 && s < 1) hot.add(r.rk);
+    }
+    for (const [k, r] of rtiles) {
+      if (seen.has(k)) continue;
+      rtiles.delete(k);
+      if (r.shown >= 0.85) sink(r.tile); else r.tile.remove();
+      r.trail.classList.add("is-out");
+      later(() => r.trail.remove(), r.cross ? 1200 : 800);
+    }
+    setHot([...hot].sort().join(","));
+  }
+
   return {
     root,
     setTopology,
@@ -1648,6 +1940,12 @@ export function createDiagram(host, opts = {}) {
     sendChunks,
     syncTransfers,
     setRelay,
+    selectChunk,
+    showJourney,
+    highlightHop,
+    setReplay,
+    replayDraw,
+    flash(ids) { for (const id of ids || []) hit(id); },
     dock,
     wouldDock,
     get chunksBusy() { return cq.length + cfly.length + live.size; },
@@ -1663,11 +1961,11 @@ export function createDiagram(host, opts = {}) {
 
 /* ----------------------------------------------------------------- legend */
 
-/** The small key under the diagram: version dots, the moving chunk tiles by the hop they make, flow colours. */
+/** The small key under the diagram: version dots, the moving chunk blocks by the hop they make, flow colours. */
 export function legend(currentVersion, versionColor, opts = {}) {
   const item = (mark, text) => el("span", { class: "dg-lg" }, mark, text);
   const sep = () => el("span", { class: "dg-lg-sep", "aria-hidden": "true" });
-  const chip = (c) => el("i", { class: "dg-lg-chip", style: { "--c": c } });
+  const chip = (c) => blockSwatch(c);
   return [
     item(el("i", { class: "dg-lg-dot", style: { "--c": versionColor(currentVersion) } }), currentVersion ? `v${currentVersion} hiện hành` : "Bản hiện hành"),
     item(el("i", { class: "dg-lg-dot", style: { "--c": "var(--text-3)" } }), "Bản khác"),
@@ -1677,7 +1975,7 @@ export function legend(currentVersion, versionColor, opts = {}) {
     item(chip("var(--cat-storage)"), "Kho gốc → trưởng phòng"),
     item(chip("var(--cat-network)"), "Trưởng phòng → trưởng phòng"),
     item(chip("var(--cat-compute)"), "Trong phòng"),
-    item(el("i", { class: "dg-lg-chip is-q", style: { "--c": "var(--text-3)" } }), "Đang chờ gửi"),
+    item(blockSwatch("var(--text-3)", 3, ["var(--cat-compute)", "var(--cat-network)", "var(--cat-storage)"]), "Đang chờ gửi"),
     sep(),
     item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-req)" } }), "Câu hỏi"),
     item(el("i", { class: "dg-lg-line is-ctl", style: { "--c": "var(--dg-ctl)" } }), "Raft, điều khiển"),

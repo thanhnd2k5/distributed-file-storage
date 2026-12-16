@@ -21,6 +21,7 @@
     python -m fleetcast judge-accuracy --out runs/judge
     python -m fleetcast dashboard --mode sim --port 8080
     python -m fleetcast dashboard --mode sim --apps all   # every machine runs the assistant
+    python -m fleetcast dashboard --mode sim --relay      # relay between the room leaders
 """
 
 from __future__ import annotations
@@ -357,7 +358,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     from fleetcast.dashboard.server import serve
 
     serve(mode=args.mode, host=args.host, port=args.port, spec_path=args.spec, logs=args.logs,
-          apps=args.apps)
+          apps=args.apps, relay=args.relay)
     return 0
 
 
@@ -512,6 +513,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--logs", default="logs")
     p.add_argument("--apps", choices=APPS_MODES, default="last",
                    help="sim: machines that run the assistant (live reads them from --spec)")
+    p.add_argument("--relay", action="store_true",
+                   help="sim: relay chunks between room leaders (live reads it from --spec)")
     p.set_defaults(func=cmd_dashboard)
     return parser
 
