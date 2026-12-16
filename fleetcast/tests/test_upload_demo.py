@@ -262,6 +262,7 @@ def test_sim_upload_package_end_to_end(monkeypatch):
         backend = client.app.state.backend
         limiters = backend.cluster.net.limiters
         assert {limiters[p.id].rate for p in backend.cluster.spec.peers()} == {1048576.0}
+        assert {limiters[o].rate for o in backend.cluster.spec.origin_ids()} == {1048576.0}
         assert client.post("/api/action/pace", json={"limit_bps": "fast"}).status_code == 400
         assert client.post("/api/action/hold", json={"on": True}).json()["hold"] == {"on": True}
 
@@ -335,9 +336,10 @@ def test_sim_upload_package_end_to_end(monkeypatch):
 
         assert client.post("/api/action/pace", json={"limit_bps": None}).json()["pace"]["limit_bps"] is None
         assert {limiters[p.id].rate for p in backend.cluster.spec.peers()} == {backend.peer_rate}
+        assert {limiters[o].rate for o in backend.cluster.spec.origin_ids()} == {backend.origin_rate}
         assert client.post("/api/action/hold", json={"on": False}).json()["hold"] == {"on": False}
         frame = client.get("/api/state").json()
-        assert frame["pace"] == {"limit_bps": None} and frame["hold"]["on"] is False
+        assert frame["pace"]["limit_bps"] is None and frame["hold"]["on"] is False
 
         # one more in flight: the next upload waits for it
         assert client.post("/api/release/demo", json={"variant": "price"}).status_code == 200
@@ -355,10 +357,13 @@ def test_live_mode_pace_hold_and_upload_without_a_cluster(tmp_path, monkeypatch)
     with TestClient(create_app("live", spec_path=str(spec_path), logs=str(tmp_path / "logs"))) as client:
         frame = client.get("/api/state").json()
         assert frame["upload"] is None and frame["release_chunks"] is None and frame["validation"] is None
-        assert frame["pace"] == {"limit_bps": None} and frame["hold"] == {"on": False, "waiting": None}
+        assert frame["pace"]["limit_bps"] is None and frame["hold"] == {"on": False, "waiting": None}
         paced = client.post("/api/action/pace", json={"limit_bps": 2097152}).json()
-        assert paced["pace"] == {"limit_bps": 2097152} and len(paced["unreachable"]) == 12
-        assert client.get("/api/state").json()["pace"] == {"limit_bps": 2097152}
+        # every machine and the three origin nodes; none runs in this test
+        assert paced["pace"] == {"limit_bps": 2097152} and len(paced["unreachable"]) == 15
+        pace = client.get("/api/state").json()["pace"]
+        assert pace["limit_bps"] == 2097152 and pace["level"] == "slow"  # 8 MiB chunks: 4 s a hop
+        assert [x["limit_bps"] for x in pace["levels"]] == [None, 2 * 1024 * 1024, 512 * 1024]
         assert client.post("/api/action/hold", json={"on": True}).status_code == 502  # no validator
         assert client.post("/api/action/continue").status_code == 502
         reply = upload(client, zip_of({"data/prices.json": PRICES}).getvalue())

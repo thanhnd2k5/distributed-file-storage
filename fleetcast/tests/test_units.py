@@ -332,3 +332,25 @@ def test_a_submit_during_an_election_is_retried_not_refused(run):
     result = run(client.submit_signed({"body": "{}", "sig": ""}))
     assert result == {"version": 6, "raft_index": 120}
     assert Net.calls == 4
+
+
+def test_rate_limiter_gives_back_the_link_of_a_cancelled_send():
+    import asyncio
+
+    from fleetcast.net.rate import RateLimiter
+
+    async def scenario():
+        link = RateLimiter(1000.0)  # 1 s per 1000 bytes
+        loop = asyncio.get_running_loop()
+        first = asyncio.ensure_future(link.send(1000))
+        queued = asyncio.ensure_future(link.send(1000))  # waits behind the first
+        await asyncio.sleep(0.1)
+        queued.cancel()  # its caller gave up: it must not occupy the link
+        first.cancel()  # cancelled on the link: the rest of its time is freed
+        await asyncio.sleep(0)
+        start = loop.time()
+        await link.send(100)
+        return loop.time() - start
+
+    elapsed = asyncio.run(scenario())
+    assert elapsed < 0.3, elapsed

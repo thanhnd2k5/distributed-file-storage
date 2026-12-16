@@ -4,16 +4,19 @@
  * compact machine × chunk matrix in a collapsible card.
  *
  *   createChunkPanel({ onJobs, onChange, mini }) → { root, update(frame), landed(job), moving, lastFlowAt, open, destroy() }
- *     onJobs(jobs)   new hops since the last frame, oldest first: [{ src, dst, idx, key, version }]
- *                    (src as in the frame: "@origin", "@push", "publisher" or a node id)
+ *     onJobs(jobs)   new hops since the last frame, oldest first: [{ src, dst, idx, key, version, id, from }]
+ *                    (src as in the frame: "@origin", "@push", "publisher" or a node id; from: a push's leader;
+ *                    id: the hop's transfer id, the same as in frame.transfers)
  *     landed(job)    the tile of a hop has arrived: its matrix cell fills
- *     moving         chunks of the shown release moved in the last few seconds (or tiles are still flying)
+ *     moving         chunks of the shown release moved in the last few seconds, are on their way
+ *                    (frame.transfers) or tiles are still flying
  *
  *   card     "Khối trên từng máy" with one summary line (version, new chunks, machines holding every chunk);
  *            opens by itself while chunks move and folds again a few seconds after they stop, unless the
  *            presenter opened or closed it for this release
  *   matrix   machine × chunk of frame.release_chunks: cells fill from `have` (reused chunks hatched grey), a
- *            cell whose tile is still on its way shows as arriving and fills when it lands; per-row counts
+ *            cell whose chunk is being sent (frame.transfers) or whose tile is still on its way shows as
+ *            arriving and fills when it lands; per-row counts
  *
  * mini: docked in the diagram's free slot: thin rows (one per machine, room letters at the side), no
  * per-row counts or key; the summary line carries the count of machines holding every chunk.
@@ -85,6 +88,7 @@ export function createChunkPanel(opts = {}) {
   let foldTimer = 0;
   let inFlightTiles = 0;
   const pending = new Map();  // "<row>:<idx>" → expiry (performance.now)
+  let sending = new Set();    // "<row>:<idx>" of the shown release being sent now (frame.transfers)
   const popped = new Set();
 
   const title = el("span", { class: "ckp-t" }, "Khối trên từng máy");
@@ -127,7 +131,8 @@ export function createChunkPanel(opts = {}) {
       const dst = String(x.dst || "");
       const src = String(x.src || "");
       const row = origins.has(dst) ? "@origin" : dst;
-      jobs.push({ src, dst, idx, key: `${row}:${idx}`, version: x.version, file: x.file || "" });
+      jobs.push({ src, dst, idx, key: `${row}:${idx}`, version: x.version, file: x.file || "",
+        id: x.id ? String(x.id) : "", from: x.from ? String(x.from) : "" });
     }
     lastSeq = Math.max(lastSeq, top);
     if (!jobs.length) return;
@@ -203,9 +208,9 @@ export function createChunkPanel(opts = {}) {
       cells.chunks.forEach((c, i) => {
         const k = `${row.id}:${c.index}`;
         const has = own.has(c.index);
-        const arriving = has && pending.has(k);
+        const arriving = has ? pending.has(k) : sending.has(k);
         if (has && !arriving) got += 1;
-        const cls = `ck-c${has ? (arriving ? " is-arriving" : reused.has(c.index) ? " is-reused" : " is-have") : ""}${popped.has(k) && has && !arriving ? " is-pop" : ""}`;
+        const cls = `ck-c${arriving ? " is-arriving" : has ? (reused.has(c.index) ? " is-reused" : " is-have") : ""}${popped.has(k) && has && !arriving ? " is-pop" : ""}`;
         const node = row.nodes[i];
         if (node.className !== cls) node.className = cls;
         if (popped.has(k) && has && !arriving) popped.delete(k);
@@ -248,6 +253,15 @@ export function createChunkPanel(opts = {}) {
     }
     const reduce = prefersReducedMotion();
     if (still.hidden === reduce) still.hidden = !reduce;
+    sending = new Set();
+    if (rc && Array.isArray(f.transfers)) {
+      const origins = new Set((f.origins || []).map((o) => o.id));
+      for (const x of f.transfers) {
+        if (!x || x.chunk === undefined || x.chunk === null) continue;
+        if (x.version !== undefined && x.version !== null && Number(x.version) !== Number(rc.version)) continue;
+        sending.add(`${origins.has(x.dst) ? "@origin" : x.dst}:${x.chunk}`);
+      }
+    }
     absorbFlows(f);
     paintMatrix();
     // open while chunks move, fold a while after they stop (unless the presenter decided)
@@ -263,7 +277,7 @@ export function createChunkPanel(opts = {}) {
     update,
     landed,
     lastFlowAt: -1e9,
-    get moving() { return inFlightTiles > 0 || performance.now() - api.lastFlowAt < 3000; },
+    get moving() { return inFlightTiles > 0 || sending.size > 0 || performance.now() - api.lastFlowAt < 3000; },
     get open() { return open; },
     get version() { return cells ? cells.version : 0; },
     destroy() {

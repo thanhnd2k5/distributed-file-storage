@@ -12,7 +12,8 @@
  *   strip     the current release in one line and the invariant lights I1–I8
  *   drawer    click a node: that node's own timeline (from the frame's event strip, kept while on screen)
  *   chunks    one view: numbered chunk tiles travel on the diagram's own connectors (kho gốc → room leader in
- *             blue, inside a room in orange, room leader → room leader on the relay lane in purple), every
+ *             blue, room leader → room leader on the relay arcs in purple, inside a room's ring in orange); a hop
+ *             the server reports in progress (frame.transfers) moves with the real transfer, every
  *             machine shows a ring of the chunks it holds; the machine × chunk matrix is a collapsible card in
  *             card (js/views/live/chunks.js) in the diagram's free slot while chunks move
  *   relay     "Relay liên phòng: bật" in the legend once a chunk goes from one room to another
@@ -779,20 +780,52 @@ export function mount(container, ctx = {}) {
   }
 
   /* ---- chunk tiles */
+  /** Where a chunk hop starts on the diagram: a push comes from its room's leader (flow.from when the server
+   *  knows it), "@origin" is the origins' Raft leader. */
+  function chunkSrc(raw, from, dst, f) {
+    if (raw === "@push") {
+      if (from) return String(from);
+      const room = ((f.peers || []).find((p) => p.id === dst) || {}).group;
+      const lead = (((f.raft && f.raft.rooms) || []).find((r) => r.room === room) || {}).leader;
+      if (lead && lead !== dst) return lead;
+    }
+    return nodeId(raw, f);
+  }
+
+  /** The colour of a hop: upload (green), from the origins (blue), between rooms (purple), inside a room (orange). */
+  function chunkKind(raw, src, dst, f) {
+    const origins = new Set((f.origins || []).map((o) => o.id));
+    const groups = Object.fromEntries((f.peers || []).map((p) => [p.id, p.group]));
+    if (raw === "publisher" || src === "publisher" || src === (topo && topo.publisher)) return "upload";
+    if (origins.has(src) || (raw.startsWith("@") && !groups[src])) return "origin";
+    if (groups[src] && groups[dst] && groups[src] !== groups[dst]) return "cross";
+    return "peer";
+  }
+
+  /** The hops in progress, followed on the diagram from the frame clock. */
+  function syncTransfers(f) {
+    const out = [];
+    for (const x of f.transfers) {
+      if (!x || !x.id || !x.dst) continue;
+      const raw = String(x.src || "");
+      const src = chunkSrc(raw, x.from, x.dst, f);
+      if (!src || src === x.dst) continue;
+      const idx = x.chunk === undefined ? null : x.chunk;
+      out.push({ id: String(x.id), src, dst: String(x.dst), idx, kind: chunkKind(raw, src, x.dst, f),
+        t_start: x.t_start, t_end: x.t_end, bytes: x.bytes, version: x.version });
+    }
+    diagram.syncTransfers(out, f.t, { onLand: (job) => chunkPanel.landed(job) });
+  }
+
   function sendChunks(jobs) {
     const f = live;
     if (!f) return;
-    const origins = new Set((f.origins || []).map((o) => o.id));
     const groups = Object.fromEntries((f.peers || []).map((p) => [p.id, p.group]));
     const out = [];
     for (const j of jobs) {
-      const src = nodeId(j.src, f);
+      const src = chunkSrc(j.src, j.from, j.dst, f);
       if (!src || !j.dst || src === j.dst) { chunkPanel.landed(j); continue; }
-      let kind;
-      if (j.src === "publisher" || src === (topo && topo.publisher) || src === "publisher") kind = "upload";
-      else if (origins.has(src) || j.src.startsWith("@")) kind = "origin";
-      else if (groups[src] && groups[j.dst] && groups[src] !== groups[j.dst]) kind = "cross";
-      else kind = "peer";
+      const kind = chunkKind(j.src, src, j.dst, f);
       if (kind === "cross") memory.relaySeen = true;
       // where each machine's chunks came from (the drawer shows it)
       noteSource(j.dst, kind, src, groups[src]);
@@ -1202,6 +1235,7 @@ export function mount(container, ctx = {}) {
       if (frame.trace && frame.trace.status === "running") pullStory(frame);
       diff(frame, fresh);
       fromStory();
+      if (Array.isArray(frame.transfers) && topo) syncTransfers(frame);
       paint();
     },
     unmount() {

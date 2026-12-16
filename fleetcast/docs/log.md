@@ -84,10 +84,14 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `bad_signature` | `what` (`manifest` hoặc `current`), kèm `version` hoặc `txid` | |
 | `chunk_stored` | `hash`, `source` (id máy, `@origin` hoặc `@push`), `bytes`, `ok`, `actual` (hash thật của dữ liệu), `ms` (không có với `@push`) | I2 |
 | `chunk_rejected` | `hash`, `source`, `actual` | |
+| `chunk_fetch` | `hash`, `source` (id máy, `@origin`), `bytes` (cỡ khối theo manifest): máy vừa gửi yêu cầu lấy một khối. Chỉ để quan sát (dashboard vẽ chặng đang chạy); kết thúc bằng `chunk_stored` hoặc `chunk_fetch_dropped` | |
+| `chunk_fetch_dropped` | `hash`, `source`: một lần lấy kết thúc mà máy vẫn chưa có khối (lỗi, quá hạn, bị huỷ, sai hash) | |
+| `chunk_push` | `hash`, `to`, `bytes`: trưởng nhóm bắt đầu đẩy một khối cho một máy trong phòng (`Push`); máy nhận ghi `chunk_stored` với `source="@push"` | |
+| `chunk_push_dropped` | `hash`, `to`, `why` (`lost`, `refused`, `already had`): lần đẩy đó không lưu thêm khối ở máy nhận | |
 | `chunk_deadline` | `hash`, `source`, `limit_s` (hạn thích nghi lúc huỷ): yêu cầu quá hạn, có nguồn khác nên bị huỷ | |
 | `relay_fetch` | `hash`, `from_room` (phòng nhà của khối), `source` (trưởng nhóm phòng nhà), `reason="home_room"`, `bytes`, `ms`. Chỉ có khi spec bật `relay`: trưởng nhóm vừa lấy xong một khối từ trưởng nhóm của phòng khác | |
 | `relay_fallback` | `hash`, `from_room` (phòng nhà của khối), `leader` (trưởng nhóm phòng nhà theo bản tóm tắt trạng thái, `""` nếu chưa có), `reason`: `no_leader` (phòng nhà chưa có trưởng nhóm), `unreachable` (không liên lạc được trưởng nhóm phòng nhà), `timeout` (trưởng nhóm phòng nhà chưa báo có khối sau `relay_fallback`), `failed` (lần lấy từ trưởng nhóm đó quá hạn, sai hash hoặc bị từ chối). Ghi lúc trưởng nhóm bắt đầu lấy khối đó thẳng từ kho gốc | |
-| `relay_fetch_failed` | `hash`, `source`, `from_room`, `error`: một `GetChunk` tới trưởng nhóm phòng khác lỗi mạng hoặc quá `chunk_timeout`; khối đó đi về kho (`relay_fallback` với `reason="failed"`) và trưởng nhóm hỏi `ListHave` của người kia | |
+| `relay_fetch_failed` | `hash`, `source`, `from_room`, `error`: một `GetChunk` tới trưởng nhóm phòng khác lỗi mạng hoặc quá hạn (`chunk_timeout`, kéo dài theo giới hạn băng thông, `docs/contract.md` mục 7); khối đó đi về kho (`relay_fallback` với `reason="failed"`) và trưởng nhóm hỏi `ListHave` của người kia | |
 | `relay_unreachable` | `leader`, `room`, `error`: một `ListHave` tới trưởng nhóm phòng khác lỗi mạng; các yêu cầu khối đang chờ người đó bị huỷ, và khối của phòng đó lấy từ kho gốc cho tới khi người đó trả lời lại | |
 | `relay_reachable` | `leader`, `room`: trưởng nhóm phòng khác trả lời lại (`Have` hoặc `ListHave`) | |
 | `version_complete` | `versions` | |
@@ -151,7 +155,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `partition` | `group`, `side`, `others`. Cắt đường giữa hai phòng (`SimCluster.cut_rooms`) ghi thêm `rooms` = [phòng, phòng], với `group` = `"B-C"` | mốc gây lỗi cho I4 |
 | `heal` | | mốc gây lỗi cho I4 |
 | `isolate` | `target`, `on` | node bị cắt khỏi mọi node khác (dashboard sim); mốc gây lỗi cho I4. Ở live, mỗi node ghi `fault_set` với `block` / `unblock_all` |
-| `pace` | `limit_bps` (`null` = bỏ) | giới hạn băng thông của cả 12 máy (dashboard sim, node `harness`). Ở live, mỗi máy ghi `fault_set` với `rate_bps`. Không phải mốc gây lỗi |
+| `pace` | `limit_bps` (`null` = bỏ) | giới hạn băng thông của cả 12 máy và 3 node kho gốc (dashboard sim, node `harness`). Ở live, mỗi máy và mỗi node kho ghi `fault_set` với `rate_bps`. Không phải mốc gây lỗi |
 
 - Hai sự kiện `node_killed` và `node_restarted` chỉ có trong simulator. Trên Docker không ai ghi
   chúng; xem mục 4.

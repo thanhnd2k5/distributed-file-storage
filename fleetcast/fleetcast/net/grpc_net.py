@@ -14,7 +14,16 @@ from collections import defaultdict
 import grpc
 from google.protobuf.message import Message
 
-from fleetcast.net.base import METHODS, PACKAGE, AppError, Handler, NetError, Network, RemoteError
+from fleetcast.net.base import (
+    DATA_METHODS,
+    METHODS,
+    PACKAGE,
+    AppError,
+    Handler,
+    NetError,
+    Network,
+    RemoteError,
+)
 from fleetcast.net.rate import RateLimiter
 
 MAX_MESSAGE = 64 * 1024 * 1024
@@ -89,7 +98,8 @@ class GrpcNetwork(Network):
                     data[len(data) // 2] ^= 0xFF
                 response = type(response)(hash=response.hash, data=bytes(data))
             size = response.ByteSize()
-            if size >= BIG:
+            # the pace is between fleet nodes; the operator (caller id "_…") reads at full speed
+            if size >= BIG and name in DATA_METHODS and not src.startswith("_"):
                 await self.limiter(node_id).send(size)
             return response
 
@@ -118,7 +128,7 @@ class GrpcNetwork(Network):
             await asyncio.sleep(min(timeout, 0.05))
             raise NetError(f"blocked {src}->{dst} {method}")
         size = request.ByteSize()
-        if size >= BIG:
+        if size >= BIG and method in DATA_METHODS:
             await self.limiter(src).send(size)
         stub = self._channel(dst).unary_unary(
             f"/{PACKAGE}.{method}",

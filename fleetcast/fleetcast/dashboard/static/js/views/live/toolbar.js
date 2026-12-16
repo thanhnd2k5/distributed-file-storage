@@ -3,7 +3,7 @@
  *
  *   [Phát hành bản mới ▾]   popover: drop a package .zip (POST /api/upload/package) or pick a file, release
  *                           notes, and "Hoặc dùng bản dựng sẵn" (POST /api/release/demo {variant})
- *   Chạy chậm để trình bày  switch, POST /api/action/pace {limit_bps}
+ *   Chạy chậm Tắt|Chậm|Rất chậm  the presenter's pace (frame.pace.levels), POST /api/action/pace {limit_bps}
  *   Dừng sau giám khảo      switch, POST /api/action/hold {on}
  *   Giám khảo               the judges the server offers; Claude (paid) needs a second click
  *   [Sự cố ▾]               popover: isolate a machine / the Raft leader / a gateway (two-step each),
@@ -19,14 +19,14 @@
  */
 import { el, icon, setText, injectCSS, versionColor, toast, fmt } from "../../core.js";
 import {
-  releases, inFlight, remember, act, postJSON, paceOf, holdOf, setPace, setHold, uploadPackage, slowBps, rateWord,
+  releases, inFlight, remember, act, postJSON, paceOf, holdOf, setPace, setHold, uploadPackage, rateWord,
 } from "./release.js";
 import { createArming } from "./confirm.js";
 import { nodeIcon } from "./icons.js";
 
 injectCSS("live-toolbar", `
 .tl { position: relative; z-index: 12; flex: none; display: flex; align-items: center; flex-wrap: wrap; row-gap: 8px; min-height: 32px; }
-.tl-g { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 0 14px; min-height: 32px; border-left: 1px solid var(--border); }
+.tl-g { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 0 12px; min-height: 32px; border-left: 1px solid var(--border); }
 .tl-g:first-child { padding-left: 0; border-left: 0; }
 .tl-g--flight { margin-left: auto; gap: 6px; padding-right: 0; border-left: 0; }
 .tl-g--flight:empty { display: none; }
@@ -53,7 +53,9 @@ injectCSS("live-toolbar", `
 .tl .switch[aria-checked="true"]::after { transform: translateX(14px); background: var(--on-primary); }
 .tl .switch[disabled] { opacity: 0.45; cursor: not-allowed; }
 .tl-label { font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-2); white-space: nowrap; }
-.tl-judge { display: inline-flex; align-items: center; gap: 8px; }
+.tl-judge, .tl-pace { display: inline-flex; align-items: center; gap: 8px; }
+.tl-pace { gap: 6px; }
+.tl .tl-pace .seg > button { padding: 0 7px; }
 .tl .seg > button { height: 26px; font-size: var(--fs-md); }
 .tl .seg > button.is-arming, .tl .seg > button.is-arming:hover { background: var(--critical); color: #fff; box-shadow: none; }
 .tl .seg > button[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
@@ -232,20 +234,20 @@ export function createToolbar(opts = {}) {
     hint, more);
 
   /* ---------------------------------------------------- presenting */
-  const swPace = el("button", { class: "switch", type: "button", role: "switch", "aria-checked": "false", "aria-labelledby": `${id}-pace` });
   const swHold = el("button", { class: "switch", type: "button", role: "switch", "aria-checked": "false", "aria-labelledby": `${id}-hold` });
-  const flipPace = () => {
-    if (!live || arming.busy || swPace.disabled) return;
-    const on = paceOf(live).limit > 0;
-    arming.run("pace", () => setPace(on ? null : slowBps(live)));
+  const setLevel = (lv) => {
+    if (!live || arming.busy || !paceOf(live).known) return;
+    if (paceOf(live).level === lv.key) return;
+    arming.run("pace", () => setPace(lv.bps || null));
   };
   const flipHold = () => {
     if (!live || arming.busy || swHold.disabled) return;
     arming.run("hold", () => setHold(!holdOf(live).on));
   };
-  swPace.addEventListener("click", (e) => { e.stopPropagation(); flipPace(); });
   swHold.addEventListener("click", (e) => { e.stopPropagation(); flipHold(); });
-  const paceRow = el("span", { class: "tl-sw", "data-tip-pos": "bottom", onclick: flipPace }, swPace, el("span", { id: `${id}-pace` }, "Chạy chậm để trình bày"));
+  // the pace: how fast every machine may send, so a presenter can follow each chunk (Tắt / Chậm / Rất chậm)
+  const paceSeg = el("div", { class: "seg", role: "group", "aria-labelledby": `${id}-pace` });
+  const paceRow = el("span", { class: "tl-pace" }, el("span", { class: "tl-label", id: `${id}-pace` }, "Chạy chậm"), paceSeg);
   const holdRow = el("span", { class: "tl-sw", "data-tip-pos": "bottom", onclick: flipHold }, swHold, el("span", { id: `${id}-hold` }, "Dừng sau giám khảo"));
 
   /* --------------------------------------------------------- judge */
@@ -438,18 +440,39 @@ export function createToolbar(opts = {}) {
       : "Bản mới chạy thử ở phòng thử trước. Giám khảo chấm đạt thì mới lên cả đội máy.");
   }
 
-  function paintSwitches(f) {
+  /** "mỗi máy gửi tối đa 16 KB/s, mỗi khối ~4 s một chặng". */
+  function paceTip(lv) {
+    if (!lv.bps) return "Các máy gửi khối hết tốc độ";
+    const s = lv.hop >= 10 ? Math.round(lv.hop) : Math.round(lv.hop * 10) / 10;
+    return `Mỗi máy gửi tối đa ${rateWord(lv.bps)}${lv.hop ? `, mỗi khối ~${String(s).replace(".", ",")} s một chặng` : ""}`;
+  }
+
+  function paintPace(f) {
     const pace = paceOf(f);
-    const hold = holdOf(f);
-    swPace.setAttribute("aria-checked", String(pace.limit > 0));
-    swHold.setAttribute("aria-checked", String(hold.on));
-    swPace.disabled = !pace.known || arming.busy === "pace";
-    swHold.disabled = !hold.known || arming.busy === "hold";
+    const key = JSON.stringify([pace.known, pace.level, pace.limit, pace.levels, arming.busy]);
+    if (paceSeg._k === key) return;
+    paceSeg._k = key;
+    const busy = arming.busy === "pace";
+    const btns = pace.levels.map((lv) => el("button", {
+      type: "button", "aria-pressed": String(pace.level === lv.key), "data-tip": paceTip(lv), "data-tip-pos": "bottom",
+      "aria-disabled": !pace.known || busy ? "true" : null,
+      onclick: () => setLevel(lv),
+    }, lv.label));
+    if (pace.level === "custom") {
+      btns.push(el("button", { type: "button", "aria-pressed": "true", "aria-disabled": "true", "data-tip": `Mức đang đặt: mỗi máy gửi tối đa ${rateWord(pace.limit)}`, "data-tip-pos": "bottom" }, rateWord(pace.limit)));
+    }
+    paceSeg.replaceChildren(...btns);
     paceRow.classList.toggle("is-off", !pace.known);
+    if (!pace.known) paceRow.dataset.tip = "Máy chủ chưa hỗ trợ";
+    else delete paceRow.dataset.tip;
+  }
+
+  function paintSwitches(f) {
+    const hold = holdOf(f);
+    paintPace(f);
+    swHold.setAttribute("aria-checked", String(hold.on));
+    swHold.disabled = !hold.known || arming.busy === "hold";
     holdRow.classList.toggle("is-off", !hold.known);
-    paceRow.dataset.tip = !pace.known ? "Máy chủ chưa hỗ trợ" : pace.limit > 0
-      ? `Bật: mỗi máy gửi tối đa ${rateWord(pace.limit)}, đủ chậm để theo dõi từng khối`
-      : `Tắt: các máy gửi khối hết tốc độ. Bật để giới hạn ${rateWord(slowBps(f))} mỗi máy.`;
     holdRow.dataset.tip = !hold.known ? "Máy chủ chưa hỗ trợ" : hold.on
       ? "Bật: chấm xong, hệ thống chờ bạn bấm Tiếp"
       : "Tắt: chấm xong là đi tiếp ngay";

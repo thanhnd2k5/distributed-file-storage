@@ -8,29 +8,33 @@
  *     paint(views, { touched })  views[id] = { parts: [{ t, tone }], vc, ring: { p, c } | null, lead, off, cut }
  *     play(messages, opts)       messages [{ from, to[], label, mk, w, v?, n? }]; waves play one after the
  *                                other, a wave in parallel; opts { instant, onDone } → { finish(), cancel() }
- *     sendChunks(jobs, { onLand })  numbered chunk tiles along the connectors, one hop each, queued:
- *                                jobs [{ src, dst, idx, key, kind: origin | peer | cross | upload }]; a hop out of
- *                                a machine waits until the same chunk has landed there; onLand(job) on arrival
- *     setRelay(on)               draw the relay lane between the rooms (cross-room hops always use it)
+ *     sendChunks(jobs, { onLand })  numbered chunk tiles along the connectors, one hop each: jobs [{ src, dst,
+ *                                idx, key, id?, kind: origin | peer | cross | upload }]. A job whose id matches a
+ *                                transfer on screen lands that tile; any other job is queued (≥ 900 ms a hop, a hop
+ *                                out of a machine waits until the same chunk has landed there); onLand(job) on arrival
+ *     syncTransfers(list, t, { onLand })  the hops in progress (frame.transfers, mapped to node ids: [{ id, src,
+ *                                dst, idx, kind, t_start, t_end, bytes }], times on the frame clock t): a tile waits
+ *                                at the sender until t_start, then moves with (now − t_start) / (t_end − t_start),
+ *                                easing to a stop near the end until its flow arrives; a hop that disappears with no
+ *                                flow fades out
+ *     setRelay(on)               show the relay arcs between the room leaders (cross-room hops always use them)
  *     dock(node, onDock(bool))   keep node in the free slot of the right column (under "Kiểm định"); onDock(false)
  *                                when the layout has no such slot (narrow): the caller places it elsewhere
  *     wouldDock(extraH)          whether the slot would exist with the canvas extraH px taller
  *     setSelected(id), relayout(), clearFlows(), destroy()
  *   }
  *
- * Inside a room the machines sit in one row on the room's bus, the room leader first (system.js orders them),
- * so origin → leader is a short hop and the leader → peers sharing runs left to right along the bus. The
- * relay lane is a vertical line just left of the rooms, joining the room leaders.
+ * A room is a ring: its machines sit on a circle, the room leader (crown) at the top facing the origins and
+ * the other leaders, the app host at the foot facing the customers' lane (system.js puts the leader first).
+ * Chunks move in three colours: kho gốc → trưởng phòng in blue (one trunk dropping onto every leader), trưởng
+ * phòng → trưởng phòng in purple (arcs over the rooms: the relay), and inside a room in orange (chords across
+ * the ring).
  *
- * Wide layout (left to right): release side on the left, the three rooms in the middle, the consumers on
- * the right.
+ * Wide layout: a top band (người phát hành → Kho gốc, Kiểm định on the right), the rooms side by side under
+ * it, the right column holding the free slot and Cổng ← khách hàng; the customers' and the validator's lane
+ * runs under the rooms into each app host.
  *
- *   publisher → [Kho gốc] ─┬─▶ [Phòng A · thử] ◀─ [Kiểm định]
- *                          ├─▶ [Phòng B]      ◀─┐
- *                          └─▶ [Phòng C]      ◀─ [Cổng] ◀─ khách hàng
- *   top lane: Kho gốc ↔ Kiểm định (phán quyết); bottom lane: Kho gốc → Cổng (bản hiện hành)
- *
- * Narrow layout (under ~1050 px): the same graph from top to bottom; the diagram scrolls.
+ * Narrow layout (under ~1100 px): Kho gốc, then Kiểm định, the rooms side by side, Cổng; the diagram scrolls.
  */
 import { el, setText, injectCSS, prefersReducedMotion } from "../../core.js";
 import { nodeIcon, glyph, categoryOf } from "./icons.js";
@@ -62,12 +66,15 @@ injectCSS("diagram", `
   font-size: var(--dg-fs-grp, 13px); font-weight: 600; color: var(--text-2); white-space: nowrap;
 }
 .dg-grp-h .fc-glyph { flex: none; }
-/* rooms: the leader sits first (left) with its crown, so the room's name goes to the right */
-.dg-grp.is-room .dg-grp-h { left: auto; right: 10px; }
+/* rooms: the leader sits at the top centre of the ring, so the name (and "phòng thử" under it) takes the corner */
+.dg-grp.is-room .dg-grp-h { height: auto; min-height: var(--dg-gh, 30px); flex-wrap: wrap; align-content: flex-start; row-gap: 4px; padding-top: 6px; }
 .dg-grp-sub { font-weight: 400; color: var(--text-3); }
+.dg.is-narrow .dg-grp.is-room .dg-grp-h > span:first-child { display: none !important; }
+.dg.is-narrow .dg-tag { padding: 0 5px; }
+.dg.is-narrow .dg-tag i { display: none; }
 .dg-tag {
   display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border-radius: var(--r-sm, 4px);
-  border: 1px solid var(--warning, #fbb315); font-size: 12px; font-weight: 500; color: var(--text);
+  border: 1px solid var(--warning, #fbb315); font-size: 12px; font-weight: 500; color: var(--text); background: var(--bg);
 }
 .dg-tag i { width: 7px; height: 7px; border-radius: 50%; background: var(--warning, #fbb315); }
 .dg-lane-label {
@@ -95,8 +102,22 @@ injectCSS("diagram", `
 }
 .dg-ring[hidden], .dg-slash[hidden] { display: none; }
 .dg-slash { position: absolute; inset: -4px; width: calc(100% + 8px); height: calc(100% + 8px); color: var(--critical, #dc3c3d); }
+/* the label masks the lines behind it (groups are transparent on the canvas colour) */
+.dg-lab {
+  display: flex; flex-direction: column; align-items: center; min-width: 0; max-width: 100%; margin-top: 5px;
+  padding: 0 3px; border-radius: 4px; background: var(--bg);
+}
+.dg-node.is-lab-r { flex-direction: row; align-items: center; }
+.dg-node.is-lab-l { flex-direction: row-reverse; align-items: center; }
+.dg-node:is(.is-lab-r, .is-lab-l) .dg-lab { flex: 1 1 auto; margin-top: 0; }
+.dg-node.is-lab-r .dg-lab { align-items: flex-start; margin-left: 10px; }
+.dg-node.is-lab-l .dg-lab { align-items: flex-end; margin-right: 10px; }
+.dg-node.is-lab-r .dg-name { text-align: left; }
+.dg-node.is-lab-l .dg-name { text-align: right; }
+.dg-node.is-lab-r .dg-st { justify-content: flex-start; }
+.dg-node.is-lab-l .dg-st { justify-content: flex-end; }
 .dg-name {
-  margin-top: 5px; font-size: var(--dg-fs-name, 14px); line-height: var(--dg-lh-name, 20px); font-weight: 600;
+  font-size: var(--dg-fs-name, 14px); line-height: var(--dg-lh-name, 20px); font-weight: 600;
   color: var(--text); white-space: nowrap; text-align: center;
 }
 .dg-st {
@@ -133,9 +154,18 @@ injectCSS("diagram", `
 .dg-fp.is-out { opacity: 0; }
 .dg-dot { stroke: var(--bg); stroke-width: 2.5; }
 
-.dg-e.is-relay { stroke: var(--cat-network); stroke-width: 2; stroke-dasharray: 2 4; opacity: 0; transition: opacity 400ms var(--ease, ease), stroke-width 300ms var(--ease, ease); }
-.dg.is-relay .dg-e.is-relay { opacity: 0.75; }
-.dg .dg-e.is-relay.is-hot { opacity: 1; stroke-width: 3.5; stroke-dasharray: none; }
+/* a room's ring, tinted with the colour of the chunks that cross it */
+.dg-e.is-ring { stroke: color-mix(in srgb, var(--cat-compute) 30%, var(--dg-grp-line)); stroke-width: 1.5; }
+/* the relay: arcs between the room leaders, the strongest line on the diagram while a chunk crosses */
+.dg-e.is-relay {
+  stroke: var(--cat-network); stroke-width: 2.5; stroke-dasharray: 1 5; stroke-linecap: round; opacity: 0;
+  transition: opacity 400ms var(--ease, ease), stroke-width 300ms var(--ease, ease);
+}
+.dg.is-relay .dg-e.is-relay { opacity: 0.9; }
+.dg .dg-e.is-relay.is-hot {
+  opacity: 1; stroke-width: 5; stroke-dasharray: none;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--cat-network) 70%, transparent));
+}
 .dg-svg--tiles { z-index: 6; }
 /* a tile: a light chip with the trail's colour as its border, so it stands out on its own coloured trail */
 .dg-ct rect { fill: var(--panel); stroke-width: 2; filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.25)); }
@@ -145,6 +175,17 @@ injectCSS("diagram", `
 .dg-ctrail { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; opacity: 0.55; transition: opacity 900ms var(--ease, ease); }
 .dg-ctrail.is-cross { stroke-width: 3.5; opacity: 0.8; }
 .dg-ctrail.is-out { opacity: 0; }
+/* a hop waiting in the sender's queue: dashed chip at the sender, its route dotted */
+.dg-ct { transition: opacity 500ms var(--ease, ease); }
+.dg-ct.is-q rect { stroke-dasharray: 3 2; }
+.dg-ct.is-q { opacity: 0.85; }
+.dg-ct.is-out { opacity: 0; }
+.dg-cguide { fill: none; stroke-width: 1.5; stroke-dasharray: 1 5; stroke-linecap: round; opacity: 0.55; transition: opacity 500ms var(--ease, ease); }
+.dg-cguide.is-out { opacity: 0; }
+.dg-ct .dg-ct-note {
+  font-size: 11px; font-weight: 600; fill: var(--text); dominant-baseline: alphabetic;
+  paint-order: stroke; stroke: var(--bg); stroke-width: 3.5px; stroke-linejoin: round;
+}
 .dg-dock { position: absolute; z-index: 7; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .dg-pills { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 5; pointer-events: none; }
 .dg-pill {
@@ -168,13 +209,14 @@ injectCSS("diagram", `
 .dg-legend .dg-lg-line.is-ctl { border-top-style: dashed; }
 .dg-legend .dg-lg-line.is-relay { border-top-style: dotted; }
 .dg-legend .dg-lg-chip { width: 16px; height: 11px; border-radius: 3px; background: var(--c); }
+.dg-legend .dg-lg-chip.is-q { background: transparent; border: 1.5px dashed var(--c); }
 .dg-legend svg { flex: none; }
 @media (prefers-reduced-motion: reduce) {
   html:not([data-motion="full"]) :is(.dg-fp, .dg-pill, .dg-tile > svg.fc-tile) { transition: none; }
 }
 `);
 
-const SVG = (tag, attrs) => el(`svg:${tag}`, attrs);
+const SVG = (tag, attrs, ...kids) => el(`svg:${tag}`, attrs, ...kids);
 const NAME = { publisher: "Người phát hành", customer: "Khách hàng", judge: "Giám khảo" };
 const FLOW_VAR = { data: "var(--dg-data)", req: "var(--dg-req)", ctl: "var(--dg-ctl)", rev: "var(--dg-rev)" };
 /** Labels worth showing even where space is tight. */
@@ -264,9 +306,116 @@ function fonts(T) {
 
 /* --------------------------------------------------------------- layout */
 
+const LG = 13;  // between a tile and the label beside it (clear of the crown and the version dot)
+const GP = 12;  // group padding
+const HG = 14;  // between nodes in a row
+
+/** Rough width of a short label: n characters at a font size (labels never wrap). */
+const textW = (n, size) => n * size * 0.56;
+
+/** A node box: the tile centred on (cx, cy), its label below ("b") or beside it ("r" right, "l" left). */
+function nodeBox(cx, cy, T, cw, lab = "b") {
+  if (lab === "r") return { x: cx - T / 2, y: cy - T / 2, w: T + LG + cw, cx, cy, lab };
+  if (lab === "l") return { x: cx + T / 2 - (T + LG + cw), y: cy - T / 2, w: T + LG + cw, cx, cy, lab };
+  return { x: cx - cw / 2, y: cy - T / 2, w: cw, cx, cy, lab: "b" };
+}
+
+const rowW = (n, T, cw) => 2 * GP + n * (T + LG + cw) + Math.max(0, n - 1) * HG;
+
+/**
+ * A row group (Kho gốc, Kiểm định, Cổng): labels beside the tiles and a bus under them that every line in or
+ * out of the group runs along, so no line crosses a label.
+ */
+function rowGroup(L, gid, ids, x, y, T, cw, GH, busLine) {
+  const w = rowW(ids.length, T, cw);
+  const cy = y + GH + T / 2;
+  const busY = y + GH + T + 8;
+  const h = GH + T + 16;
+  ids.forEach((id, i) => {
+    const x0 = x + GP + i * (T + LG + cw + HG);
+    L.nodes[id] = nodeBox(x0 + T / 2, cy, T, cw, "r");
+  });
+  L.groups[gid] = { x, y, w, h };
+  L.inner[gid] = { type: "bus", y: busY };
+  if (busLine && ids.length > 1) {
+    const xs = ids.map((id) => L.nodes[id].cx);
+    L.statics.push({ pts: [{ x: xs[0], y: busY }, { x: xs[xs.length - 1], y: busY }], cls: "is-ctl" });
+    for (const xx of xs) L.statics.push({ pts: [{ x: xx, y: cy + T / 2 }, { x: xx, y: busY }], cls: "is-ctl" });
+  }
+  return { x, y, w, h, cy, busY, r: x + w, b: y + h };
+}
+
+/**
+ * A room's machines on a circle of radius R: slot 0 at the top (the leader), the others clockwise. dy is
+ * measured from the top slot's centre. Labels go under the tiles, the leader's beside it (to the right), so
+ * the chords from the leader never cross a label.
+ */
+function ringGeom(n, T, cw, R, f) {
+  const slots = [];
+  for (let k = 0; k < n; k++) {
+    const a = -Math.PI / 2 + (k * 2 * Math.PI) / Math.max(1, n);
+    slots.push({ k, a, dx: n > 1 ? R * Math.cos(a) : 0, dy: n > 1 ? R + R * Math.sin(a) : 0 });
+  }
+  const maxDy = Math.max(0, ...slots.map((s) => s.dy));
+  const pad = 10;
+  return { slots, w: 2 * R + cw + 2 * pad, h: 8 + T + maxDy + 5 + f.nl + f.sl + 6 };
+}
+
+/**
+ * Place one room at (x, top): its nodes, ring, and the two ports (leader's top, app host's foot). head: a row
+ * for the room's name above the ring (narrow rooms have no corner wide enough for it).
+ */
+function placeRoom(L, room, x, top, T, cw, R, f, head = 0) {
+  const ids = room.machines;
+  const g = ringGeom(ids.length, T, cw, R, f);
+  g.h += head;
+  const cx = x + g.w / 2;
+  const lcy = top + head + 8 + T / 2;
+  const apps = new Set(room.apps || []);
+  const free = g.slots.slice();
+  const take = (s) => free.splice(free.indexOf(s), 1)[0];
+  const at = {};
+  if (ids.length) at[ids[0]] = take(free[0]);
+  // the app host sits at the foot of the ring, facing the customers' and the validator's lane
+  for (const id of ids.slice(1)) {
+    if (!apps.has(id) || !free.length) continue;
+    at[id] = take(free.reduce((b, s) => (Math.sin(s.a) > Math.sin(b.a) + 1e-6 ? s : b), free[0]));
+  }
+  for (const id of ids) if (!at[id]) at[id] = take(free[0]);
+  for (const id of ids) {
+    const s = at[id];
+    L.nodes[id] = nodeBox(cx + s.dx, lcy + s.dy, T, cw, s.k === 0 && ids.length > 1 ? "r" : "b");
+  }
+  const gid = `room:${room.id}`;
+  L.groups[gid] = { x, y: top, w: g.w, h: g.h, hw: head ? g.w - 12 : Math.max(64, g.w / 2 - T / 2 - 14) };
+  L.inner[gid] = { type: "ring" };
+  if (ids.length > 2) L.rings.push({ cx, cy: lcy + R, r: R });
+  const lead = ids[0];
+  const low = ids.find((id) => apps.has(id) && id !== lead)
+    || ids.slice().sort((a, b) => L.nodes[b].cy - L.nodes[a].cy)[0];
+  return {
+    x, y: top, w: g.w, h: g.h, b: top + g.h, cx,
+    top: lead ? { node: lead, x: cx, y: lcy - T / 2 } : null,
+    low: low ? { node: low, x: L.nodes[low].cx, y: L.nodes[low].cy + T / 2 } : null,
+  };
+}
+
+/** A cubic arc from a to b that rises by h (as points: pathD draws polylines). */
+function arcPts(a, b, h, n = 28) {
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, u = 1 - t;
+    out.push({
+      x: u * u * u * a.x + 3 * u * u * t * a.x + 3 * u * t * t * b.x + t * t * t * b.x,
+      y: u * u * u * a.y + 3 * u * u * t * (a.y - h) + 3 * u * t * t * (b.y - h) + t * t * t * b.y,
+    });
+  }
+  return out;
+}
+
 /**
  * Positions for every node and group, the group graph (edges with ports at both ends), the lines drawn at
- * rest and the canvas height. Node box: { x, y, w, cx, cy } with the tile at (cx - T/2, y).
+ * rest and the canvas height. Node box: { x, y, w, cx, cy, lab } with the tile centred on (cx, cy).
  */
 function computeLayout(topo, W, H) {
   const rooms = topo.rooms || [];
@@ -281,292 +430,241 @@ function groupsOf(topo) {
     origins: topo.origins || [],
     gate,
     gateways: topo.gateways || [],
-    rooms: (topo.rooms || []).map((r) => ({ id: r.id, trial: !!r.trial, machines: (r.machines || []).map((m) => m.id) })),
+    rooms: (topo.rooms || []).map((r) => ({
+      id: r.id, trial: !!r.trial, machines: (r.machines || []).map((m) => m.id), apps: (r.machines || []).filter((m) => m.app).map((m) => m.id),
+    })),
   };
 }
 
+/** Label widths for one tile size. */
+function widths(T, f) {
+  return {
+    M: Math.max(T + 12, textW(10, f.st)),                        // machines: "chưa có bản" (may spill a little)
+    O: Math.max(textW(8, f.name), textW(8, f.st)) + 6,          // origins: "origin-3", "follower"
+    G: Math.max(textW(9, f.name), textW(11, f.st)) + 6,         // validator, judge
+    W: Math.max(textW(4, f.name), textW(11, f.st)) + 4,         // gateways
+    P: textW(15, f.name) + 6,                                   // "Người phát hành"
+    C: Math.max(textW(10, f.name), textW(12, f.st)) + 6,        // "Khách hàng", "0 câu đã hỏi"
+  };
+}
+
+/** The relay arcs between the room leaders (the A–C arc rises above the others) and their group edges. */
+function relayArcs(L, G, rooms, T, hAdj, hFar, E) {
+  if (rooms.length < 2) return;
+  L.relay = { arcs: [] };
+  for (let i = 0; i < rooms.length; i++) {
+    for (let j = i + 1; j < rooms.length; j++) {
+      const a = rooms[i].top, b = rooms[j].top;
+      if (!a || !b) continue;
+      const ga = `room:${G.rooms[i].id}`, gb = `room:${G.rooms[j].id}`;
+      const h = j - i === 1 ? hAdj : hFar + (j - i - 2) * 10;
+      const s = { x: a.x + T * 0.22, y: a.y }, e = { x: b.x - T * 0.22, y: b.y };
+      const pts = arcPts(s, e, h);
+      const k = [ga, gb].sort().join("|");
+      E(ga, gb, pts, { node: a.node, x: s.x, y: s.y }, { node: b.node, x: e.x, y: e.y }, "data", { relay: k });
+      L.relay.arcs.push({ k, pts });
+    }
+  }
+}
+
+/**
+ * Wide: one band across the top (người phát hành → Kho gốc … Kiểm định), the rooms side by side under it as
+ * rings, the right column holding the free slot and, at the bottom, Cổng ← khách hàng.
+ *
+ *   [Người phát hành] → [Kho gốc]  ─ ─ phán quyết ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─  [Kiểm định]
+ *                          │ (blue: kho gốc → trưởng phòng)                       │
+ *        ┌─────────────────┼─────────────┐                                       │  [ free slot ]
+ *        │   ╭── purple arcs between the leaders (relay) ──╮                    │
+ *      (A ring)          (B ring)          (C ring)                              │  [Cổng] ← khách
+ *        └──────── teal lane under the rooms: cổng / validator → app host ───────┘
+ */
 function wideLayout(topo, W, H) {
   const G = groupsOf(topo);
-  const nR = Math.max(1, G.rooms.length);
+  const nR = G.rooms.length;
+  if (!nR) return null;
+  const nO = Math.max(1, G.origins.length), nG = G.gate.length, nW = Math.max(1, G.gateways.length);
   const maxM = Math.max(1, ...G.rooms.map((r) => r.machines.length));
-  const nO = Math.max(1, G.origins.length);
-  const nG = G.gate.length;
-  const nW = Math.max(1, G.gateways.length);
-  const nRight = Math.max(nG, nW, 1);
-  for (const T of [64, 60, 56, 52, 48, 44, 40, 36, 32]) {
+  for (const T of [56, 52, 48, 44, 40, 36, 32, 28]) {
     const f = fonts(T);
-    const NH = T + 5 + f.nl + f.sl;
-    const GH = f.gh, GP = 12, GB = 8, VG = 10;
-    const roomH = GH + NH + GB;
-    const lane = T >= 44 ? 30 : 24;
-    const stackH = (n) => GH + n * NH + (n - 1) * VG + GB;
-    const gateH = GH + NH + GB, gwH = gateH, oH = stackH(nO);
-    let rgap = 10;
-    const blockMin = nR * roomH + (nR - 1) * rgap;
-    const rightMin = gateH + 18 + gwH;
-    const block = Math.max(blockMin, rightMin, oH);
-    const needH = block + 2 * lane;
-    const mc0 = Math.max(T + 26, f.st * 7.6);
-    const oc = f.st * 11.2;
-    const rc = Math.max(T + 24, f.st * 8);
-    const sc = Math.max(f.name * 8.8, T + 30);
-    const oW = oc + 2 * GP + 12;
-    const rW = nRight * rc + (nRight - 1) * VG + 2 * GP;
-    let g1 = 26, bus = 48, lane2 = 48;
-    const roomsMin = maxM * mc0 + (maxM - 1) * 12 + 2 * GP;
-    const needW = sc + g1 + oW + bus + roomsMin + lane2 + rW + g1 + sc + 8;
+    const GH = f.gh;
+    const cw = widths(T, f);
+    const R0 = (cw.M + T) / 2 + 6 + (maxM > 4 ? (maxM - 4) * T * 0.35 : 0);
+    const r1H = GH + T + 16;
+    const hAdj = 24, hFar = nR > 2 ? 42 : 24;
+    const zone0 = 22 + 0.75 * hFar + 8;
+    const bot = 16;
+    const room0 = ringGeom(maxM, T, cw.M, R0, f);
+    const needH = r1H + zone0 + room0.h + bot;
+    const oW = rowW(nO, T, cw.O), gW = nG ? rowW(nG, T, cw.G) : 0, wW = rowW(nW, T, cw.W);
+    const pubW = T + LG + cw.P, custW = T + LG + cw.C;
+    const rgap0 = 16;
+    const leftW0 = Math.max(nR * room0.w + (nR - 1) * rgap0, pubW + 22 + oW);
+    const rightMin = Math.max(gW, wW + 28 + custW, 240);
+    const needW = 6 + leftW0 + 48 + rightMin + 6;
     if (needW > W || needH > H) continue;
-    // spread the spare room: gaps first, then wider machine cells, then an outer margin
-    let extra = W - needW;
-    const take = (cap, share) => { const d = Math.min(cap, extra * share); extra -= d; return d; };
-    const d1 = take(40, 0.12); g1 += d1 / 2;
-    bus += take(40, 0.08);
-    lane2 += take(40, 0.08);
-    const mcExtra = Math.min(extra / maxM, Math.max(0, 210 - mc0));
-    const mc = mc0 + mcExtra;
-    extra -= mcExtra * maxM;
-    const mgap = 12 + Math.min(16, extra / Math.max(1, maxM - 1) / 2);
-    extra -= (mgap - 12) * (maxM - 1);
-    const margin = 4 + Math.max(0, extra / 2);
-    // height spread
+    // spare room: rounder rings and a taller relay zone, wider gaps between rooms; the rest widens the slot
     const spareH = H - needH;
-    rgap = 10 + Math.min(30, spareH / (nR + 1));
-    const blockH = Math.max(nR * roomH + (nR - 1) * rgap, rightMin, oH);
-    const Y0 = lane + Math.max(0, (H - 2 * lane - blockH) / 2);
+    const dR = Math.max(0, Math.min(14, spareH * 0.25, (W - needW) / (2 * nR)));
+    const R = R0 + dR;
+    const room = ringGeom(maxM, T, cw.M, R, f);
+    const extraW = W - needW - nR * (room.w - room0.w);
+    const rgap = rgap0 + Math.max(0, Math.min(36, extraW * 0.12));
+    const zone = zone0 + Math.max(0, Math.min(18, (spareH - (room.h - room0.h)) * 0.3));
+    const y0 = Math.max(0, Math.min(18, (H - (r1H + zone + room.h + bot)) / 2));
 
-    const L = { T, f, wide: true, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, height: H };
-    const x0 = margin;
-    // publisher
-    const ox = x0 + sc + g1;
-    const roomsX = ox + oW + bus;
-    const roomsW = maxM * mc + (maxM - 1) * mgap + 2 * GP;
-    const rightX = roomsX + roomsW + lane2;
-    const custX = rightX + rW + g1;
-    const xb = ox + oW + bus / 2;
-    const xr = roomsX + roomsW + lane2 / 2;
-    const xRelay = roomsX - Math.max(10, Math.min(18, bus * 0.3));
-    // rooms
-    const busY = {};
-    G.rooms.forEach((r, i) => {
-      const y = Y0 + i * (roomH + rgap);
-      L.groups[`room:${r.id}`] = { x: roomsX, y, w: roomsW, h: roomH };
-      r.machines.forEach((id, j) => {
-        const x = roomsX + GP + j * (mc + mgap);
-        L.nodes[id] = { x, y: y + GH, w: mc, cx: x + mc / 2, cy: y + GH + T / 2 };
-      });
-      busY[r.id] = y + GH + T / 2;
-      L.inner[`room:${r.id}`] = { type: "row" };
-      L.statics.push({ pts: [{ x: roomsX, y: busY[r.id] }, { x: roomsX + roomsW, y: busY[r.id] }], cls: "is-bus" });
-    });
-    const roomsTop = Y0;
-    const roomsBottom = Y0 + nR * roomH + (nR - 1) * rgap;
-    // origins (stacked, centred on the rooms)
-    const oy = (roomsTop + roomsBottom) / 2 - oH / 2;
-    const og = { x: ox, y: oy, w: oW, h: oH };
-    L.groups.origins = og;
-    const obx = ox + 12;
-    G.origins.forEach((id, i) => {
-      const y = oy + GH + i * (NH + VG);
-      const x = ox + GP + 12;
-      L.nodes[id] = { x, y, w: oc, cx: x + oc / 2, cy: y + T / 2 };
-    });
-    L.inner.origins = { type: "bracket", bx: obx };
-    if (G.origins.length > 1) {
-      const ys = G.origins.map((id) => L.nodes[id].cy);
-      L.statics.push({ pts: [{ x: obx, y: ys[0] }, { x: obx, y: ys[ys.length - 1] }], cls: "is-ctl" });
-      for (const id of G.origins) L.statics.push({ pts: [{ x: obx, y: L.nodes[id].cy }, { x: L.nodes[id].cx - T / 2, y: L.nodes[id].cy }], cls: "is-ctl" });
-    }
-    const ogcy = oy + oH / 2;
-    const oR = ox + oW;
-    // gate (top right, level with room A) and gateways (bottom right)
-    const gateG = { x: rightX, y: roomsTop, w: rW, h: gateH };
-    L.groups.gate = gateG;
-    // nodes in a row; the validator sits next to the trial room
-    G.gate.forEach((id, i) => {
-      const x = rightX + GP + i * (rc + VG);
-      L.nodes[id] = { x, y: roomsTop + GH, w: rc, cx: x + rc / 2, cy: roomsTop + GH + T / 2 };
-    });
-    L.inner.gate = { type: "row" };
-    if (G.gate.length > 1) {
-      const a = L.nodes[G.gate[0]], b = L.nodes[G.gate[G.gate.length - 1]];
-      L.statics.push({ pts: [{ x: a.cx, y: a.cy }, { x: b.cx, y: b.cy }], cls: "is-ctl" });
-    }
-    const gwY = roomsBottom - gwH;
-    const gwG = { x: rightX, y: gwY, w: rW, h: gwH };
-    L.groups.gateways = gwG;
-    G.gateways.forEach((id, i) => {
-      const x = rightX + GP + i * (rc + VG);
-      L.nodes[id] = { x, y: gwY + GH, w: rc, cx: x + rc / 2, cy: gwY + GH + T / 2 };
-    });
-    L.inner.gateways = { type: "row" };
-    const gwcy = gwY + GH + T / 2;
-    // the two people
-    L.nodes[topo.publisher || "publisher"] = { x: x0, y: ogcy - T / 2, w: sc, cx: x0 + sc / 2, cy: ogcy };
-    L.nodes.customer = { x: custX, y: gwcy - T / 2, w: sc, cx: custX + sc / 2, cy: gwcy };
-    const pub = L.nodes[topo.publisher || "publisher"];
-    const cust = L.nodes.customer;
-    // edges of the group graph (points go from port a to port b)
-    const yTop = roomsTop - lane / 2 - 2;
-    const yBot = roomsBottom + lane / 2 + 2;
+    const L = { T, f, wide: true, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, height: H };
     const E = (a, b, pts, pa, pb, kind, opts = {}) => L.edges.push(Object.assign({ a, b, pts, pa, pb, kind }, opts));
-    E("publisher", "origins", [{ x: pub.cx + T / 2, y: ogcy }, { x: ox, y: ogcy }], { solo: true }, { x: ox, y: ogcy, sx: obx }, "data", { arrow: "b", draw: true });
-    G.rooms.forEach((r) => {
-      const g = `room:${r.id}`;
-      E("origins", g, [{ x: oR, y: ogcy }, { x: xb, y: ogcy }, { x: xb, y: busY[r.id] }, { x: roomsX, y: busY[r.id] }],
-        { x: oR, y: ogcy, sx: oR }, { x: roomsX, y: busY[r.id], sx: roomsX }, "data", { arrow: "b", draw: true });
-      E("gateways", g, [{ x: rightX, y: gwcy }, { x: xr, y: gwcy }, { x: xr, y: busY[r.id] }, { x: roomsX + roomsW, y: busY[r.id] }],
-        { x: rightX, y: gwcy, sx: rightX }, { x: roomsX + roomsW, y: busY[r.id], sx: roomsX + roomsW }, "req", { arrow: "b", draw: true });
-    });
-    for (let i = 0; i < G.rooms.length; i++) {
-      for (let j = i + 1; j < G.rooms.length; j++) {
-        const a = G.rooms[i].id, b = G.rooms[j].id;
-        E(`room:${a}`, `room:${b}`, [{ x: roomsX, y: busY[a] }, { x: xRelay, y: busY[a] }, { x: xRelay, y: busY[b] }, { x: roomsX, y: busY[b] }],
-          { x: roomsX, y: busY[a], sx: roomsX }, { x: roomsX, y: busY[b], sx: roomsX }, "data");
+    const x0 = 6;
+    const pubId = topo.publisher || "publisher";
+    // the top band
+    const og = rowGroup(L, "origins", G.origins, x0 + pubW + 22, y0, T, cw.O, GH, true);
+    L.nodes[pubId] = nodeBox(x0 + pubW - T / 2, og.cy, T, cw.P, "l");
+    const roomsW = nR * room.w + (nR - 1) * rgap;
+    const leftR = x0 + Math.max(roomsW, pubW + 22 + og.w);
+    const xr = leftR + 12, xr2 = xr + 10, xr3 = xr2 + 10, rightX = xr3 + 16;
+    const gg = nG ? rowGroup(L, "gate", G.gate, W - 6 - gW, y0, T, cw.G, GH, true) : null;
+    // the rooms
+    const top = y0 + r1H + zone;
+    const rooms = G.rooms.map((r, i) => placeRoom(L, r, x0 + i * (room.w + rgap), top, T, cw.M, R, f));
+    const roomsB = Math.max(...rooms.map((r) => r.b));
+    const yBot = roomsB + 10;
+    // Cổng at the foot of the right column, level with the rooms' foot; the customer beside it
+    const gw = rowGroup(L, "gateways", G.gateways, rightX, roomsB - (GH + T + 16), T, cw.W, GH, false);
+    L.nodes.customer = nodeBox(gw.r + 28 + T / 2, gw.cy, T, cw.C, "r");
+    const pub = L.nodes[pubId];
+    const cust = L.nodes.customer;
+    const yTrunk = y0 + r1H + 14;
+    const xDrop = og.x + og.w / 2;
+
+    E("publisher", "origins", [{ x: pub.cx + T / 2, y: og.cy }, { x: og.x, y: og.cy }], { solo: true }, { x: og.x, y: og.cy }, "data", { arrow: "b", draw: true });
+    rooms.forEach((rm, i) => {
+      const gid = `room:${G.rooms[i].id}`;
+      if (rm.top) {
+        E("origins", gid, [{ x: xDrop, y: og.busY }, { x: xDrop, y: yTrunk }, { x: rm.top.x, y: yTrunk }, { x: rm.top.x, y: rm.top.y }],
+          { x: xDrop, y: og.busY }, rm.top, "data", { arrow: "b", draw: true });
       }
+      if (rm.low) {
+        E("gateways", gid, [{ x: gw.x, y: gw.busY }, { x: xr2, y: gw.busY }, { x: xr2, y: yBot }, { x: rm.low.x, y: yBot }, { x: rm.low.x, y: rm.low.y }],
+          { x: gw.x, y: gw.busY }, rm.low, "req", { arrow: "b", draw: true });
+      }
+    });
+    relayArcs(L, G, rooms, T, hAdj, hFar, E);
+    const ti = Math.max(0, G.rooms.findIndex((r) => r.trial));
+    const trial = rooms[ti];
+    if (gg) {
+      const v = L.nodes[G.gate[0]];
+      const yg = gg.b + 9;
+      if (trial && trial.low) {
+        E("gate", `room:${G.rooms[ti].id}`, [{ x: v.cx, y: gg.b }, { x: v.cx, y: yg }, { x: xr, y: yg }, { x: xr, y: yBot }, { x: trial.low.x, y: yBot }, { x: trial.low.x, y: trial.low.y }],
+          { x: v.cx, y: gg.b }, trial.low, "req", { arrow: "b", draw: true });
+      }
+      E("origins", "gate", [{ x: og.r, y: og.busY }, { x: gg.x, y: gg.busY }], { x: og.r, y: og.busY }, { x: gg.x, y: gg.busY }, "ctl", { draw: true, ctl: true });
+      const lx0 = xr3 + 8, lx1 = gg.x - 8;
+      if (lx1 - lx0 > 160) L.labels.push({ x: (lx0 + lx1) / 2, y: og.busY, text: "phán quyết gửi về kho gốc" });
     }
-    if (G.rooms.length > 1) {
-      const ys = G.rooms.map((r) => busY[r.id]);
-      L.relay = { pts: [{ x: xRelay, y: Math.min(...ys) }, { x: xRelay, y: Math.max(...ys) }], stubs: ys.map((y) => [{ x: xRelay, y }, { x: roomsX, y }]) };
-    }
-    // the free slot of the right column, between "Kiểm định" and "Cổng", out to the right edge (the customer
-    // sits level with the gateways, below it)
-    {
-      const top = roomsTop + gateH + 8;
-      const bottom = gwY - 8;
-      if (bottom - top >= 88) L.slot = { x: rightX, y: top, w: Math.max(rW, W - rightX - 6), h: bottom - top };
-    }
-    const trial = (G.rooms.find((r) => r.trial) || G.rooms[0] || {}).id;
-    if (trial && G.gate.length) {
-      E("gate", `room:${trial}`, [{ x: rightX, y: busY[trial] }, { x: roomsX + roomsW, y: busY[trial] }],
-        { x: rightX, y: busY[trial], sx: rightX }, { x: roomsX + roomsW, y: busY[trial], sx: roomsX + roomsW }, "req", { arrow: "b", draw: true });
-    }
-    if (G.gate.length) {
-      E("origins", "gate", [{ x: oR, y: oy }, { x: oR, y: yTop }, { x: rightX, y: yTop }, { x: rightX, y: roomsTop }],
-        { x: oR, y: oy, sx: oR }, { x: rightX, y: roomsTop, sx: rightX }, "ctl", { draw: true, ctl: true });
-      L.labels.push({ x: roomsX + roomsW / 2, y: yTop, text: "phán quyết gửi về kho gốc" });
-    }
-    E("origins", "gateways", [{ x: oR, y: oy + oH }, { x: oR, y: yBot }, { x: rightX, y: yBot }, { x: rightX, y: gwY + gwH }],
-      { x: oR, y: oy + oH, sx: oR }, { x: rightX, y: gwY + gwH, sx: rightX }, "ctl", { draw: true, ctl: true });
-    L.labels.push({ x: roomsX + roomsW / 2, y: yBot, text: "kho gốc báo bản hiện hành cho cổng" });
-    E("gateways", "customer", [{ x: rightX + rW, y: gwcy }, { x: cust.cx - T / 2, y: gwcy }],
-      { x: rightX + rW, y: gwcy, sx: rightX + rW }, { solo: true }, "req", { arrow: "a", draw: true });
+    const yw = gw.y - 8;
+    E("origins", "gateways", [{ x: og.r, y: og.busY }, { x: xr3, y: og.busY }, { x: xr3, y: yw }, { x: gw.x + 6, y: yw }, { x: gw.x + 6, y: gw.y }],
+      { x: og.r, y: og.busY }, { x: gw.x + 6, y: gw.y }, "ctl", { draw: true, ctl: true });
+    E("gateways", "customer", [{ x: gw.r, y: gw.busY }, { x: cust.cx, y: gw.busY }, { x: cust.cx, y: cust.cy + T / 2 }],
+      { x: gw.r, y: gw.busY }, { solo: true }, "req", { arrow: "a", draw: true });
+    // the free slot of the right column, between "Kiểm định" and "Cổng"
+    const st = (gg ? gg.b : y0) + 20;
+    const sb = gw.y - 14;
+    if (sb - st >= 88) L.slot = { x: rightX, y: st, w: W - rightX - 6, h: sb - st };
     return L;
   }
   return null;
 }
 
+/**
+ * Narrow (under ~1100 px): Kho gốc on top, Kiểm định under it on the right, the rooms side by side as rings,
+ * then Cổng and the customer; the diagram scrolls.
+ */
 function narrowLayout(topo, W) {
   const G = groupsOf(topo);
-  const T = W >= 820 ? 44 : 40;
-  const f = fonts(T);
-  const NH = T + 5 + f.nl + f.sl;
-  const GH = f.gh, GP = 10, HG = 10;
-  const xl = 8, xr = W - 8, X0 = 22, X1 = W - 22, IW = X1 - X0;
-  const L = { T, f, wide: false, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, height: 0 };
-  const sc = Math.max(f.name * 8.4, T + 24);
-  // row 1: publisher, origins in a row
-  const ox = X0 + sc + 20;
-  const oW = X1 - ox;
-  const nO = Math.max(1, G.origins.length);
-  const oc = (oW - 2 * GP - (nO - 1) * HG) / nO;
-  const oy = 0;
-  const oH = GH + NH + GP;
-  L.groups.origins = { x: ox, y: oy, w: oW, h: oH };
-  G.origins.forEach((id, i) => {
-    const x = ox + GP + i * (oc + HG);
-    L.nodes[id] = { x, y: oy + GH, w: oc, cx: x + oc / 2, cy: oy + GH + T / 2 };
-  });
-  L.inner.origins = { type: "row" };
-  const ocy = oy + GH + T / 2;
-  const ob = oy + oH;
-  if (G.origins.length > 1) {
-    L.statics.push({ pts: [{ x: L.nodes[G.origins[0]].cx, y: ocy }, { x: L.nodes[G.origins[G.origins.length - 1]].cx, y: ocy }], cls: "is-ctl" });
-  }
-  const pubId = topo.publisher || "publisher";
-  L.nodes[pubId] = { x: X0, y: ocy - T / 2, w: sc, cx: X0 + sc / 2, cy: ocy };
-  // row 2: the gate, right-aligned (judge, validator: the validator sits above the app host)
-  const gate = G.gate.slice().reverse();
-  const rc = Math.min(160, Math.max(f.st * 8.6, (IW - 40) / 4));
-  const gW = gate.length * rc + (gate.length - 1) * HG + 2 * GP;
-  const gx = X1 - gW;
-  const gy = ob + 24;
-  const gH = GH + NH + GP;
-  L.groups.gate = { x: gx, y: gy, w: gW, h: gH };
-  gate.forEach((id, i) => {
-    const x = gx + GP + i * (rc + HG);
-    L.nodes[id] = { x, y: gy + GH, w: rc, cx: x + rc / 2, cy: gy + GH + T / 2 };
-  });
-  L.inner.gate = { type: "row" };
-  if (gate.length > 1) L.statics.push({ pts: [{ x: L.nodes[gate[0]].cx, y: gy + GH + T / 2 }, { x: L.nodes[gate[1]].cx, y: gy + GH + T / 2 }], cls: "is-ctl" });
-  // rooms
+  const nR = Math.max(1, G.rooms.length);
   const maxM = Math.max(1, ...G.rooms.map((r) => r.machines.length));
-  const mc = (IW - 2 * GP - (maxM - 1) * HG) / maxM;
-  const roomH = GH + NH + GP;
-  const ry0 = gy + gH + 26;
-  const busY = {};
-  G.rooms.forEach((r, i) => {
-    const y = ry0 + i * (roomH + 14);
-    L.groups[`room:${r.id}`] = { x: X0, y, w: IW, h: roomH };
-    r.machines.forEach((id, j) => {
-      const x = X0 + GP + j * (mc + HG);
-      L.nodes[id] = { x, y: y + GH, w: mc, cx: x + mc / 2, cy: y + GH + T / 2 };
-    });
-    busY[r.id] = y + GH + T / 2;
-    L.inner[`room:${r.id}`] = { type: "row" };
-    L.statics.push({ pts: [{ x: X0, y: busY[r.id] }, { x: X1, y: busY[r.id] }], cls: "is-bus" });
-  });
-  const roomsBottom = ry0 + G.rooms.length * (roomH + 14) - 14;
-  // last row: gateways + customer
-  const nW = Math.max(1, G.gateways.length);
-  const wW = nW * rc + (nW - 1) * HG + 2 * GP;
-  const wy = roomsBottom + 34;
-  const wH = GH + NH + GP;
-  L.groups.gateways = { x: X0, y: wy, w: wW, h: wH };
-  G.gateways.forEach((id, i) => {
-    const x = X0 + GP + i * (rc + HG);
-    L.nodes[id] = { x, y: wy + GH, w: rc, cx: x + rc / 2, cy: wy + GH + T / 2 };
-  });
-  L.inner.gateways = { type: "row" };
-  const wcy = wy + GH + T / 2;
-  const wR = X0 + wW;
-  const cx0 = wR + 28;
-  L.nodes.customer = { x: cx0, y: wcy - T / 2, w: sc, cx: cx0 + sc / 2, cy: wcy };
-  L.height = wy + wH + 10;
-  // edges
+  const X0 = 14, X1 = W - 14, xL = 6, xR = W - 6;
+  // the largest tiles whose rooms fit side by side; at the end, machine labels may spill past their cell
+  let T = W >= 820 ? 40 : W >= 600 ? 32 : 28;
+  let f, cw, R, room;
+  const sizes = [];
+  for (let t = T; t >= 24; t -= 4) sizes.push([t, false]);
+  for (let t = T; t >= 24; t -= 4) sizes.push([t, true]);
+  for (const [t, tight] of sizes) {
+    T = t;
+    f = fonts(T);
+    cw = widths(T, f);
+    if (tight) cw.M = T + 14;
+    R = (cw.M + T) / 2 + 6 + (maxM > 4 ? (maxM - 4) * T * 0.35 : 0);
+    room = ringGeom(maxM, T, cw.M, R, f);
+    if (nR * room.w + (nR - 1) * 8 <= X1 - X0) break;
+  }
+  const GH = f.gh;
+  const L = { T, f, wide: false, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, height: 0 };
   const E = (a, b, pts, pa, pb, kind, opts = {}) => L.edges.push(Object.assign({ a, b, pts, pa, pb, kind }, opts));
-  const pub = L.nodes[pubId];
-  E("publisher", "origins", [{ x: pub.cx + T / 2, y: ocy }, { x: ox, y: ocy }], { solo: true }, { x: ox, y: ocy, sx: ox }, "data", { arrow: "b", draw: true });
-  const down = ob + 12;
-  G.rooms.forEach((r) => {
-    const g = `room:${r.id}`;
-    E("origins", g, [{ x: ox, y: ob }, { x: ox, y: down }, { x: xl, y: down }, { x: xl, y: busY[r.id] }, { x: X0, y: busY[r.id] }],
-      { x: ox, y: ob, sx: ox }, { x: X0, y: busY[r.id], sx: X0 }, "data", { arrow: "b", draw: true });
-    E("gateways", g, [{ x: wR, y: wy }, { x: wR, y: wy - 14 }, { x: xr, y: wy - 14 }, { x: xr, y: busY[r.id] }, { x: X1, y: busY[r.id] }],
-      { x: wR, y: wy, sx: wR }, { x: X1, y: busY[r.id], sx: X1 }, "req", { arrow: "b", draw: true });
+  const pubId = topo.publisher || "publisher";
+  const pubW = T + LG + cw.P;
+  const oW = rowW(Math.max(1, G.origins.length), T, cw.O);
+  // row 1: publisher → Kho gốc (the publisher goes above when both do not fit)
+  const side = X0 + pubW + 16 + oW <= X1;
+  let og;
+  if (side) {
+    og = rowGroup(L, "origins", G.origins, X0 + pubW + 16, 0, T, cw.O, GH, true);
+    L.nodes[pubId] = nodeBox(X0 + pubW - T / 2, og.cy, T, cw.P, "l");
+    const pub = L.nodes[pubId];
+    E("publisher", "origins", [{ x: pub.cx + T / 2, y: og.cy }, { x: og.x, y: og.cy }], { solo: true }, { x: og.x, y: og.cy }, "data", { arrow: "b", draw: true });
+  } else {
+    L.nodes[pubId] = nodeBox(X0 + T / 2, T / 2, T, cw.P, "r");
+    const pub = L.nodes[pubId];
+    og = rowGroup(L, "origins", G.origins, X0, T + 18, T, cw.O, GH, true);
+    E("publisher", "origins", [{ x: pub.cx, y: pub.cy + T / 2 }, { x: pub.cx, y: og.y - 7 }, { x: og.x + 5, y: og.y - 7 }, { x: og.x + 5, y: og.y }],
+      { solo: true }, { x: og.x + 5, y: og.y }, "data", { arrow: "b", draw: true });
+  }
+  // row 2: Kiểm định, right-aligned
+  const gW = G.gate.length ? rowW(G.gate.length, T, cw.G) : 0;
+  const gg = G.gate.length ? rowGroup(L, "gate", G.gate, X1 - gW, og.b + 16, T, cw.G, GH, true) : null;
+  // the rooms, centred
+  const hAdj = 24, hFar = nR > 2 ? 42 : 24;
+  const yTrunk = (gg ? gg.b : og.b) + 14;
+  const top = yTrunk + 12 + 0.75 * hFar + 10;
+  const roomsW = nR * room.w + (nR - 1) * 8;
+  const rx0 = Math.max(X0, (W - roomsW) / 2);
+  const rooms = G.rooms.map((r, i) => placeRoom(L, r, rx0 + i * (room.w + 8), top, T, cw.M, R, f, GH - 4));
+  const roomsB = rooms.length ? Math.max(...rooms.map((r) => r.b)) : top;
+  const yBot = roomsB + 10;
+  // last row: Cổng and the customer
+  const gw = rowGroup(L, "gateways", G.gateways, X0, yBot + 14, T, cw.W, GH, false);
+  L.nodes.customer = nodeBox(gw.r + 24 + T / 2, gw.cy, T, cw.C, "r");
+  const cust = L.nodes.customer;
+  L.height = gw.b + 10;
+  const xDrop = G.origins.length ? L.nodes[G.origins[0]].cx : og.x + og.w / 2;
+  rooms.forEach((rm, i) => {
+    const gid = `room:${G.rooms[i].id}`;
+    if (rm.top) {
+      E("origins", gid, [{ x: xDrop, y: og.busY }, { x: xDrop, y: yTrunk }, { x: rm.top.x, y: yTrunk }, { x: rm.top.x, y: rm.top.y }],
+        { x: xDrop, y: og.busY }, rm.top, "data", { arrow: "b", draw: true });
+    }
+    if (rm.low) {
+      E("gateways", gid, [{ x: gw.x + 5, y: gw.y }, { x: gw.x + 5, y: yBot }, { x: rm.low.x, y: yBot }, { x: rm.low.x, y: rm.low.y }],
+        { x: gw.x + 5, y: gw.y }, rm.low, "req", { arrow: "b", draw: true });
+    }
   });
-  const xRelay = (xl + X0) / 2;
-  for (let i = 0; i < G.rooms.length; i++) {
-    for (let j = i + 1; j < G.rooms.length; j++) {
-      const a = G.rooms[i].id, b = G.rooms[j].id;
-      E(`room:${a}`, `room:${b}`, [{ x: X0, y: busY[a] }, { x: xRelay, y: busY[a] }, { x: xRelay, y: busY[b] }, { x: X0, y: busY[b] }],
-        { x: X0, y: busY[a], sx: X0 }, { x: X0, y: busY[b], sx: X0 }, "data");
+  relayArcs(L, G, rooms, T, hAdj, hFar, E);
+  const ti = Math.max(0, G.rooms.findIndex((r) => r.trial));
+  const trial = rooms[ti];
+  if (gg) {
+    const gx = gg.x + 5;
+    E("origins", "gate", [{ x: gx, y: og.b }, { x: gx, y: gg.y }], { x: gx, y: og.b }, { x: gx, y: gg.y }, "ctl", { draw: true, ctl: true });
+    if (trial && trial.low) {
+      E("gate", `room:${G.rooms[ti].id}`, [{ x: gg.r, y: gg.busY }, { x: xR, y: gg.busY }, { x: xR, y: yBot }, { x: trial.low.x, y: yBot }, { x: trial.low.x, y: trial.low.y }],
+        { x: gg.r, y: gg.busY }, trial.low, "req", { arrow: "b", draw: true });
     }
   }
-  if (G.rooms.length > 1) {
-    const ys = G.rooms.map((r) => busY[r.id]);
-    L.relay = { pts: [{ x: xRelay, y: Math.min(...ys) }, { x: xRelay, y: Math.max(...ys) }], stubs: ys.map((y) => [{ x: xRelay, y }, { x: X0, y }]) };
-  }
-  E("origins", "gateways", [{ x: ox, y: ob }, { x: ox, y: down }, { x: xl, y: down }, { x: xl, y: wcy }, { x: X0, y: wcy }],
-    { x: ox, y: ob, sx: ox }, { x: X0, y: wcy, sx: X0 }, "ctl", { draw: true, ctl: true });
-  const trial = (G.rooms.find((r) => r.trial) || G.rooms[0] || {}).id;
-  if (G.gate.length) {
-    E("origins", "gate", [{ x: X1, y: ob }, { x: X1, y: gy }], { x: X1, y: ob, sx: X1 }, { x: X1, y: gy, sx: X1 }, "ctl", { draw: true, ctl: true });
-    if (trial) {
-      const ry = L.groups[`room:${trial}`].y;
-      E("gate", `room:${trial}`, [{ x: X1, y: gy + gH }, { x: X1, y: ry }], { x: X1, y: gy + gH, sx: X1 }, { x: X1, y: ry, sx: X1 }, "req", { arrow: "b", draw: true });
-    }
-  }
-  E("gateways", "customer", [{ x: wR, y: wcy }, { x: cx0 + sc / 2 - T / 2, y: wcy }], { x: wR, y: wcy, sx: wR }, { solo: true }, "req", { arrow: "a", draw: true });
+  E("origins", "gateways", [{ x: og.x, y: og.busY }, { x: xL, y: og.busY }, { x: xL, y: gw.busY }, { x: gw.x, y: gw.busY }],
+    { x: og.x, y: og.busY }, { x: gw.x, y: gw.busY }, "ctl", { draw: true, ctl: true });
+  E("gateways", "customer", [{ x: gw.r, y: gw.busY }, { x: cust.cx, y: gw.busY }, { x: cust.cx, y: cust.cy + T / 2 }],
+    { x: gw.r, y: gw.busY }, { solo: true }, "req", { arrow: "a", draw: true });
   return L;
 }
 
@@ -616,6 +714,7 @@ export function createDiagram(host, opts = {}) {
       tile: el("div", { class: "dg-tile" }, nodeIcon(kind, 40)),
       name: el("div", { class: "dg-name" }, name),
       st: el("div", { class: "dg-st" }),
+      lab: null,
       vdot: el("i", { class: "dg-vdot", hidden: true }),
       crown: el("span", { class: "dg-crown", hidden: true, title: "Trưởng" }, glyph("crown", 13)),
       ring: SVG("svg", { class: "dg-ring", hidden: true }),
@@ -626,6 +725,7 @@ export function createDiagram(host, opts = {}) {
     p.ring.append(p.ringBg, p.ringFg);
     p.slash.append(SVG("path", { d: "M3 21 21 3", stroke: "currentColor", "stroke-width": "2.2", "stroke-linecap": "round" }));
     p.tile.append(p.ring, p.slash, p.vdot, p.crown);
+    p.lab = el("div", { class: "dg-lab" }, p.name, p.st);
     const node = el("div", {
       class: "dg-node", role: "button", tabindex: "0", "data-id": id,
       onclick: () => opts.onNode && opts.onNode(id),
@@ -635,8 +735,8 @@ export function createDiagram(host, opts = {}) {
           if (opts.onNode) opts.onNode(id);
         }
       },
-    }, p.tile, p.name, p.st);
-    nodes.set(id, { id, kind, group, node, p, key: "" });
+    }, p.tile, p.lab);
+    nodes.set(id, { id, kind, group, node, p, key: "", lab: "b" });
     nodeLayer.append(node);
   }
 
@@ -693,6 +793,7 @@ export function createDiagram(host, opts = {}) {
     root.style.setProperty("--dg-lh-st", `${L.f.sl}px`);
     root.style.setProperty("--dg-gh", `${L.f.gh}px`);
     root.style.setProperty("--dg-fs-grp", `${L.f.grp}px`);
+    root.classList.toggle("is-narrow", !L.wide);
     const height = L.wide ? Math.min(H, L.height) : L.height;
     canvas.style.height = `${height}px`;
     for (const s of [edgeSvg, dotSvg, tileSvg]) {
@@ -703,12 +804,17 @@ export function createDiagram(host, opts = {}) {
       const b = L.groups[gid];
       g.hidden = !b;
       if (b) Object.assign(g.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` });
+      const head = g.firstElementChild;
+      if (head) head.style.maxWidth = b && b.hw ? `${b.hw}px` : "";
     }
     for (const n of nodes.values()) {
       const b = L.nodes[n.id];
       n.node.hidden = !b;
       if (!b) continue;
       Object.assign(n.node.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px` });
+      n.lab = b.lab || "b";
+      n.node.classList.toggle("is-lab-r", n.lab === "r");
+      n.node.classList.toggle("is-lab-l", n.lab === "l");
       const rr = T + 9;
       for (const r of [n.p.ringBg, n.p.ringFg]) {
         r.setAttribute("width", String(rr));
@@ -718,6 +824,7 @@ export function createDiagram(host, opts = {}) {
     }
     // lines at rest
     staticG.replaceChildren();
+    for (const c of L.rings) staticG.append(SVG("circle", { class: "dg-e is-ring", cx: c.cx.toFixed(1), cy: c.cy.toFixed(1), r: c.r.toFixed(1) }));
     for (const s of L.statics) staticG.append(SVG("path", { class: `dg-e ${s.cls || ""}`, d: pathD(s.pts) }));
     for (const e of L.edges) {
       if (!e.draw) continue;
@@ -725,10 +832,8 @@ export function createDiagram(host, opts = {}) {
       if (e.arrow) staticG.append(SVG("path", { class: "dg-head", d: arrowHead(e.arrow === "b" ? e.pts : e.pts.slice().reverse()) }));
     }
     relayG.replaceChildren();
-    if (L.relay) {
-      relayG.append(SVG("path", { class: "dg-e is-relay", d: pathD(L.relay.pts) }));
-      for (const st of L.relay.stubs) relayG.append(SVG("path", { class: "dg-e is-relay", d: pathD(st) }));
-    }
+    hotKey = "";
+    if (L.relay) for (const a of L.relay.arcs) relayG.append(SVG("path", { class: "dg-e is-relay", "data-k": a.k, d: pathD(a.pts, 4) }));
     placeDock();
     for (const n of nodes.values()) if (!n.node.hidden) fit(n);
     labelLayer.replaceChildren(...(L.wide ? L.labels : []).map((l) => el("div", { class: "dg-lane-label", style: { left: `${l.x}px`, top: `${l.y}px` } }, l.text)));
@@ -768,7 +873,7 @@ export function createDiagram(host, opts = {}) {
   function fit(n) {
     const spans = [...n.p.st.children];
     for (const s of spans) s.hidden = false;
-    const room = n.node.clientWidth + 1;
+    const room = (n.lab === "b" ? n.node.clientWidth : n.p.lab.clientWidth - 6) + 1;
     for (let i = spans.length - 1; i > 0 && n.p.st.scrollWidth > room; i--) spans[i].hidden = true;
   }
 
@@ -778,26 +883,35 @@ export function createDiagram(host, opts = {}) {
   }
 
   /* ---- routes */
-  function hop(nb, port) {
-    // from a node's tile to a group port: sideways to the port's vertical line, then along it
-    if (port.solo) return [];
+  /** Tile edge to tile edge, straight (a chord across a room's ring). */
+  function chord(a, b) {
+    const dx = b.cx - a.cx, dy = b.cy - a.cy;
+    const k = (L.T / 2 + 3) / (Math.max(Math.abs(dx), Math.abs(dy)) || 1);
+    return [{ x: a.cx + dx * k, y: a.cy + dy * k }, { x: b.cx - dx * k, y: b.cy - dy * k }];
+  }
+
+  /** From a node to a group port: a port on a node (a room's leader or app host) goes by chord to that node;
+   *  in a row group the line drops to the bus under the tiles, runs along it, then out at the port. */
+  function hop(id, nb, port, gid) {
+    if (!port || port.solo) return [];
+    if (port.node) {
+      if (port.node === id) return [];
+      const pn = L.nodes[port.node];
+      return pn ? [...chord(nb, pn), { x: port.x, y: port.y }] : [];
+    }
+    const inner = L.inner[gid] || {};
+    if (inner.type !== "bus") return [];
     const T = L.T;
-    const sx = port.sx ?? port.x;
-    const edgeX = sx < nb.cx ? nb.cx - T / 2 : nb.cx + T / 2;
-    return [{ x: edgeX, y: nb.cy }, { x: sx, y: nb.cy }, { x: sx, y: port.y }, { x: port.x, y: port.y }];
+    return [{ x: nb.cx, y: nb.cy + T / 2 }, { x: nb.cx, y: inner.y }, { x: port.x, y: inner.y }, { x: port.x, y: port.y }];
   }
 
   function internal(a, b, gid) {
-    const T = L.T;
-    const inner = L.inner[gid] || { type: "row" };
-    if (inner.type === "bracket") {
-      const bx = inner.bx;
-      const ea = bx < a.cx ? a.cx - T / 2 : a.cx + T / 2;
-      const eb = bx < b.cx ? b.cx - T / 2 : b.cx + T / 2;
-      return [{ x: ea, y: a.cy }, { x: bx, y: a.cy }, { x: bx, y: b.cy }, { x: eb, y: b.cy }];
+    const inner = L.inner[gid] || {};
+    if (inner.type === "bus") {
+      const T = L.T;
+      return [{ x: a.cx, y: a.cy + T / 2 }, { x: a.cx, y: inner.y }, { x: b.cx, y: inner.y }, { x: b.cx, y: b.cy + T / 2 }];
     }
-    const dir = Math.sign(b.cx - a.cx) || 1;
-    return [{ x: a.cx + (dir * T) / 2, y: a.cy }, { x: b.cx - (dir * T) / 2, y: b.cy }];
+    return chord(a, b);
   }
 
   function groupPath(ga, gb) {
@@ -835,11 +949,18 @@ export function createDiagram(host, opts = {}) {
     const chain = groupPath(a.group, b.group);
     if (!chain || !chain.length) return null;
     const pts = [];
-    pts.push(...hop(na, chain[0].pa));
+    pts.push(...hop(from, na, chain[0].pa, a.group));
     for (const c of chain) pts.push(...c.pts);
     const last = chain[chain.length - 1];
-    pts.push(...hop(nb, last.pb).reverse());
+    pts.push(...hop(to, nb, last.pb, b.group).reverse());
     return dedupe(pts);
+  }
+
+  /** The relay arc a hop crosses ("room:A|room:C"), or "". */
+  function relayKey(from, to) {
+    const ga = (nodes.get(from) || {}).group || "", gb = (nodes.get(to) || {}).group || "";
+    if (!ga.startsWith("room:") || !gb.startsWith("room:") || ga === gb) return "";
+    return [ga, gb].sort().join("|");
   }
 
   /* ---- flows */
@@ -868,7 +989,7 @@ export function createDiagram(host, opts = {}) {
     if (!L) return out;
     for (const n of nodes.values()) {
       const b = L.nodes[n.id];
-      if (b && !n.node.hidden) out.push({ x: b.x, y: b.y, w: b.w, h: L.T + 5 + L.f.nl + L.f.sl });
+      if (b && !n.node.hidden) out.push({ x: b.x, y: b.y, w: b.w, h: b.lab === "b" ? L.T + 5 + L.f.nl + L.f.sl : L.T });
     }
     for (const [gid, g] of groupEls) {
       const b = L.groups[gid];
@@ -1104,15 +1225,25 @@ export function createDiagram(host, opts = {}) {
     if (L) placeDock();
   }
 
-  /* ---- chunk tiles: one numbered tile per hop, queued, causal (a hop out of a machine waits for the chunk) */
+  /* ---- chunk tiles: one numbered tile per hop. A hop the server reports in progress (frame.transfers) follows
+   *      the real transfer; any other hop is queued and drawn after the fact, causally (a hop out of a machine
+   *      waits for the chunk). */
   const CHUNK_COLOR = { origin: "var(--cat-storage)", peer: "var(--cat-compute)", cross: "var(--cat-network)", upload: "var(--cat-people)" };
+  const LAND_MS = 420;    // a transfer tile's last stretch once its chunk is stored
+  const GONE_MS = 2500;   // a transfer that vanished with no stored chunk this long ago was dropped
+  const MIN_HOP_S = 0.9;  // the shortest a followed hop takes on screen
+  const STALE_S = 20;     // a hop this far past its estimated end with nothing stored is taken off the diagram
   const cq = [];          // queued jobs
   const cfly = [];        // tiles in flight
-  const inbound = new Map(); // "<node>:<idx>" → jobs not yet landed there
+  const live = new Map(); // transfer id → a tile following that transfer
+  const stale = new Set(); // transfer ids taken off as stale (not drawn again while the server lists them)
+  const inbound = new Map(); // "<node>:<idx>" → hops not yet landed there
+  let clock = { t: 0, at: 0 };  // the frame clock (seconds) at a performance.now()
   let craf = 0;
   let lastLaunch = 0;
   let landCb = null;
   let relayOn = false;
+  let hotKey = "";
 
   const inKey = (node, idx) => `${node}:${idx}`;
   function addInbound(job) {
@@ -1130,23 +1261,74 @@ export function createDiagram(host, opts = {}) {
     if (landCb) { try { landCb(job); } catch (err) { console.error(err); } }
   }
 
+  /** "32 KB", "3,1 MB". */
+  function sizeWord(b) {
+    if (!(b > 0)) return "0";
+    if (b < 1048576) return `${Math.round(b / 1024)} KB`;
+    return `${String(Math.round((b / 1048576) * 10) / 10).replace(".", ",")} MB`;
+  }
+
+  /** The tile, its trail (drawn as it moves) and optionally the dotted route it will take. */
+  function buildTile(job, pts, o = {}) {
+    const kind = CHUNK_COLOR[job.kind] ? job.kind : "peer";
+    const color = CHUNK_COLOR[kind];
+    const cross = kind === "cross";
+    const d = pathD(pts);
+    const guide = o.guide ? SVG("path", { class: "dg-cguide", d, style: `stroke: ${color}` }) : null;
+    if (guide) trailG.append(guide);
+    const trail = SVG("path", { class: `dg-ctrail${cross ? " is-cross" : ""}`, d, style: `stroke: ${color}` });
+    trailG.append(trail);
+    const len = trail.getTotalLength() || 1;
+    trail.style.strokeDasharray = `${len} ${len}`;
+    trail.style.strokeDashoffset = String(len);
+    const label = job.idx === null || job.idx === undefined ? "" : String(job.idx);
+    const w = (cross ? 8 : 6) + Math.max(2, label.length) * (cross ? 8 : 7);
+    const h = cross ? 22 : 18;
+    const tile = SVG("g", { class: `dg-ct${cross ? " is-cross" : ""}`, transform: `translate(${pts[0].x} ${pts[0].y})` },
+      SVG("rect", { x: -w / 2, y: -h / 2, width: w, height: h, rx: 4, style: `stroke: ${color}` }));
+    if (label) { const t = SVG("text", { style: `fill: ${color}` }); t.textContent = label; tile.append(t); }
+    // bytes so far ("31 KB/64 KB") on the hops between buildings only: inside a ring the machines' own rings tell it
+    const note = o.note && (kind === "cross" || kind === "origin") ? SVG("text", { class: "dg-ct-note", x: 0, y: -h / 2 - 4 }) : null;
+    if (note) tile.append(note);
+    tileSvg.append(tile);
+    return { trail, guide, tile, len, cross, note, rk: cross ? relayKey(job.src, job.dst) : "" };
+  }
+
   function flushChunks() {
     for (const f of cfly) { f.tile.remove(); f.trail.remove(); }
     for (const f of cfly) landChunk(f.job);
     cfly.length = 0;
     for (const j of cq.splice(0)) landChunk(j);
+    // tiles that follow a transfer come back with the next frame (their place is read from the clock)
+    for (const r of live.values()) { r.tile.remove(); r.trail.remove(); if (r.guide) r.guide.remove(); }
+    for (const r of live.values()) if (r.state === "land") landChunk(r.landJob);
+    live.clear();
     inbound.clear();
-    for (const p of relayG.children) p.classList.remove("is-hot");
+    setHot("");
     trailG.replaceChildren();
     tileSvg.replaceChildren();
     if (craf) cancelAnimationFrame(craf);
     craf = 0;
   }
 
+  function kick() {
+    if (!craf && (cq.length || cfly.length || live.size)) craf = requestAnimationFrame(chunkTick);
+  }
+
   function sendChunks(jobs, o = {}) {
     if (o.onLand) landCb = o.onLand;
     const instant = prefersReducedMotion() || document.hidden || !L;
     for (const job of jobs) {
+      // the tile of this hop is already on screen, following the transfer: it lands now
+      const r = job.id ? live.get(job.id) : null;
+      if (r && r.state !== "land") {
+        if (instant) { endLive(r); landChunk(job); continue; }
+        r.state = "land";
+        r.landJob = job;
+        r.l0 = performance.now();
+        r.from = r.shown;
+        continue;
+      }
       if (instant) { landChunk(job); continue; }
       job.qAt = performance.now();
       addInbound(job);
@@ -1161,34 +1343,130 @@ export function createDiagram(host, opts = {}) {
       }
       while (cq.length > 160) landChunk(cq.shift());
     }
-    if (!craf && cq.length) craf = requestAnimationFrame(chunkTick);
+    kick();
+  }
+
+  const finite = (x) => typeof x === "number" && Number.isFinite(x);
+
+  /** Follow the hops in progress: list [{ id, src, dst, idx, kind, t_start, t_end, bytes }] at frame time t. */
+  function syncTransfers(list, t, o = {}) {
+    if (o.onLand) landCb = o.onLand;
+    clock = { t: Number(t) || 0, at: performance.now() };
+    if (prefersReducedMotion() || document.hidden || !L) {
+      // nothing travels: the matrix fills when the chunk is stored
+      for (const r of [...live.values()]) { endLive(r); if (r.state === "land") landChunk(r.landJob); else dropInbound(r.job); }
+      return;
+    }
+    const seen = new Set();
+    for (const x of list || []) {
+      if (!x || !x.id) continue;
+      seen.add(x.id);
+      if (stale.has(x.id)) continue;
+      if (!live.has(x.id) && finite(x.t_end) && clock.t - x.t_end > STALE_S) { stale.add(x.id); continue; }
+      let r = live.get(x.id);
+      if (!r) {
+        const pts = route(x.src, x.dst);
+        if (!pts || pts.length < 2) continue;
+        r = Object.assign({ id: x.id, job: x, state: "run", shown: 0, gone: 0, t0: null, t1: null, bytes: 0 }, buildTile(x, pts, { guide: true, note: true }));
+        r.tile.classList.add("is-q");
+        addInbound(x);
+        live.set(x.id, r);
+      }
+      if (r.state !== "run") continue;
+      r.gone = 0;
+      const t0 = finite(x.t_start) ? x.t_start : r.t0 ?? clock.t;
+      const t1 = finite(x.t_end) ? x.t_end : r.t1 ?? t0 + MIN_HOP_S;
+      r.t0 = t0;
+      r.t1 = Math.max(t1, t0 + MIN_HOP_S);
+      r.slow = t1 - t0 >= 2;
+      if (Number(x.bytes) > 0) r.bytes = Number(x.bytes);
+    }
+    const now = performance.now();
+    for (const r of live.values()) if (r.state === "run" && !seen.has(r.id) && !r.gone) r.gone = now;
+    for (const id of stale) if (!seen.has(id)) stale.delete(id);
+    kick();
+  }
+
+  /** Take a followed tile off the diagram (its trail fades). */
+  function endLive(r, fade) {
+    live.delete(r.id);
+    if (r.guide) { r.guide.classList.add("is-out"); later(() => r.guide.remove(), 600); }
+    r.trail.classList.add("is-out");
+    later(() => r.trail.remove(), r.cross ? 1800 : 950);
+    if (fade) { r.tile.classList.add("is-out"); later(() => r.tile.remove(), 600); } else r.tile.remove();
+  }
+
+  function placeLive(r, s) {
+    r.shown = s;
+    const pt = r.trail.getPointAtLength(r.len * s);
+    r.tile.setAttribute("transform", `translate(${pt.x.toFixed(1)} ${pt.y.toFixed(1)})`);
+    r.trail.style.strokeDashoffset = String(r.len * (1 - s));
+  }
+
+  function setNote(r, text) {
+    if (!r.note || r.noteText === text) return;
+    r.noteText = text;
+    r.note.textContent = text;
+  }
+
+  function tickLive(now) {
+    const tNow = clock.t + (now - clock.at) / 1000;
+    const stacks = new Map();  // queued tiles at the same spot stack up
+    for (const r of [...live.values()]) {
+      if (r.state === "land") {
+        const k = Math.min(1, (now - r.l0) / LAND_MS);
+        placeLive(r, r.from + (1 - r.from) * (1 - Math.pow(1 - k, 3)));
+        setNote(r, "");
+        if (k >= 1) { endLive(r); landChunk(r.landJob); }
+        continue;
+      }
+      if (tNow - r.t1 > STALE_S) {
+        // far past its estimate and still not stored: the server lost track of it
+        stale.add(r.id);
+        endLive(r, true);
+        dropInbound(r.job);
+        continue;
+      }
+      if (r.gone && now - r.gone > GONE_MS) {
+        // the transfer went away and no chunk was stored: dropped or cancelled
+        endLive(r, true);
+        dropInbound(r.job);
+        continue;
+      }
+      if (tNow < r.t0) {
+        const p0 = r.trail.getPointAtLength(0);
+        const sk = `${Math.round(p0.x)}:${Math.round(p0.y)}`;
+        const i = stacks.get(sk) || 0;
+        stacks.set(sk, i + 1);
+        r.tile.classList.add("is-q");
+        r.tile.style.display = i < 4 ? "" : "none";
+        r.tile.setAttribute("transform", `translate(${(p0.x + i * 4).toFixed(1)} ${(p0.y - i * 4).toFixed(1)})`);
+        setNote(r, "");
+        continue;
+      }
+      r.tile.classList.remove("is-q");
+      r.tile.style.display = "";
+      const p = (tNow - r.t0) / Math.max(0.05, r.t1 - r.t0);
+      // past the estimate and still not stored: creep towards the end, never reach it
+      const s = p <= 0.92 ? p : 0.92 + 0.06 * (1 - 1 / (1 + 3 * (p - 0.92)));
+      placeLive(r, Math.max(r.shown, Math.max(0, s)));
+      setNote(r, r.slow && r.bytes ? `${sizeWord(r.bytes * Math.min(1, r.shown))}/${sizeWord(r.bytes)}` : "");
+    }
+  }
+
+  function setHot(k) {
+    if (k === hotKey) return;
+    hotKey = k;
+    const on = new Set(k ? k.split(",") : []);
+    for (const p of relayG.children) p.classList.toggle("is-hot", on.has(p.dataset.k));
   }
 
   function launchChunk(job, now) {
     const pts = route(job.src, job.dst);
     if (!pts || pts.length < 2) { landChunk(job); return; }
-    const kind = CHUNK_COLOR[job.kind] ? job.kind : "peer";
-    const color = CHUNK_COLOR[kind];
-    const cross = kind === "cross";
-    const trail = SVG("path", { class: `dg-ctrail${cross ? " is-cross" : ""}`, d: pathD(pts), style: `stroke: ${color}` });
-    trailG.append(trail);
-    const len = trail.getTotalLength() || 1;
-    trail.style.strokeDasharray = `${len} ${len}`;
-    trail.style.strokeDashoffset = String(len);
-    const label = job.idx === null || job.idx === undefined ? "" : String(job.idx);
-    const w = (cross ? 8 : 6) + Math.max(2, label.length) * (cross ? 8 : 7);
-    const h = cross ? 22 : 18;
-    const tile = SVG("g", { class: `dg-ct${cross ? " is-cross" : ""}`, transform: `translate(${pts[0].x} ${pts[0].y})` },
-      SVG("rect", { x: -w / 2, y: -h / 2, width: w, height: h, rx: 4, style: `stroke: ${color}` }));
-    if (label) { const t = SVG("text", { style: `fill: ${color}` }); t.textContent = label; tile.append(t); }
-    tileSvg.append(tile);
-    const D = cross ? Math.max(1400, Math.min(2200, 900 + len)) : kind === "peer" ? Math.max(900, Math.min(1300, 650 + len * 1.4)) : Math.max(950, Math.min(1700, 550 + len));
-    if (cross) {
-      for (const p of relayG.children) p.classList.add("is-hot");
-      clearTimeout(relayG._t);
-      relayG._t = later(() => { for (const p of relayG.children) p.classList.remove("is-hot"); }, D + 600);
-    }
-    cfly.push({ job, trail, tile, len, t0: now, D, cross });
+    const t = buildTile(job, pts);
+    const D = t.cross ? Math.max(1400, Math.min(2200, 900 + t.len)) : job.kind === "peer" || !CHUNK_COLOR[job.kind] ? Math.max(900, Math.min(1300, 650 + t.len * 1.4)) : Math.max(950, Math.min(1700, 550 + t.len));
+    cfly.push(Object.assign(t, { job, t0: now, D }));
   }
 
   function ready(job, now) {
@@ -1228,7 +1506,14 @@ export function createDiagram(host, opts = {}) {
         landChunk(f.job);
       }
     }
-    if (cq.length || cfly.length) craf = requestAnimationFrame(chunkTick);
+    tickLive(now);
+    // the relay arcs a chunk is crossing right now glow
+    const hot = new Set();
+    for (const f of cfly) if (f.rk) hot.add(f.rk);
+    const tNow = clock.t + (now - clock.at) / 1000;
+    for (const r of live.values()) if (r.rk && (r.state === "land" || tNow >= r.t0)) hot.add(r.rk);
+    setHot([...hot].sort().join(","));
+    kick();
   }
 
   function setRelay(on) {
@@ -1243,10 +1528,11 @@ export function createDiagram(host, opts = {}) {
     paint,
     play,
     sendChunks,
+    syncTransfers,
     setRelay,
     dock,
     wouldDock,
-    get chunksBusy() { return cq.length + cfly.length; },
+    get chunksBusy() { return cq.length + cfly.length + live.size; },
     setSelected,
     clearFlows,
     has: (id) => nodes.has(id),
@@ -1259,7 +1545,7 @@ export function createDiagram(host, opts = {}) {
 
 /* ----------------------------------------------------------------- legend */
 
-/** The small key under the diagram: version dots, the moving chunk tiles by where they come from, flow colours. */
+/** The small key under the diagram: version dots, the moving chunk tiles by the hop they make, flow colours. */
 export function legend(currentVersion, versionColor, opts = {}) {
   const item = (mark, text) => el("span", { class: "dg-lg" }, mark, text);
   const sep = () => el("span", { class: "dg-lg-sep", "aria-hidden": "true" });
@@ -1270,9 +1556,10 @@ export function legend(currentVersion, versionColor, opts = {}) {
     item(el("span", { style: { color: "var(--text)", display: "inline-flex" } }, glyph("crown", 14)), "Trưởng"),
     sep(),
     item(chip("var(--cat-people)"), "Khối tải lên"),
-    item(chip("var(--cat-storage)"), "Từ kho gốc"),
+    item(chip("var(--cat-storage)"), "Kho gốc → trưởng phòng"),
+    item(chip("var(--cat-network)"), "Trưởng phòng → trưởng phòng"),
     item(chip("var(--cat-compute)"), "Trong phòng"),
-    item(chip("var(--cat-network)"), "Giữa hai phòng"),
+    item(el("i", { class: "dg-lg-chip is-q", style: { "--c": "var(--text-3)" } }), "Đang chờ gửi"),
     sep(),
     item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-req)" } }), "Câu hỏi"),
     item(el("i", { class: "dg-lg-line is-ctl", style: { "--c": "var(--dg-ctl)" } }), "Raft, điều khiển"),

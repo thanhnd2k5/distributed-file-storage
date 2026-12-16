@@ -215,7 +215,7 @@ Không có lệnh "quay lui". Quay lui là **phát một bản mới** có cùng
 | Trường | Ý nghĩa |
 | --- | --- |
 | `delay_s` | Chờ thêm bao nhiêu giây trước mỗi câu trả lời. **Mỗi lần gọi đều đặt lại giá trị này**; muốn giữ độ trễ cũ thì phải gửi lại |
-| `rate_bps` | Giới hạn tải lên (token bucket). `0` là giữ nguyên, `-1` là bỏ giới hạn. Message nhỏ hơn 16 KiB không bị giới hạn |
+| `rate_bps` | Giới hạn tải lên (token bucket). `0` là giữ nguyên, `-1` là bỏ giới hạn. Chỉ giới hạn khối dữ liệu (`Peer/GetChunk`, `Origin/GetChunk` khi trả lời, `Peer/Push`, `Origin/PutChunk` khi gửi; từ v2.8, `net.base.DATA_METHODS`) từ 16 KiB trở lên; tin điều khiển (Raft, bản tóm tắt trạng thái, nhịp) không bao giờ xếp hàng sau khối |
 | `corrupt_next` | Lật một byte trong khối kế tiếp node gửi đi qua `GetChunk` |
 | `judge_blocked` | Chỉ validator: `1` là chặn mạng tới giám khảo, `-1` là bỏ chặn. Chỉ có tác dụng với giám khảo cần mạng; bộ luật offline không bị ảnh hưởng |
 | `judge` | Chỉ validator: đổi giám khảo ngay khi đang chạy (`rules`, `claude`, `sim`). Rỗng là giữ nguyên; tên lạ trả `ok=false` và giữ giám khảo cũ |
@@ -498,13 +498,13 @@ Thời gian (`fleetcast/config.py`, `Timing`), tính bằng giây:
 | `chunk_timeout` | 15 | 8 | hạn chờ tối đa một lần gọi lấy khối |
 | `chunk_deadline` | 5,0 | 1,0 | sàn của hạn chờ mỗi khối; hạn thật là max(sàn, 4 × trung vị thời gian các lần tải gần đây) |
 | `sync_interval` | 1,0 | 0,25 | anti-entropy dự phòng (×4), gửi lại quyết định, nhịp dọn rác |
-| `prepare_window` | 20 | 6 | một máy không trả lời hoặc không tải thêm khối nào chừng này thì bị coi là đứng yên |
-| `prepare_cap` | 180 | 40 | trần thời gian của cả pha 1, kể cả khi mọi máy còn tiến triển |
+| `prepare_window` | 20 | 6 | một máy không trả lời hoặc không tải thêm khối nào chừng này thì bị coi là đứng yên; cộng thêm 8 × thời gian một khối trên đường gửi của node kho đang điều phối khi đường đó bị giới hạn (nút "chạy chậm") |
+| `prepare_cap` | 180 | 40 | trần thời gian của cả pha 1, kể cả khi mọi máy còn tiến triển; cộng thêm `3 × max_parallel` × thời gian một khối như trên |
 | `decision_wait` | 3,0 | 0,6 | máy đã vote yes chờ bao lâu thì hỏi lại Raft |
 | `gateway_poll` | 0,25 | 0,05 | chu kỳ cổng đọc Raft có xác nhận và đọc trạng thái máy |
 | `judge_timeout` | 30 | 2 | hạn chờ cả lượt chấm, và hạn chờ mỗi câu hỏi chấm (ít nhất `4 × rpc_timeout`); không có kết luận thì validator thử lại sau `judge_timeout / 2` |
 | `leaderless_fallback` | 4,0 | 1,5 | không liên lạc được trưởng nhóm lâu như vậy thì máy được tự lấy từ kho gốc |
-| `relay_fallback` | 4,0 | 1,0 | chỉ khi bật `relay`: trưởng nhóm chờ trưởng nhóm phòng nhà báo có khối lâu như vậy (tính lại từ mỗi lần người đó báo khối mới) rồi tự lấy khối từ kho gốc |
+| `relay_fallback` | 4,0 | 1,0 | chỉ khi bật `relay`: trưởng nhóm chờ trưởng nhóm phòng nhà báo có khối lâu như vậy (tính lại từ mỗi lần người đó báo khối mới) rồi tự lấy khối từ kho gốc; khi có giới hạn băng thông, ít nhất 2 × thời gian một khối trên đường gửi (mục 7) |
 | `tpc_retry_backoff` | 2,0 | 0,5 | chờ sau khi huỷ hàng rào |
 | `have_flush` | 0,05 | 0,02 | gom tin "có khối" |
 | `assign_grace` | 3,0 | 0,6 | leader Raft mới chờ nhịp `Beat` bao lâu trước khi loại ai khỏi danh sách |
@@ -627,7 +627,7 @@ Cờ không có tác dụng khi `flat` hoặc `direct` bật, hoặc khi chỉ c
     kho;
   - một lần lấy từ trưởng nhóm phòng khác quá hạn, lỗi mạng, sai hash hoặc bị từ chối (`failed`):
     xử lý như nguồn thường (hạ điểm nguồn, ghi `failed_until`), rồi lấy khối đó từ kho gốc. Hạn của
-    một lần lấy từ phòng khác là `chunk_timeout`, như khi lấy từ kho gốc, không phải hạn thích nghi
+    một lần lấy từ phòng khác là `chunk_timeout` (kéo dài theo giới hạn băng thông, xem dưới), như khi lấy từ kho gốc, không phải hạn thích nghi
     trong phòng: trưởng nhóm phòng nhà xếp hàng yêu cầu của cả phòng nó lẫn của các trưởng nhóm
     khác, nên trả lời chậm là bình thường. Yêu cầu chờ quá hạn thích nghi, hoặc lỗi mạng
     (`relay_fetch_failed`), làm trưởng nhóm hỏi `ListHave` để biết người kia chỉ chậm hay đã mất
@@ -638,6 +638,24 @@ Cờ không có tác dụng khi `flat` hoặc `direct` bật, hoặc khi chỉ c
   khác ghi `relay_fetch` (`docs/log.md`). Không đổi gì ở Raft, hàng rào, cổng, bộ duyệt hay cờ
   thu hồi, và không có bất biến mới: relay chỉ đổi đường đi của byte, I1–I8 giữ nguyên. Test:
   `tests/test_relay.py`.
+- **Khi có giới hạn băng thông (nút "chạy chậm", `rate_bps` trên mọi máy và node kho).** Gọi
+  `T = chunk_size / rate` là thời gian một khối trên một đường gửi. Đường gửi của mỗi node là một
+  hàng FIFO (`net/rate.py`); một lần gửi bị huỷ khi còn chờ thì rời hàng, không chiếm đường. Các hạn
+  kéo dài theo `T` để một đội cố ý chạy chậm không bị coi là hỏng:
+  - lấy từ trưởng nhóm phòng khác và từ kho gốc: `max(chunk_timeout, G × max_parallel × T)`
+    (trưởng nhóm phòng nhà xếp hàng cả push, yêu cầu trong phòng và của G − 1 trưởng nhóm khác);
+    còn sống hay không vẫn hỏi riêng bằng `ListHave`;
+  - chờ trưởng nhóm phòng nhà báo khối mới: `max(relay_fallback, 2 × T)`;
+  - `NOT_FOUND` từ trưởng nhóm phòng nhà (khối nó báo từ trước khi dọn rác) không phải là `failed`:
+    bỏ khối khỏi danh sách đã báo và chờ `Have` tiếp theo;
+  - trưởng nhóm lấy các khối có phòng nhà là phòng mình từ kho trước các khối khác (các trưởng nhóm
+    khác đang chờ chúng);
+  - máy thường (khi bật `relay`) lấy khối từ một máy khác trong phòng nếu có, không lấy từ trưởng
+    nhóm; khối chỉ trưởng nhóm có thì để cho lần `Push` của trưởng nhóm tới một máy trong phòng
+    trong `4 × T` rồi mới xin trưởng nhóm (không giới hạn thì `T = 0`: không chờ). Một `Push` tới
+    máy đang tự lấy khối đó vẫn được lưu và huỷ yêu cầu kia.
+  Đo trong sim (64 KiB, `T` = 4 s): mỗi khối mới rời kho 1 lần, đi 2 chặng giữa các trưởng nhóm,
+  không `relay_fallback`; bản cũ ở cùng tốc độ kẹt (các yêu cầu bị huỷ vẫn giữ đường gửi).
 - **Giới hạn.** Trưởng nhóm là đường duy nhất vào phòng và còn phải gửi phần khối của phòng mình
   cho G − 1 trưởng nhóm khác, nên đường gửi của trưởng nhóm thành chỗ nghẽn (cận dưới ở E2). Trong
   lúc chưa có trưởng nhóm mới, máy thường vẫn tự lấy từ kho sau `leaderless_fallback` như cũ (A8).
@@ -998,7 +1016,7 @@ hơn, nên gói được tự chọn.
 | --- | --- | --- |
 | `POST /api/upload/package` | multipart: `file` (.zip), tuỳ chọn `notes`, `approve` (`1`: người vận hành duyệt luôn, bỏ qua giám khảo; dùng cho `demo_live.py reset --pro`). Cũng nhận thân là byte .zip thô (`Content-Type: application/zip`, `notes`/`approve` ở query) | `{ok: true, version, previous, notes, changes, files: [{path, bytes, source: "zip"\|"current", chunks: [{index, hash, bytes, reused}]}], chunk_size, total_bytes, new_chunks, reused_chunks, new_bytes, sent_chunks, raft_index, judge, approved, at}`. Lỗi: `{ok: false, error: {code, message}}` (tiếng Việt), 400 / 409 / 413 |
 | `GET /api/release/current` | | `{version, chunk_size, kind, files: [{path, bytes, sha256, chunks}], text: {đường dẫn: nội dung}}`: file nhỏ (`prompt.txt`, `prices.json`, `cases.json`, `layers.json`) của bản hiện hành, đọc lại qua kho gốc. `scripts/make_demo_package.py` dựng gói kế tiếp trên đó |
-| `POST /api/action/pace` | `{limit_bps: số \| null}` | Giới hạn băng thông tải lên của **cả 12 máy** (`SetFault.rate_bps`; `null` bỏ giới hạn, sim về tốc độ gốc). `{ok, action, pace: {limit_bps}, unreachable: [id]}`. 400 khi ngoài 16 KB/s – 10 GB/s. Live: máy khởi động lại được đặt lại giới hạn |
+| `POST /api/action/pace` | `{limit_bps: số \| null}` | Giới hạn băng thông tải lên của **cả 12 máy và 3 node kho gốc** (`SetFault.rate_bps`; `null` bỏ giới hạn, sim về tốc độ gốc). `{ok, action, pace: {limit_bps}, unreachable: [id]}`. 400 khi ngoài 1 KB/s – 10 GB/s. Live: máy khởi động lại được đặt lại giới hạn (node kho khởi động lại thì chưa) |
 | `POST /api/action/hold` | `{on: bool}` | "Dừng sau giám khảo" (validator, `SetFault.hold`). `{ok, action, hold: {on}}` |
 | `POST /api/action/continue` | `{}` | Gửi phán quyết đang chờ tới leader Raft. `{ok, action, released: {version, verdict, passed, total}}`; 409 khi không có gì chờ |
 
@@ -1028,9 +1046,10 @@ hơn, nên gói được tự chọn.
 | --- | --- |
 | `upload` | `null \| {version, stage, done, total}`: gói .zip đi vào kho gốc. `stage`: `received` (zip hợp lệ; `total` = số thành viên), `chunked` (đã cắt khối; `total` = số khối mới), `to_origin` (`done/total` khối đã nằm trên W = 2 node kho), `written` (manifest đã ghi qua Raft). Giữ 120 s sau `written`; lỗi thì về `null`. **Trước v2.6 `upload` là vùng chờ của tab tải từng file; nay vùng chờ đó ở `upload_staging: {staged, kind, last}`** |
 | `release_chunks` | `null \| {version, files: [{path, bytes, first, count}], chunks: [{index, hash, bytes, file, reused}], have: {máy: [index]}, origin_have: [index]}` của bản mới nhất chưa xong (gói đang tải lên, hoặc đang `uploaded/trial/approved/committing`), hoặc bản vừa xong (`current`/`dead`) trong 120 s. `have` dựng từ `chunk_stored` cộng các khối của bản máy đang chạy (`active`). `origin_have`: khối có ở kho gốc (đã tải lên hoặc `reused`). `first/count`: các chỉ số mà file đó đem vào (một khối trùng ở file trước thuộc về file trước) |
-| `flows[]` | Thêm `hash`, `chunk` (chỉ số trong manifest của bản `version`, tức bản đầu tiên có khối đó; `null` khi chưa biết), `file` |
+| `flows[]` | Thêm `hash`, `chunk` (chỉ số trong manifest của bản `version`, tức bản đầu tiên có khối đó; `null` khi chưa biết), `file`, `id` (`"<máy nhận>\|<hash>"`), `ms` (thời gian lấy đo ở máy nhận, không có với push), `t_req` (lúc yêu cầu, nếu đã thấy `chunk_fetch`/`chunk_push`), `from` (trưởng nhóm đã đẩy, với `src="@push"`) |
+| `transfers[]` | Các chặng đang chạy, từ `chunk_fetch`/`chunk_push` tới `chunk_stored` hoặc `*_dropped`: `{id, src ("@origin" hoặc id node; với push là trưởng nhóm), dst, kind: origin\|relay\|push\|peer, hash, chunk, version, file, bytes, t_req, t_start, t_end}`. Thời gian theo đồng hồ của khung (`t`). `t_start`/`t_end` là ước lượng: đường gửi của mỗi node là một hàng FIFO ở tốc độ của nó (giới hạn "chạy chậm" hoặc tốc độ của spec); khối dưới 16 KiB không qua giới hạn |
 | `validation` | `null \| {version, judge, total, items: [{n, question, answer, expected, hard: {ok, reason}\|null, judge: {ok, reason}\|null, state: "asking"\|"answered"\|"judged", host}], verdict: null\|{verdict, passed, total, reason}}` của bản gần nhất ở phòng thử, dựng từ `eval_asked`, `eval_answered`, `eval_judged`, `judge_verdict`. `judge` là loại giám khảo (`claude`, `rules`, `sim`). Giám khảo chấm mọi câu trong một lượt gọi, nên các mục sang `judged` cùng lúc; câu trượt kiểm cứng không tới giám khảo (`judge: null`, `state: "judged"` khi có kết luận) |
-| `pace` | `{limit_bps: số \| null}` |
+| `pace` | `{limit_bps: số \| null, level: off\|slow\|slower\|custom, levels: [{key, label, limit_bps, hop_s}], chunk_bytes}`. Mức "Chậm" = `chunk_size / 4` (một khối ~4 s mỗi chặng), "Rất chậm" = `chunk_size / 16` (~16 s): 2 MiB/s và 512 KiB/s ở live (khối 8 MiB), 16 KiB/s và 4 KiB/s ở sim (khối 64 KiB) |
 | `hold` | `{on, waiting: null \| {version, verdict, passed, total}}` (lấy từ `Validator/Status`) |
 
 ## Trích dẫn
@@ -1054,6 +1073,14 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.8**, relay khi chạy chậm (không đổi dây gRPC, không đổi lệnh Raft): đường gửi FIFO không giữ
+chỗ cho lần gửi đã huỷ và chỉ giới hạn khối dữ liệu (tin điều khiển lớn như bản tóm tắt trạng
+thái không còn xếp hàng sau khối); hạn lấy khối từ trưởng nhóm phòng khác và từ kho, thời gian chờ
+`relay_fallback`, `prepare_window` và `prepare_cap` kéo dài theo giới hạn băng thông (mục 7, bảng
+thời gian); máy thường để dành đường gửi của trưởng nhóm khi bật `relay`; `Push` tới máy đang tự lấy
+khối vẫn được lưu; nút "chạy chậm" giới hạn cả node kho, có hai mức; sự kiện quan sát `chunk_fetch`,
+`chunk_fetch_dropped`, `chunk_push`, `chunk_push_dropped`; trường khung `transfers`, `pace.levels`.
 
 **v2.7**, đặt khối theo node nhà (mục 2): upload, mọi chỗ đọc khối từ kho và chép bù dùng chung
 `origin_order` (danh sách node kho xoay theo `int(hash[:8], 16) % 3`; hai node đầu là node nhà).

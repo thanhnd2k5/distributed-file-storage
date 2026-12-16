@@ -107,6 +107,29 @@ def test_slow_machine_is_quarantined_and_the_fleet_moves_on(run):
     run(scenario(), timeout=90)
 
 
+def test_fleet_recovers_when_most_machines_were_quarantined(run):
+    """Quarantine is lifted by a later commit, and a commit needs 2/3 of the fleet: when most
+    machines were quarantined at once (a release far slower than the barrier), the leader lifts
+    the quarantine of the machines that still beat instead of waiting forever."""
+
+    async def scenario():
+        spec = small_spec(timing_overrides={"tpc_retry_backoff": 0.1})
+        cluster = await SimCluster(spec).start()
+        await release_v1(cluster)
+        stuck = [p for p in cluster.peers if not p.endswith("4")]
+        for origin in cluster.origins.values():  # as if two slow barriers had blamed them all
+            for node in stuck:
+                origin.state.quarantined[node] = origin.state.applied_index
+        await cluster.publish(cluster.demo_package(2, WEIGHTS), approve=True)
+        await cluster.wait_active(2, timeout=40)
+        assert cluster.state().current == 2
+        assert not cluster.state().quarantined
+        lifted = [e for e in cluster.events() if e.get("ev") == "quarantine_lifted"]
+        assert any(e.get("reason") == "quorum" for e in lifted)
+
+    run(scenario(), timeout=90)
+
+
 def test_zero_mixed_replies_while_switching_and_raft_leader_dies_mid_2pc(run):
     async def scenario():
         cluster = await SimCluster(small_spec()).start()

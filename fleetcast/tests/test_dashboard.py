@@ -45,7 +45,10 @@ def test_sim_page_state_ws_scene_1_and_controls(monkeypatch):
         assert {p["group"] for p in frame["peers"]} == {"A", "B", "C"}
         assert set(frame["scenes"]) == {str(n) for n in range(1, 10)}
         assert frame["upload_staging"] == {"staged": [], "kind": None, "last": None}
-        assert frame["upload"] is None and frame["pace"] == {"limit_bps": None}
+        assert frame["upload"] is None and frame["pace"]["limit_bps"] is None
+        assert frame["pace"]["level"] == "off" and frame["transfers"] == []
+        assert [(x["key"], x["limit_bps"], x["hop_s"]) for x in frame["pace"]["levels"]] == \
+            [("off", None, 0), ("slow", 16384, 4), ("slower", 4096, 16)]  # 64 KiB sim chunks
         assert frame["hold"] == {"on": False, "waiting": None} and frame["validation"] is None
         assert frame["release_chunks"] is None
         assert frame["bug_default"] in frame["bug_names"]

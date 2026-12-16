@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -48,8 +49,13 @@ def current_release(url: str) -> dict:
 
 
 def retrain(layers: list[list], count: int) -> tuple[list[list], list[int]]:
-    """``count`` layers get the next revision (which ones: spread by that revision)."""
-    revision = max(int(r) for r, _ in layers) + 1
+    """``count`` layers get a new revision (which ones: spread by that revision).
+
+    The revision is also the clock (seconds), not just "the highest one + 1": a fleet that was
+    reset or that published other packages in between may still hold a layer at "+1" from an
+    older release, and then the "new" chunks are already on every machine and nothing moves.
+    """
+    revision = max(max(int(r) for r, _ in layers) + 1, int(time.time()))
     picked = sorted({(revision * 3 + i) % LAYERS for i in range(count)})
     out = [list(layer) for layer in layers]
     for i in picked:

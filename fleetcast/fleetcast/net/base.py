@@ -36,6 +36,10 @@ def _method_table() -> dict[str, tuple[type[Message], type[Message]]]:
 
 
 METHODS = _method_table()
+# Chunk payloads: the only messages a node's upload cap (net/rate.py) queues. Control messages
+# (Raft, state summaries, beats, votes) never wait behind chunks, however large: on a link paced
+# to a few KiB/s for a demo, a 20 KiB state summary must not stall the Raft leader.
+DATA_METHODS = frozenset({"Peer/GetChunk", "Peer/Push", "Origin/GetChunk", "Origin/PutChunk"})
 
 
 class NetError(Exception):

@@ -21,7 +21,7 @@ from collections import defaultdict
 
 from google.protobuf.message import Message
 
-from fleetcast.net.base import METHODS, Handler, NetError, Network, RemoteError
+from fleetcast.net.base import DATA_METHODS, METHODS, Handler, NetError, Network, RemoteError
 from fleetcast.net.rate import RateLimiter
 from fleetcast.util import raise_if_cancelled
 
@@ -74,9 +74,10 @@ class SimNetwork(Network):
     def site(self, node_id: str) -> str:
         return self.site_of.get(node_id, "dc")
 
-    async def _send(self, sender: str, receiver: str, size: int) -> None:
-        """One payload from ``sender`` to ``receiver``: node link, then the site link."""
-        if size >= BIG:
+    async def _send(self, sender: str, receiver: str, size: int, data: bool = True) -> None:
+        """One payload from ``sender`` to ``receiver``: node link (chunk payloads only,
+        ``DATA_METHODS``), then the site link."""
+        if size >= BIG and data:
             await self.limiter(sender).send(size)
         self.bytes_out[sender] += size
         if not self.site_of:
@@ -153,7 +154,7 @@ class SimNetwork(Network):
         handler = node_handlers.get(method)
         if handler is None:
             raise RemoteError("UNIMPLEMENTED", f"{dst} does not serve {method}")
-        await self._send(src, dst, request.ByteSize())
+        await self._send(src, dst, request.ByteSize(), method in DATA_METHODS)
 
         task = asyncio.ensure_future(handler(request))
         bucket = self.inflight[dst]
@@ -173,7 +174,8 @@ class SimNetwork(Network):
             if data:
                 data[len(data) // 2] ^= 0xFF
             response = type(response)(hash=response.hash, data=bytes(data))
-        await self._send(dst, src, response.ByteSize())
+        # the pace is between fleet nodes; the operator (caller id "_…") reads at full speed
+        await self._send(dst, src, response.ByteSize(), method in DATA_METHODS and not src.startswith("_"))
         await asyncio.sleep(self._hop(dst))
         if dst not in self.handlers:
             raise NetError(f"{dst} died before replying")

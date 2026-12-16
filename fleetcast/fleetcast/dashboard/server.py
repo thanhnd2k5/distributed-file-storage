@@ -85,6 +85,7 @@ CHECK_INTERVAL = 2.0
 # Scene pace: factor on the machines' simulated upload rate while a scene runs ("slow": 4x
 # slower, so an audience can follow chunks spreading through the rooms). See SimBackend.set_pace.
 PACES = {"normal": 1.0, "slow": 0.25}
+PACE_MIN = 1024  # B/s: the presenter's "pace" cap (POST /api/action/pace); 4 KiB/s = 16 s per sim chunk
 # Raft commands after which older end-of-run snapshots are stale (current or revocations change).
 VERSION_CHANGES = {"tpc_decide", "verdict", "revoke"}
 VALIDATION_EVENTS = {"eval_asked", "eval_answered", "eval_judged", "judge_start", "judge_verdict"}
@@ -92,6 +93,7 @@ NOISY = {
     "chunk_stored", "chunk_served", "peer_state", "serve", "user_reply", "shadow_reply",
     "have_flush", "heartbeat", "raft_append", "pair_collected", "tpc_vote", "tpc_broadcast",
     "gateway_view", "tpc_done", "raft_committed", "tpc_round", "chunk_repair_copy",
+    "chunk_fetch", "chunk_push", "chunk_fetch_dropped", "chunk_push_dropped",
 }
 SIM_JUDGES = ("rules", "sim")
 LIVE_JUDGES = ("rules", "claude")
@@ -663,8 +665,9 @@ class Backend:
                     limit = int(limit)
                 except (TypeError, ValueError):
                     raise HTTPException(400, "limit_bps phải là số byte/giây hoặc null") from None
-                if not 16 * 1024 <= limit <= 10 * 1024 * MIB:
-                    raise HTTPException(400, "limit_bps phải từ 16384 (16 KB/s) tới 10 GB/s, hoặc null")
+                if not PACE_MIN <= limit <= 10 * 1024 * MIB:
+                    raise HTTPException(400, f"limit_bps phải từ {PACE_MIN} ({PACE_MIN // 1024} KB/s) "
+                                             "tới 10 GB/s, hoặc null")
             self.pace_limit = limit
             unreachable = await self._apply_pace()
             self.trace_note(f"Giới hạn băng thông mỗi máy: {limit / MIB:g} MB/s" if limit else
@@ -894,6 +897,10 @@ class Backend:
         # client that remembers the last seq it drew never replays or skips a transfer.
         self.flows: deque[dict[str, Any]] = deque(maxlen=400)
         self.flow_seq = getattr(self, "flow_seq", 0)
+        # Hops in progress (chunk_fetch / chunk_push until chunk_stored or *_dropped), keyed
+        # "<receiver>|<hash>", for an animation that follows the transfer (frame["transfers"]).
+        self.transfers: dict[str, dict[str, Any]] = {}
+        self.link_free: dict[str, float] = {}  # sender -> when its last big hop landed
         self.raft_seen: set[int] = set()
         self.manifests: dict[int, dict[str, Any]] = {}
         self.chunk_version: dict[str, int] = {}  # chunk -> the version that introduced it
@@ -927,13 +934,117 @@ class Backend:
         """Chunk bytes between two rooms' sites; None where it cannot be measured."""
         return None
 
+    def event_time(self, event: dict[str, Any]) -> float:
+        """An event's wall-clock ``ts`` (ms) on the frame clock (``self.now()``); live logs reach
+        the dashboard a little late, and that delay must not shift the animation."""
+        now = self.now()
+        try:
+            age = time.time() - float(event.get("ts") or 0) / 1000.0
+        except (TypeError, ValueError):
+            return now
+        return round(now - age, 3) if 0 <= age < 600 else now
+
+    def on_transfer(self, ev: str, node: str, event: dict[str, Any]) -> None:
+        """chunk_fetch / chunk_push start a hop; *_dropped ends one without a chunk."""
+        digest = str(event.get("hash") or "")
+        if ev == "chunk_fetch":
+            src, dst = str(event.get("source") or ""), node
+        elif ev == "chunk_push":
+            src, dst = node, str(event.get("to") or "")
+        else:
+            key = f"{event.get('to') or node}|{digest}"
+            hop = self.transfers.get(key)
+            sender = node if ev == "chunk_push_dropped" else str(event.get("source") or "")
+            if hop is not None and hop["src"] == sender:
+                self.transfers.pop(key, None)
+            return
+        if len(self.transfers) > 400:
+            oldest = sorted(self.transfers.values(), key=lambda h: h["t_req"])[:100]
+            for hop in oldest:
+                self.transfers.pop(hop["id"], None)
+        spec = self.current_spec()
+        src_room, dst_room = spec.group_of(src), spec.group_of(dst)
+        kind = ("origin" if src == ORIGIN else "push" if ev == "chunk_push" else
+                "relay" if src_room and dst_room and src_room != dst_room else "peer")
+        version, index, path = self.chunk_place(digest)
+        key = f"{dst}|{digest}"
+        self.transfers[key] = {"id": key, "src": src, "dst": dst, "kind": kind, "hash": digest,
+                               "chunk": index, "version": version, "file": path,
+                               "bytes": int(event.get("bytes") or spec.chunk_size),
+                               "t_req": self.event_time(event)}
+
+    def link_rate(self, node: str) -> float:
+        """Upload cap of a node as the dashboard set it (0 = none): pace, else the spec's rate."""
+        spec = self.current_spec()
+        if node == ORIGIN or node in self._origin_id_set():
+            if self.pace_limit:
+                return float(self.pace_limit)
+            return float(getattr(self, "origin_rate", 0.0) or spec.origin_rate or 0.0)
+        if not spec.group_of(node):
+            return 0.0
+        if self.pace_limit:
+            return float(self.pace_limit)
+        return float(getattr(self, "peer_rate", 0.0) or spec.peer_rate or 0.0)
+
+    def transfer_frame(self) -> list[dict[str, Any]]:
+        """``frame["transfers"]``: hops in progress with the time their bytes are expected to
+        start and finish moving (``t_start``/``t_end``, frame clock). Each sender's upload is one
+        FIFO link at its rate (net/rate.py), so a hop waits for the hops queued before it on the
+        same sender; the origin's three nodes are not queued against each other. Messages under
+        16 KiB skip the limiter. An estimate: a hop that takes longer waits at its end until
+        chunk_stored."""
+        now = self.now()
+        for key in [k for k, h in self.transfers.items() if now - h["t_req"] > 900]:
+            self.transfers.pop(key, None)  # never ended (a restarted machine, a lost log line)
+        out = []
+        by_sender: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for hop in self.transfers.values():
+            by_sender[hop["src"]].append(hop)
+        origin_links = max(1, len(self._origin_id_set()))
+        for sender, hops in by_sender.items():
+            rate = self.link_rate(sender)
+            # one FIFO link per sender; "@origin" is the origin nodes' links side by side (which
+            # node serves a chunk is not in the event), each hop on the one free first
+            free = [self.link_free.get(sender, float("-inf"))] * (origin_links if sender == ORIGIN else 1)
+            for hop in sorted(hops, key=lambda h: h["t_req"]):
+                start, size = hop["t_req"], hop["bytes"]
+                if rate > 0 and size >= 16 * 1024:
+                    lane = min(range(len(free)), key=free.__getitem__)
+                    start = max(start, free[lane])
+                    end = start + size / rate
+                    free[lane] = end
+                else:
+                    end = start
+                if now > end + 20 and hop["dst"] in self.chunk_holders.get(hop["hash"], ()):
+                    # long overdue and the receiver holds the chunk: it had it already (a
+                    # duplicate is not logged again)
+                    self.transfers.pop(hop["id"], None)
+                    continue
+                out.append({**hop, "t_start": round(start, 3), "t_end": round(end, 3)})
+        out.sort(key=lambda h: h["t_req"])
+        return out[-200:]
+
+    def pace_frame(self) -> dict[str, Any]:
+        """``frame["pace"]``: the cap and the presenter's levels: "Chậm" ~4 s and "Rất chậm" ~16 s
+        for one full chunk on one hop, whatever the chunk size (8 MiB live, 64 KiB sim)."""
+        chunk = self.current_spec().chunk_size
+        levels = [{"key": "off", "label": "Tắt", "limit_bps": None, "hop_s": 0}]
+        for key, label, hop in (("slow", "Chậm", 4), ("slower", "Rất chậm", 16)):
+            levels.append({"key": key, "label": label, "limit_bps": max(PACE_MIN, chunk // hop),
+                           "hop_s": hop})
+        level = "off" if not self.pace_limit else next(
+            (x["key"] for x in levels if x["limit_bps"] == self.pace_limit), "custom")
+        return {"limit_bps": self.pace_limit, "level": level, "levels": levels, "chunk_bytes": chunk}
+
     def on_event(self, event: dict[str, Any]) -> None:
         ev = event.get("ev")
         node = event.get("node", "?")
         self.last_log[node] = event.get("ts", 0)
         self.comp_records.on_event(event, self._origin_id_set)
         self.trace.on_event(event)  # no-op unless a scene is running
-        if ev == "chunk_stored" and event.get("ok", True):
+        if ev in ("chunk_fetch", "chunk_push", "chunk_fetch_dropped", "chunk_push_dropped"):
+            self.on_transfer(ev, node, event)
+        elif ev == "chunk_stored" and event.get("ok", True):
             size = int(event.get("bytes", 0))
             source = event.get("source")
             digest = str(event.get("hash", ""))
@@ -950,9 +1061,21 @@ class Backend:
             kind = {ORIGIN: "origin", "publisher": "upload", PUSH: "push"}.get(source, "peer")
             self.flow_seq += 1
             version, index, path = self.chunk_place(digest)
-            self.flows.append({"seq": self.flow_seq, "t": self.now(), "src": source, "dst": node,
-                               "bytes": size, "kind": kind, "version": version,
-                               "hash": digest, "chunk": index, "file": path})
+            key = f"{node}|{digest}"
+            hop = self.transfers.pop(key, None)
+            flow = {"seq": self.flow_seq, "t": self.now(), "src": source, "dst": node,
+                    "bytes": size, "kind": kind, "version": version,
+                    "hash": digest, "chunk": index, "file": path, "id": key}
+            if hop is not None:
+                flow["t_req"] = hop["t_req"]
+                if size >= 16 * 1024:
+                    landed = self.event_time(event)
+                    self.link_free[hop["src"]] = max(self.link_free.get(hop["src"], 0.0), landed)
+                if source == PUSH and hop["kind"] == "push":
+                    flow["from"] = hop["src"]
+            if event.get("ms") is not None:
+                flow["ms"] = event.get("ms")
+            self.flows.append(flow)
         elif ev == "peer_state":
             self.last_progress[node] = event
         elif ev in VALIDATION_EVENTS:
@@ -1303,7 +1426,8 @@ class Backend:
             "bug_default": DEFAULT_BUG,
             "upload": self.upload_frame(),
             "upload_staging": self.uploads.frame(),
-            "pace": {"limit_bps": self.pace_limit},
+            "pace": self.pace_frame(),
+            "transfers": self.transfer_frame(),
             "traces": self.trace_list(),
             "isolated": sorted(self.isolated),
             "chatbot": self.chatbot_info,
@@ -1408,7 +1532,7 @@ class SimBackend(Backend):
 
     def baseline_rate(self, node_id: str) -> float:
         if node_id in self.cluster.spec.origin_ids():
-            return self.origin_rate
+            return float(self.pace_limit) if self.pace_limit else self.origin_rate
         if not self.cluster.spec.group_of(node_id):
             return 0.0
         return float(self.pace_limit) if self.pace_limit else self.peer_rate
@@ -1417,6 +1541,8 @@ class SimBackend(Backend):
         net = self.cluster.net
         for node in self.cluster.spec.peers():
             net.set_rate(node.id, float(self.pace_limit) if self.pace_limit else self.peer_rate)
+        for node in self.cluster.spec.origins:  # the origin → room leader hop is paced too
+            net.set_rate(node.id, float(self.pace_limit) if self.pace_limit else self.origin_rate)
         self.cluster.hlog.emit("pace", limit_bps=self.pace_limit)
         return []
 
@@ -1749,7 +1875,7 @@ class SimBackend(Backend):
             if net.delay.get(node, 0.0) > 0:
                 slow.add(node)
             elif node in spec.origin_ids() and limiter is not None and \
-                    limiter.rate not in (0.0, self.origin_rate):
+                    limiter.rate not in (0.0, self.origin_rate, self.pace_limit):
                 slow.add(node)
         state = None
         leader = cluster.leader()
@@ -2158,9 +2284,11 @@ class LiveBackend(Backend):
         return ""
 
     async def _apply_pace(self) -> list[str]:
-        """Every machine caps its own upload (Control/SetFault rate_bps; -1 = no cap)."""
+        """Every machine caps its own upload (Control/SetFault rate_bps; -1 = no cap). The origin
+        nodes too: their hop to the room leaders shows, and their readiness barrier stretches its
+        stall window by the same cap (origin.py)."""
         self.trace_event({"ev": "pace", "limit_bps": self.pace_limit})
-        peers = [p.id for p in self.spec.peers()]
+        peers = [p.id for p in self.spec.peers()] + list(self.spec.origin_ids())
         return sorted(r for r in await asyncio.gather(*(self._pace_one(p) for p in peers)) if r)
 
     def _validator_id(self) -> str:

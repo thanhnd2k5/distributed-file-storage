@@ -151,3 +151,37 @@ def test_relay_finishes_through_the_origin_when_the_link_between_two_rooms_is_cu
         assert report.ok(), report.text()
 
     run(scenario(), timeout=120)
+
+
+def test_relay_keeps_the_tree_on_a_paced_fleet(run):
+    async def scenario():
+        # The dashboard's "pace": every machine uploads at 32 KiB/s, so one 64 KiB chunk takes 2 s
+        # per hop, twice relay_fallback and chunk_deadline of the fast timing. The home leader's
+        # link queues pushes and the other leaders' requests: nobody may take that for a dead
+        # leader and go to the origin, and members leave the leader's link to the relay.
+        cluster = await SimCluster(small_spec(relay=True, peer_rate=32 * 1024)).start()
+        await cluster.wait_leader()
+        await cluster.wait_groups()
+        package = cluster.demo_package(1, 256 * 1024)
+        await cluster.publish(package, approve=True)
+        await cluster.wait_active(1, timeout=150)
+        events = cluster.events()
+        assert not [e for e in events if e["ev"] == "relay_fallback"]
+        chunks = set(package.manifest["chunks"])
+        counts = room_entries(cluster, chunks)
+        rooms = sorted(cluster.spec.groups)
+        assert {counts[(room, c)] for room in rooms for c in chunks} == {1}
+        size = package.manifest["total_bytes"]
+        assert origin_chunk_bytes(cluster) <= 1.05 * size
+        relayed = [e for e in events if e["ev"] == "relay_fetch"]
+        assert len({(e["node"], e["hash"]) for e in relayed}) == (len(rooms) - 1) * len(chunks)
+        # every hop is visible to the dashboard: a start (fetch or push) before each store
+        started = {(e["node"], e["hash"]) for e in events if e["ev"] == "chunk_fetch"} | \
+            {(e["to"], e["hash"]) for e in events if e["ev"] == "chunk_push"}
+        stored = {(e["node"], e["hash"]) for e in events
+                  if e["ev"] == "chunk_stored" and e["hash"] in chunks and e["node"] in cluster.peers}
+        assert stored <= started
+        report = await finish(cluster)
+        assert report.ok(), report.text()
+
+    run(scenario(), timeout=200)

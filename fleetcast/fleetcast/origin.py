@@ -338,6 +338,8 @@ class OriginNode:
         if version and ready and self._now() >= self._backoff_until:
             participants = state.participants()
             problem = state.quorum_problem(participants)
+            if problem and await self._quarantine_amnesty(state):
+                return
             if problem:
                 if problem != self._quorum_logged:
                     self._quorum_logged = problem
@@ -418,13 +420,48 @@ class OriginNode:
                 await self._submit({"type": "unquarantine", "node": node})
                 self.log.emit("quarantine_lifted", target=node, version=self.state.current)
 
+    async def _quarantine_amnesty(self, state: FleetState) -> bool:
+        """Lift quarantine when it alone keeps the barrier below quorum.
+
+        Quarantine is lifted by a commit made after it, and a commit needs 2/3 of the fleet.
+        When most machines were quarantined at once (a release far slower than the barrier
+        window), nothing can commit any more and the fleet would wait forever. If the live
+        machines *with* the quarantined ones are enough, lift it for those that still beat:
+        the barrier follows progress, so a machine that is merely slow is not blamed again.
+        """
+        live = state.live_members()
+        if state.quorum_problem(live):
+            return False  # too few machines even counting the quarantined ones
+        now = self._now()
+        recent = 3 * self.timing.heartbeat + 2.0
+        lifted = False
+        for node in sorted(set(state.quarantined) & set(live)):
+            seen = self.beats.get(node)
+            if seen and now - seen[0] <= recent:
+                await self._submit({"type": "unquarantine", "node": node})
+                self.log.emit("quarantine_lifted", target=node, version=state.current,
+                              reason="quorum")
+                lifted = True
+        return lifted
+
     # ------------------------------------------------- readiness barrier --
+    def _link_floor(self) -> float:
+        """Seconds one chunk needs on this node's capped upload (0 without a cap)."""
+        limiter = self.net.limiter(self.id)
+        rate = getattr(limiter, "rate", 0.0) or 0.0
+        return self.spec.chunk_size / rate if rate > 0 else 0.0
+
     async def _run_phase1(self, tx: dict[str, Any]) -> None:
         txid, version = tx["txid"], tx["version"]
         participants: list[str] = tx["participants"]
         loop = asyncio.get_running_loop()
         start = loop.time()
-        window = self.timing.prepare_window
+        # A paced fleet (the dashboard's "pace" caps every machine's upload, origins included)
+        # moves one chunk per hop in `floor` seconds: a machine queued behind a few chunks shows
+        # no progress for several hops. Stretch the stall window and the cap by it (0 unpaced).
+        floor = self._link_floor()
+        window = self.timing.prepare_window + 8 * floor
+        cap = self.timing.prepare_cap + 3 * self.spec.max_parallel * floor
         self.log.emit("tpc_phase1", txid=txid, version=version, participants=participants)
         yes: set[str] = set()
         # Progress-aware barrier: "not ready" is fine while the chunk count grows. Blame
@@ -479,7 +516,7 @@ class OriginNode:
             if stalled:
                 reason, blame = "stalled", stalled
                 break
-            if now - start >= self.timing.prepare_cap:
+            if now - start >= cap:
                 reason = "timeout"  # still progressing, but far too slowly
                 break
             await asyncio.sleep(self.timing.heartbeat)

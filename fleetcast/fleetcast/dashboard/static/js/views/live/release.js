@@ -360,11 +360,8 @@ export async function act(name, body, okText, what) {
 /* ------------------------------------------------- package upload and pacing */
 
 /**
- * The presenter's pace ("Chạy chậm để trình bày"), applied to every machine's upload rate: 2 MB/s on the
- * real fleet, where 8 MiB chunks at 1 MB/s come close to the readiness barrier's 20 s no-progress window
- * (backend note); 1 MB/s on the simulator. Lower simulator rates (32 KB/s was tried) starve it for good: its
- * per-machine limiter queues every request (net/rate.py), fetches time out and retry into the queue, and the
- * backlog outlives the pace being switched off.
+ * 1 MiB/s: the unit of rateWord ("1 MB/s"); slowBps is the single slow rate of the earlier pace switch (the
+ * toolbar now offers the levels of paceOf).
  */
 export const SLOW_BPS = 1048576;
 export const slowBps = (f) => (f && f.mode === "live" ? 2 * SLOW_BPS : SLOW_BPS);
@@ -377,10 +374,33 @@ export function rateWord(bps) {
   return `${String(mb).replace(".", ",")} MB/s`;
 }
 
-/** frame.pace / frame.hold with safe defaults. */
+/**
+ * The presenter's pace levels "Tắt / Chậm / Rất chậm" (frame.pace.levels; without them: 2 MiB/s and 512 KiB/s
+ * on the real fleet, 16 KiB/s and 4 KiB/s on the simulator). hop_s: about how long one chunk takes a hop.
+ */
+function paceLevels(f, p) {
+  const given = Array.isArray(p.levels) ? p.levels.filter((x) => x && x.key) : [];
+  const chunk = Number(p.chunk_bytes) || 0;
+  const hop = (bps) => (chunk && bps ? chunk / bps : 0);
+  const fallback = f && f.mode === "live"
+    ? [{ key: "slow", label: "Chậm", limit_bps: 2 * SLOW_BPS }, { key: "slower", label: "Rất chậm", limit_bps: SLOW_BPS / 2 }]
+    : [{ key: "slow", label: "Chậm", limit_bps: 16384 }, { key: "slower", label: "Rất chậm", limit_bps: 4096 }];
+  const list = (given.length ? given : [{ key: "off", label: "Tắt", limit_bps: null }, ...fallback]).map((x) => {
+    const bps = Number(x.limit_bps) > 0 ? Number(x.limit_bps) : 0;
+    return { key: String(x.key), label: x.label || (bps ? rateWord(bps) : "Tắt"), bps, hop: Number(x.hop_s) > 0 ? Number(x.hop_s) : hop(bps) };
+  });
+  if (!list.some((x) => !x.bps)) list.unshift({ key: "off", label: "Tắt", bps: 0, hop: 0 });
+  return list;
+}
+
+/** frame.pace / frame.hold with safe defaults. pace.level: "off" | "slow" | "slower" | "custom" (another rate). */
 export function paceOf(f) {
   const p = (f && f.pace) || {};
-  return { limit: Number(p.limit_bps) > 0 ? Number(p.limit_bps) : 0, known: !!(f && "pace" in f) };
+  const limit = Number(p.limit_bps) > 0 ? Number(p.limit_bps) : 0;
+  const levels = paceLevels(f, p);
+  const match = levels.find((x) => x.bps === limit);
+  const level = typeof p.level === "string" && p.level ? p.level : match ? match.key : limit ? "custom" : "off";
+  return { limit, level, levels, known: !!(f && "pace" in f) };
 }
 export function holdOf(f) {
   const h = (f && f.hold) || {};

@@ -178,6 +178,8 @@ class Peer:
         self.relay_wait: dict[str, float] = {}  # chunk -> when we started waiting for it
         self.relay_probing: set[str] = set()
         self.relay_probed: dict[str, float] = {}
+        # relay mode (members): chunk -> since when only the room leader holds it (push grace)
+        self.leader_only: dict[str, float] = {}
 
     # ================================================================ basics ==
     def _now(self) -> float:
@@ -733,6 +735,29 @@ class Peer:
     def _member_timeout(self) -> float:
         return max(self.timing.chunk_timeout, self.spec.max_parallel * self._link_floor())
 
+    def _relay_timeout(self) -> float:
+        """Deadline of a GetChunk to another room's leader. Its upload queues its pushes, its
+        room's requests and the requests of every other leader (up to max_parallel each) on one
+        paced link; whether it is still alive is asked separately (ListHave, _expire_slow)."""
+        return max(self.timing.chunk_timeout,
+                   len(self.spec.groups) * self.spec.max_parallel * self._link_floor())
+
+    def _origin_timeout(self) -> float:
+        """Deadline of one origin node's GetChunk: when the fleet is paced the origins are too
+        (the dashboard caps every machine alike), and each queues the room leaders' requests."""
+        return max(self.timing.chunk_timeout,
+                   len(self.spec.groups) * self.spec.max_parallel * self._link_floor())
+
+    def _relay_patience(self) -> float:
+        """How long a room leader waits for the home leader's next announcement. A paced home
+        leader is announcing slowly because its own link is busy, not because it is gone."""
+        return max(self.timing.relay_fallback, 2 * self._link_floor())
+
+    def _push_grace(self) -> float:
+        """Relay mode, member: how long a chunk only the room leader holds is left to the leader's
+        push (then fetched from whoever got it) before asking the leader itself. 0 when unpaced."""
+        return SLOW_FACTOR * self._link_floor()
+
     def _expire_slow(self) -> None:
         """Per-chunk deadline (N5): a request far slower than usual is asked elsewhere.
 
@@ -788,6 +813,12 @@ class Peer:
         candidates = []
         stranded = False  # a wanted chunk that no member we know of holds
         relaying = self.relay and self.is_room_leader()
+        # Relay mode, member: the room leader's paced link is the room's only way in and also
+        # feeds the other rooms' leaders, so a member takes a chunk from another member when
+        # one has it, and leaves a chunk only the leader has to the leader's push for a while.
+        sparing = self.relay and not self.is_room_leader() and bool(self.leader) \
+            and not self.spec.direct
+        grace = self._push_grace() if sparing else 0.0
         fallbacks: dict[str, tuple[str, str, str]] = {}  # chunk -> (home room, leader, reason)
         waiting_on: set[str] = set()  # home leaders we wait for or count as unreachable
         for digest in self.wanted_chunks():
@@ -800,6 +831,12 @@ class Peer:
             ]
             if self.spec.flat and self.failed_until.get((digest, ORIGIN), 0) <= now:
                 holders.append(ORIGIN)
+            if sparing and self.leader in holders:
+                if len(holders) > 1:
+                    holders.remove(self.leader)
+                    self.leader_only.pop(digest, None)
+                elif now - self.leader_only.setdefault(digest, now) < grace:
+                    continue  # its push is on the way to one of us
             if not holders:
                 if relaying and self.spec.home_room(digest) != self.group:
                     source, home, leader, reason = self._relay_choice(digest, now)
@@ -815,7 +852,10 @@ class Peer:
                         candidates.append((0, self.rng.random(), digest, [ORIGIN]))
                     continue
                 if origin_ok and self.failed_until.get((digest, ORIGIN), 0) <= now:
-                    candidates.append((0, self.rng.random(), digest, [ORIGIN]))
+                    # Relay mode: the room's own home chunks first. The other leaders wait for
+                    # them, and a slot held by a long relay fetch must not delay them.
+                    rank = -1 if relaying else 0
+                    candidates.append((rank, self.rng.random(), digest, [ORIGIN]))
                 elif not origin_ok:
                     stranded = True
                 continue
@@ -882,7 +922,7 @@ class Peer:
         since = self.relay_wait.setdefault(digest, now)
         # The window restarts whenever the home leader announces a new chunk: a leader
         # still making progress is still fetching (it may just have many chunks to get).
-        if now - max(since, self.relay_heard.get(leader, 0.0)) > self.timing.relay_fallback:
+        if now - max(since, self.relay_heard.get(leader, 0.0)) > self._relay_patience():
             return ORIGIN, home, leader, "timeout"
         return None, home, leader, ""
 
@@ -946,7 +986,7 @@ class Peer:
                 reply = await self._call(
                     node, "Origin/GetChunk",
                     pb.GetChunkRequest(hash=digest, requester=self.id),
-                    self.timing.chunk_timeout,
+                    self._origin_timeout(),
                 )
                 return reply.data
             except (NetError, RemoteError) as exc:
@@ -967,6 +1007,7 @@ class Peer:
             return True  # duplicate, or revoked while in flight
         self.blobs.put(digest, data, verify=False)
         self.relay_wait.pop(digest, None)
+        self.leader_only.pop(digest, None)
         finished = []
         for version, missing in self.missing.items():
             if digest in missing:
@@ -984,8 +1025,19 @@ class Peer:
             self._emit_state()
         return True
 
+    def _chunk_bytes(self, digest: str) -> int:
+        for manifest in self.manifests.values():
+            size = (manifest.get("sizes") or {}).get(digest)
+            if size is not None:
+                return int(size)
+        return self.spec.chunk_size
+
     async def _fetch(self, digest: str, source: str) -> None:
         started = self._now()
+        relayed = self.relay and self._other_room(source)
+        # Observational (dashboard animation): the request leaves now; chunk_stored or
+        # chunk_fetch_dropped ends it.
+        self.log.emit("chunk_fetch", hash=digest, source=source, bytes=self._chunk_bytes(digest))
         try:
             if source == ORIGIN:
                 data = await self._fetch_from_origin(digest)
@@ -993,7 +1045,7 @@ class Peer:
                 reply = await self._call(
                     source, "Peer/GetChunk",
                     pb.GetChunkRequest(hash=digest, requester=self.id),
-                    self._member_timeout(),
+                    self._relay_timeout() if relayed else self._member_timeout(),
                 )
                 data = reply.data
             elapsed = max(self._now() - started, 1e-6)
@@ -1002,7 +1054,6 @@ class Peer:
                 self.failed_until[(digest, source)] = self._now() + self.timing.rpc_timeout * 10
                 return
             self.selector.update(source, len(data) / elapsed)
-            relayed = self.relay and self._other_room(source)
             if source != ORIGIN and not relayed:
                 self.recent_fetch.append(elapsed)
             if relayed:
@@ -1016,7 +1067,10 @@ class Peer:
             if exc.code == "NOT_FOUND" and source in self.have:
                 self.have[source].discard(digest)
             if exc.code == "NOT_FOUND" and source in self.relay_have:
+                # An announcement we kept from before its GC (ListHave lists what a leader
+                # holds, not what it will fetch): wait for its next Have, not the origin.
                 self.relay_have[source].discard(digest)
+                return
             self.failed_until[(digest, source)] = self._now() + self.timing.rpc_timeout
         except NetError as exc:
             self.selector.penalize(source)
@@ -1033,16 +1087,36 @@ class Peer:
             return
         target = targets[self.push_cursor % len(targets)]
         self.push_cursor += 1
-        asyncio.ensure_future(
-            self._quiet(target, "Peer/Push", pb.PutChunkRequest(hash=digest, data=data),
-                        self._member_timeout())
-        )
+        # Relay mode on a paced link: let the other leaders' requests for a chunk of this room
+        # (they follow our Have within a few have_flush) take the link first. The other rooms
+        # wait for the whole relay chain; this room gets the chunk a few hops later anyway.
+        delay = 0.0
+        if self.relay and self._link_floor() > 0 and self.spec.home_room(digest) == self.group:
+            delay = 6 * self.timing.have_flush + self.timing.rpc_timeout / 2
+        asyncio.ensure_future(self._push_to(target, digest, data, delay))
+
+    async def _push_to(self, target: str, digest: str, data: bytes, delay: float = 0.0) -> None:
+        if delay:
+            await asyncio.sleep(delay)
+        self.log.emit("chunk_push", hash=digest, to=target, bytes=len(data))
+        ack = await self._quiet(target, "Peer/Push", pb.PutChunkRequest(hash=digest, data=data),
+                                self._member_timeout())
+        if ack is None or not ack.ok or ack.detail:
+            # Observational: the push did not store the chunk there (lost, refused, or the
+            # target had it already).
+            self.log.emit("chunk_push_dropped", hash=digest, to=target,
+                          why="lost" if ack is None else (ack.detail or "refused"))
 
     async def rpc_push(self, request: pb.PutChunkRequest) -> pb.Ack:
-        if request.hash in self.inflight:
-            return pb.Ack(ok=True, detail="already fetching")
+        if self.blobs.has(request.hash):
+            return pb.Ack(ok=True, detail="already had")
         ok = self._store(request.hash, request.data, PUSH, None,
                          await sha256_hex_async(request.data))
+        flight = self.inflight.get(request.hash)
+        if ok and flight is not None and self.blobs.has(request.hash):
+            # The bytes are here already: drop our own request for it, which would only use
+            # another machine's link a second time.
+            flight[1].cancel()
         return pb.Ack(ok=ok)
 
     def _fetch_done(self, digest: str, source: str, task: asyncio.Task) -> None:
@@ -1052,6 +1126,8 @@ class Peer:
         if self.inflight.get(digest, (None, None))[1] is task:
             self.inflight.pop(digest, None)
             self.inflight_since.pop(digest, None)
+        if not self.blobs.has(digest):
+            self.log.emit("chunk_fetch_dropped", hash=digest, source=source)
         self.inflight_to[source] = max(0, self.inflight_to.get(source, 1) - 1)
         self.kick.set()
 
