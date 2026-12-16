@@ -133,21 +133,23 @@ function deliver(frame) {
 
 /* ---------------------------------------------------------------- top bar */
 
+const field = (id) => {
+  const node = $(id);
+  return { node, text: node.querySelector(".tb-text") };
+};
 const tb = {
-  mode: $("tb-mode"),
-  scene: $("tb-scene"),
-  sceneText: $("tb-scene").querySelector(".chip-text"),
-  version: $("tb-version"),
-  versionValue: $("tb-version").querySelector("b"),
-  leader: $("tb-leader"),
-  leaderText: $("tb-leader").querySelector(".chip-text"),
+  mode: field("tb-mode"),
+  scene: field("tb-scene"),
+  version: field("tb-version"),
+  leader: field("tb-leader"),
+  term: field("tb-term"),
   conn: $("tb-conn"),
   connDot: $("tb-conn").querySelector(".status-dot"),
   connLabel: $("tb-conn").querySelector(".conn-label"),
   foot: $("sb-foot"),
   invNav: navItems.find((a) => a.dataset.route === "invariants"),
 };
-const seen = { version: undefined, leader: undefined };
+const seen = { version: undefined, leader: undefined, term: undefined, foot: undefined };
 
 function setData(node, name, value) {
   if (node.dataset[name] !== value) node.dataset[name] = value;
@@ -163,45 +165,48 @@ function updateTopbar(f) {
   const raft = f.raft || {};
   const scale = f.scale || {};
 
-  // mode badge
+  // mode: Thật / Mô phỏng
   const live = f.mode === "live";
-  setText(tb.mode, live ? "Thật" : "Mô phỏng");
-  tb.mode.classList.toggle("badge--accent", live);
-  setData(tb.mode, "tip", live
+  setText(tb.mode.text, live ? "Thật" : "Mô phỏng");
+  setData(tb.mode.node, "tip", live
     ? "Cụm thật: số liệu đọc từ các máy"
-    : `Dữ liệu mô phỏng · ${scale.machines ?? "?"} máy · ${scale.rooms ?? "?"} phòng · khối ${scale.chunk_kb ?? "?"} KB`);
+    : `Dữ liệu mô phỏng: ${scale.machines ?? "?"} máy, ${scale.rooms ?? "?"} phòng, khối ${scale.chunk_kb ?? "?"} KB`);
 
   // current version
   const cur = raft.current || 0;
   if (seen.version !== cur) {
-    tb.version.style.setProperty("--c", versionColor(cur));
-    setText(tb.versionValue, versionLabel(raft, cur));
-    if (seen.version !== undefined) flash(tb.version);
+    tb.version.node.style.setProperty("--c", versionColor(cur));
+    setText(tb.version.text, cur ? versionLabel(raft, cur) : "Chưa có");
+    if (seen.version !== undefined) flash(tb.version.node);
     seen.version = cur;
   }
-  setData(tb.version, "tip", cur
-    ? `Bản hiện hành ${versionLabel(raft, cur)} · chốt ở Raft #${raft.current_index}`
+  setData(tb.version.node, "tip", cur
+    ? `Bản hiện hành ${versionLabel(raft, cur)}, chốt ở Raft #${raft.current_index}`
     : "Chưa có bản hiện hành");
 
-  // Raft leader
-  const leaderKey = raft.leader ? `${raft.leader}|${raft.term}` : "";
-  if (seen.leader !== leaderKey) {
-    setText(tb.leaderText, raft.leader ? `${raft.leader} · nhiệm kỳ ${raft.term}` : "Chưa có leader");
-    tb.leader.classList.toggle("text-warning", !raft.leader);
-    setData(tb.leader, "tip", raft.leader
-      ? `Leader Raft của kho gốc, nhiệm kỳ ${raft.term}`
-      : "Kho gốc đang bầu leader Raft");
-    if (seen.leader !== undefined) flash(tb.leader);
-    seen.leader = leaderKey;
+  // Raft leader and term, as two fields
+  const leader = raft.leader || "";
+  if (seen.leader !== leader) {
+    setText(tb.leader.text, leader || "Đang bầu");
+    tb.leader.text.classList.toggle("text-warning", !leader);
+    setData(tb.leader.node, "tip", leader ? "Leader Raft của kho gốc" : "Kho gốc đang bầu leader Raft");
+    if (seen.leader !== undefined) flash(tb.leader.node);
+    seen.leader = leader;
+  }
+  const term = raft.term ?? "";
+  if (seen.term !== term) {
+    setText(tb.term.text, term === "" ? "—" : String(term));
+    if (seen.term !== undefined) flash(tb.term.node);
+    seen.term = term;
   }
 
   // running scene
   const scene = f.scene || {};
   const running = scene.status === "running" && !!scene.n;
-  if (tb.scene.hidden !== !running) tb.scene.hidden = !running;
+  if (tb.scene.node.hidden !== !running) tb.scene.node.hidden = !running;
   if (running) {
-    setText(tb.sceneText, `Cảnh ${scene.n} · ${scene.title || ""}`);
-    setData(tb.scene, "tip", scene.say || "Đang chạy");
+    setText(tb.scene.text, `Cảnh ${scene.n}: ${scene.title || ""}`);
+    setData(tb.scene.node, "tip", scene.say || "Đang chạy");
   }
 
   // invariant alert dot on the "Bất biến" tab
@@ -222,8 +227,15 @@ function updateTopbar(f) {
     }
   }
 
-  // sidebar footer: scale
-  setText(tb.foot, scale.machines ? `${scale.machines} máy · ${scale.rooms} phòng · khối ${scale.chunk_kb} KB` : "");
+  // sidebar footer: fleet size as separate lines
+  const footKey = scale.machines ? `${scale.machines}|${scale.rooms}|${scale.chunk_kb}` : "";
+  if (seen.foot !== footKey) {
+    seen.foot = footKey;
+    tb.foot.replaceChildren(...(footKey ? [
+      el("span", null, el("b", null, String(scale.machines)), " máy trong ", el("b", null, String(scale.rooms)), " phòng"),
+      el("span", null, "Khối ", el("b", null, `${scale.chunk_kb} KB`)),
+    ] : []));
+  }
 }
 
 const CONN = {
@@ -255,19 +267,41 @@ window.addEventListener("hashchange", route);
 route();
 
 
-/* "Hiệu ứng" toggle: full motion by default; the map re-reads <html data-motion> on every update. */
+/* Top-bar toggles. Theme: <html data-theme="light"|"dark"> (index.html sets it before first paint).
+   Motion: "full" unless the OS asks for less; the map re-reads <html data-motion> on every update. */
 {
-  const button = document.getElementById("tb-motion");
-  const show = () => button && button.setAttribute("aria-pressed",
-    String(document.documentElement.dataset.motion !== "reduced"));
-  if (button) {
-    button.addEventListener("click", () => {
-      const next = document.documentElement.dataset.motion === "reduced" ? "full" : "reduced";
-      document.documentElement.dataset.motion = next;
-      try { localStorage.setItem("fc-motion", next); } catch { /* private mode */ }
-      show();
+  const root = document.documentElement;
+  const store = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
+
+  const themeBtn = document.getElementById("tb-theme");
+  const showTheme = () => {
+    const dark = root.dataset.theme === "dark";
+    themeBtn.setAttribute("aria-pressed", String(dark));
+    themeBtn.setAttribute("aria-label", dark ? "Nền sáng" : "Nền tối");
+    themeBtn.dataset.tip = dark ? "Chuyển sang nền sáng" : "Chuyển sang nền tối";
+  };
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const next = root.dataset.theme === "dark" ? "light" : "dark";
+      root.dataset.theme = next;
+      store("fc-theme", next);
+      showTheme();
+      window.dispatchEvent(new CustomEvent("fc-theme", { detail: next }));
+      toast(next === "dark" ? "Đã chuyển sang nền tối" : "Đã chuyển sang nền sáng", "info");
+    });
+    showTheme();
+  }
+
+  const motionBtn = document.getElementById("tb-motion");
+  const showMotion = () => motionBtn.setAttribute("aria-pressed", String(root.dataset.motion !== "reduced"));
+  if (motionBtn) {
+    motionBtn.addEventListener("click", () => {
+      const next = root.dataset.motion === "reduced" ? "full" : "reduced";
+      root.dataset.motion = next;
+      store("fc-motion", next);
+      showMotion();
       toast(next === "full" ? "Đã bật hiệu ứng" : "Đã tắt hiệu ứng", "info");
     });
-    show();
+    showMotion();
   }
 }

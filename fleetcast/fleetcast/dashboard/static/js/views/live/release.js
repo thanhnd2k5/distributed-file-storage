@@ -96,7 +96,7 @@ function stepsOf(r, f) {
     { id: "cur", title: "Hiện hành", sub: "" },
   ];
   const dec = r.decided;
-  if (dec) s[2].sub = `${dec.verdict === "pass" ? "ĐẠT" : "TRƯỢT"} ${dec.passed}/${dec.total}`;
+  if (dec) s[2].sub = `${dec.verdict === "pass" ? "Đạt" : "Trượt"} ${dec.passed}/${dec.total}`;
   else if (r.manual) s[2].sub = "duyệt tay";
   else if (r.eval && r.eval.stage === "no_verdict") s[2].sub = "chưa có phán quyết";
   else if (r.eval && r.eval.total) s[2].sub = `${r.eval.answered}/${r.eval.total} câu`;
@@ -195,13 +195,113 @@ export function fleetOn(f, v) {
   };
 }
 
-/** "v3 tải lên #29 → thử ở phòng A → ĐẠT 6/6 → rào 12/12 → chốt #31" as parts [{text, tone, done}]. */
+/**
+ * The release lane: one stage per step of release r, each tagged with the component kind that does
+ * the work (same kinds as the system diagram), for the big left-to-right lane on "Quản trị phát hành".
+ *   [{ id, kind, name, state: "done"|"active"|"error"|"", value, caption, p }]
+ *   kind      operator | app (the trial room runs the assistant) | judge | machine | origin (icons.js kinds)
+ *   value     the figure worth reading from the back row ("3/6", "9/12"), or ""
+ *   caption   one short line under it
+ *   p         0..1 progress of an active stage, or null
+ * Revoked releases end with a "Thu hồi" stage (kind "judge" or "operator") in place of the rest.
+ * With r = null it returns the five stages, all pending (an empty lane).
+ */
+export function laneOf(r, f) {
+  const room = (f && f.trial_group) || "A";
+  const peers = (f && f.peers) || [];
+  const base = [
+    { id: "up", kind: "operator", name: "Tải lên" },
+    { id: "trial", kind: "app", name: `Thử ở phòng ${room}` },
+    { id: "judge", kind: "judge", name: "Giám khảo" },
+    { id: "tpc", kind: "machine", name: "Rào sẵn sàng" },
+    { id: "cur", kind: "origin", name: "Hiện hành" },
+  ];
+  const blank = { up: "người vận hành gửi bản", trial: "máy phòng thử nạp bản", judge: "chấm câu trả lời", tpc: "mọi máy đủ khối", cur: "chốt qua Raft" };
+  if (!r) return base.map((s) => Object.assign(s, { state: "", value: "", caption: blank[s.id], p: null }));
+
+  const v = r.v;
+  const complete = (p) => p.alive && (p.progress || {})[v] && p.progress[v][1] > 0 && p.progress[v][0] >= p.progress[v][1];
+  const inRoom = peers.filter((p) => p.group === room);
+  const roomLoaded = inRoom.filter(complete).length;
+  const byId = Object.fromEntries((r.steps || []).map((s) => [s.id, s]));
+  const dec = r.decided;
+  const ev = r.eval;
+  const tx = r.tx;
+  const total = peers.length;
+
+  const out = [];
+  for (const s of base) {
+    const step = byId[s.id];
+    if (!step) continue;  // revoked: the stages it never reached
+    const st = Object.assign({}, s, { state: step.state || "", value: "", caption: blank[s.id], p: null });
+    if (s.id === "up") {
+      st.caption = r.index ? `Raft #${r.index}` : "đã gửi";
+      if (st.state === "active") st.caption = "đang gửi lên kho gốc";
+    } else if (s.id === "trial") {
+      if (st.state === "active") {
+        st.value = inRoom.length ? `${roomLoaded}/${inRoom.length}` : "";
+        st.caption = r.stage === "uploaded" ? "chờ phòng thử nạp" : "máy phòng thử đã nạp";
+        st.p = inRoom.length ? roomLoaded / inRoom.length : null;
+      } else if (st.state === "done") {
+        st.caption = inRoom.length ? `${inRoom.length} máy phòng ${room} đã chạy thử` : "đã chạy thử";
+      }
+    } else if (s.id === "judge") {
+      if (dec) {
+        const pass = dec.verdict === "pass";
+        st.value = `${dec.passed}/${dec.total}`;
+        st.caption = pass ? `Đạt${dec.judge ? `, ${dec.judge}` : ""}` : `Trượt${dec.judge ? `, ${dec.judge}` : ""}`;
+        st.verdict = pass ? "pass" : "fail";
+        if (st.state === "done" && pass) st.value = "";
+        if (st.state === "done" && pass) st.caption = `Đạt ${dec.passed}/${dec.total}`;
+      } else if (r.manual) {
+        st.caption = "duyệt tay, bỏ qua chấm";
+      } else if (ev && ev.stage === "no_verdict") {
+        st.caption = "chưa có phán quyết";
+      } else if (st.state === "active") {
+        st.value = ev && ev.total ? `${ev.answered}/${ev.total}` : "";
+        st.caption = ev && ev.total ? "câu đã chấm" : "chờ câu trả lời";
+        st.p = ev && ev.total ? ev.answered / ev.total : null;
+      }
+    } else if (s.id === "tpc") {
+      const n = tx && tx.participants ? tx.participants : total;
+      if (st.state === "active") {
+        const ready = tx && tx.state === "commit" ? n : r.ready;
+        st.value = n ? `${ready}/${n}` : "";
+        st.caption = tx && tx.state === "abort" ? "huỷ, đang mở lại" : "máy đủ khối, sẵn sàng";
+        st.p = n ? ready / n : null;
+      } else if (st.state === "done") {
+        st.caption = n ? `${n}/${n} máy sẵn sàng` : "đã qua rào";
+      }
+    } else if (s.id === "cur") {
+      if (r.stage === "current") {
+        const on = fleetOn(f, v);
+        st.value = `${on.machines}/${on.total}`;
+        st.caption = "máy đang chạy";
+        st.p = on.total ? on.machines / on.total : null;
+      } else if (r.stage === "retired") {
+        st.caption = "đã thay bằng bản mới";
+      }
+    }
+    out.push(st);
+  }
+  const dead = byId.dead;
+  if (dead) {
+    const by = r.death && r.death.by === "operator" ? "operator" : "judge";
+    out.push({
+      id: "dead", kind: by, name: "Thu hồi", state: "error", value: "", p: null,
+      caption: by === "operator" ? "người vận hành thu hồi" : "khách hàng không nhận bản này",
+    });
+  }
+  return out;
+}
+
+/** "v3 tải lên #29 → thử ở phòng A → Đạt 6/6 → rào 12/12 → chốt #31" as parts [{text, tone, done}]. */
 export function storyLine(r, f) {
   if (!r) return [];
   const parts = [{ text: `tải lên #${r.index}`, done: true }];
   const trialDone = r.stage !== "uploaded";
   parts.push({ text: `thử ở phòng ${(f && f.trial_group) || "A"}`, done: trialDone, active: r.stage === "trial" || r.stage === "uploaded" });
-  if (r.decided) parts.push({ text: `${r.decided.verdict === "pass" ? "ĐẠT" : "TRƯỢT"} ${r.decided.passed}/${r.decided.total}`, done: true, tone: r.decided.verdict === "pass" ? "good" : "critical" });
+  if (r.decided) parts.push({ text: `${r.decided.verdict === "pass" ? "Đạt" : "Trượt"} ${r.decided.passed}/${r.decided.total}`, done: true, tone: r.decided.verdict === "pass" ? "good" : "critical" });
   else if (r.manual) parts.push({ text: "duyệt tay", done: true });
   else parts.push({ text: r.eval && r.eval.total ? `chấm ${r.eval.answered}/${r.eval.total}` : "chấm", active: r.stage === "judging" });
   if (r.stage === "revoked") {

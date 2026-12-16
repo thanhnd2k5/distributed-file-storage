@@ -73,11 +73,11 @@ const COL = {
 const KIND_COLORS = { origin: '#a1a3aa', push: '#a1a3aa', peer: '#7d8088', upload: '#ededef' };
 const WHITE = [255, 255, 255];
 
-/** Same table as core.js: colour follows the version, v8+ folds to grey. */
+/** Same table as core.js: colour follows the version, cycling through the 7 colours. */
 function versionColor(v) {
   const n = Math.floor(Number(v));
   if (!Number.isFinite(n) || n < 1) return OTHER_COLOR;
-  return n <= VERSION_COLORS.length ? VERSION_COLORS[n - 1] : OTHER_COLOR;
+  return VERSION_COLORS[(n - 1) % VERSION_COLORS.length];
 }
 
 /* ------------------------------------------------------------------ utils -- */

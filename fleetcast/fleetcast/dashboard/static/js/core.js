@@ -297,28 +297,33 @@ export function toast(msg, kind = "info") {
 
 /* ---------------------------------------------------------------- colors */
 
-/** Fixed version palette: index 0 is v1 … index 6 is v7 (v8+ fold to VERSION_OTHER). */
+/** Fixed version palette: index 0 is v1 … index 6 is v7 (v8 reuses v1's colour, and so on). */
 export const VERSION_COLORS = Object.freeze(["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef"]);
 /** Color for v8 and above ("other"). */
 export const VERSION_OTHER = "#9c9c9c";
 /** Color for "no version" (0, null, undefined). */
 export const VERSION_NONE = "#3d3f45";
 
-/** Hex color of version v (number or "2"); fixed per version, never cycled; v8+ gray, none → VERSION_NONE. */
+/** Hex color of version v (number or "2"); cycles every 7 versions so neighbours differ; none → VERSION_NONE. */
 export function versionColor(v) {
   const n = Number(v);
   if (!Number.isFinite(n) || n < 1) return VERSION_NONE;
-  return n <= VERSION_COLORS.length ? VERSION_COLORS[Math.floor(n) - 1] : VERSION_OTHER;
+  // Cycle the 7 colours: consecutive versions always differ, so a machine on another version stands out.
+  return VERSION_COLORS[(Math.floor(n) - 1) % VERSION_COLORS.length];
 }
 
-/** Design tokens as hex values for canvas/SVG drawing (mirror css/app.css :root). */
+/**
+ * Dark-console token values as hex for canvas/SVG drawing (mirror css/app.css [data-theme="dark"]).
+ * Canvas maps sit in .map-frame, which stays dark in both themes, so these remain valid there.
+ * Anything drawn on a page surface should read CSS variables instead (getComputedStyle).
+ */
 export const theme = Object.freeze({
   bg: "#0b0b0d", sidebar: "#0b0b0d", panel: "#111214", raised: "#18191c", raised2: "#1e1f23",
   border: "#232428", borderStrong: "#2e3035", borderHover: "#3d3f45", grid: "#1c1d21",
   text: "#ededef", text2: "#a1a3aa", text3: "#7d8088", text4: "#5f626a", accent: "#338ced",
   good: "#0aac23", warning: "#fbb315", serious: "#f18a59", critical: "#dc3c3d", criticalInk: "#f06a6b",
-  font: '"Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif',
-  fontMono: '"Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace',
+  font: '"Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif',
+  fontMono: '"Cascadia Mono", Consolas, ui-monospace, monospace',
 });
 
 /** Vietnamese labels for raft.versions[].state. */
@@ -550,13 +555,19 @@ export function countUp(node, value, opts = {}) {
   state.raf = requestAnimationFrame(step);
 }
 
-/** One-shot neutral ring on node to mark a changed value (no-op with reduced motion). */
+/** One-shot neutral ring on node to mark a changed value (no-op with reduced motion); colour from --flash-ring. */
 export function flash(node) {
   if (prefersReducedMotion() || !node || typeof node.animate !== "function") return;
+  const ring = getComputedStyle(node).getPropertyValue("--flash-ring").trim() || "rgba(127, 127, 127, 0.5)";
   node.animate(
-    [{ boxShadow: "0 0 0 1px rgba(237, 237, 239, 0.5)" }, { boxShadow: "0 0 0 1px rgba(237, 237, 239, 0)" }],
-    { duration: 600, easing: "cubic-bezier(0.2, 0, 0, 1)" },
+    [{ boxShadow: `0 0 0 2px ${ring}` }, { boxShadow: "0 0 0 2px transparent" }],
+    { duration: 700, easing: "cubic-bezier(0.2, 0, 0, 1)" },
   );
+}
+
+/** Current dashboard theme: "light" (blueprint, default) or "dark". Listen for window "fc-theme" to follow changes. */
+export function themeName() {
+  return typeof document !== "undefined" && document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 
 /* ----------------------------------------------------------------- icons */
@@ -581,6 +592,10 @@ const ICON_PATHS = {
   gateway: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.3 2.3 3.5 5.2 3.5 8.5s-1.2 6.2-3.5 8.5c-2.3-2.3-3.5-5.2-3.5-8.5S9.7 5.8 12 3.5z"/>',
   judge: '<path d="M12 4v16M8 20h8M5 7h14"/><path d="m5 7-2.5 6a2.5 2.5 0 0 0 5 0z"/><path d="m19 7-2.5 6a2.5 2.5 0 0 0 5 0z"/>',
   layers: '<path d="M12 3.5 21 8l-9 4.5L3 8z"/><path d="m3 12.5 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/>',
+  user: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/>',
+  database: '<ellipse cx="12" cy="6" rx="7.5" ry="2.8"/><path d="M4.5 6v12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8V6"/><path d="M4.5 12c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8"/>',
+  barrier: '<path d="M4 7.5h16v5H4z"/><path d="M7 7.5l3 5M12 7.5l3 5M17 7.5l2 3.3"/><path d="M6 12.5V20M18 12.5V20"/>',
+  app: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9h17"/><path d="M7 6.8h.01M9.5 6.8h.01" stroke-width="2.4"/>',
   // status
   check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
   x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
@@ -625,7 +640,7 @@ const svgOpen = '<svg class="icon" viewBox="0 0 24 24" width="20" height="20" fi
 /**
  * Inline SVG strings (24×24 viewBox, 20 px, 1.75 px stroke, currentColor) keyed by name:
  * overview demo releases invariants faults bandwidth logs broadcast crown star nodeOff server machine room
- * gateway judge layers check x alert info circleCheck circleX clock flask cone bug play stop refresh rollback
+ * gateway judge layers user database barrier app check x alert info circleCheck circleX clock flask cone bug play stop refresh rollback
  * power slow pause scissors link flag lock unlock camera message send upload download search filter plus minus
  * arrowRight chevronRight chevronDown.
  */

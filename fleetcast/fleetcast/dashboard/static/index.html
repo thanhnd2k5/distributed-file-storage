@@ -3,12 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>FleetCast · bảng điều khiển</title>
+<meta name="color-scheme" content="light dark">
+<title>FleetCast: bảng điều khiển</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23338ced' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='1.8'/%3E%3Cpath d='M8.6 8.6a4.8 4.8 0 0 0 0 6.8M15.4 8.6a4.8 4.8 0 0 1 0 6.8M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8'/%3E%3C/svg%3E">
 <script>
-  // Hiệu ứng: "full" by default (the demo is about motion); the top-bar toggle stores the choice.
-  document.documentElement.dataset.motion = localStorage.getItem("fc-motion") || "full";
+  // Before first paint: theme ("light" blueprint by default, "dark" console) and motion
+  // ("full" unless the OS asks for reduced motion); the top-bar buttons store the choice.
+  (function () {
+    var root = document.documentElement, get = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
+    var theme = get("fc-theme");
+    root.dataset.theme = theme === "dark" ? "dark" : "light";
+    var motion = get("fc-motion");
+    var reduce = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    root.dataset.motion = motion === "full" || motion === "reduced" ? motion : (reduce ? "reduced" : "full");
+  })();
 </script>
 <link rel="stylesheet" href="/static/css/app.css">
 <script type="module" src="/static/js/main.js"></script>
@@ -24,79 +32,101 @@
         </span>
         <span class="brand-name">FleetCast</span>
       </a>
-      <span class="badge" id="tb-mode" data-tip-pos="bottom">…</span>
     </div>
 
-    <div class="topbar-status">
-      <a class="chip chip--live" id="tb-scene" href="#/demo" data-tip-pos="bottom" hidden><span class="chip-text"></span></a>
-      <span class="chip chip--version" id="tb-version" data-tip-pos="bottom" data-tip="Bản hiện hành: đã chốt qua Raft">
-        <span class="chip-dot" aria-hidden="true"></span>
-        <span class="chip-text">Hiện hành <b>—</b></span>
+    <div class="tb-fields" role="group" aria-label="Trạng thái hệ thống">
+      <a class="tb-field tb-field--scene" id="tb-scene" href="#/demo" data-tip-pos="bottom" hidden>
+        <span class="tb-label">Đang chạy</span>
+        <span class="tb-value"><span class="tb-text"></span></span>
+      </a>
+      <span class="tb-field tb-field--version" id="tb-version" data-tip-pos="bottom" data-tip="Bản hiện hành: đã chốt qua Raft">
+        <span class="tb-label">Bản hiện hành</span>
+        <span class="tb-value"><span class="chip-dot" aria-hidden="true"></span><span class="tb-text">—</span></span>
       </span>
-      <span class="chip" id="tb-leader" data-tip-pos="bottom-end" data-tip="Leader Raft của kho gốc · nhiệm kỳ">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17.5 3 7.5l5 4 4-6.5 4 6.5 5-4-1 10z"/><path d="M5 20.5h14"/></svg>
-        <span class="chip-text">—</span>
+      <span class="tb-field" id="tb-leader" data-tip-pos="bottom" data-tip="Leader Raft của kho gốc">
+        <span class="tb-label">Leader Raft</span>
+        <span class="tb-value"><span class="tb-text">—</span></span>
       </span>
-      <button class="btn btn--ghost btn--sm btn--icon" id="tb-motion" type="button" aria-pressed="true"
-              data-tip="Hiệu ứng chuyển động" data-tip-pos="bottom-end" aria-label="Bật/tắt hiệu ứng">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="2.5"/></svg>
-      </button>
-      <span class="topbar-sep" aria-hidden="true"></span>
+      <span class="tb-field tb-field--term" id="tb-term" data-tip-pos="bottom" data-tip="Nhiệm kỳ Raft hiện tại">
+        <span class="tb-label">Nhiệm kỳ</span>
+        <span class="tb-value"><span class="tb-text">—</span></span>
+      </span>
+      <span class="tb-field tb-field--mode" id="tb-mode" data-tip-pos="bottom-end">
+        <span class="tb-label">Chế độ</span>
+        <span class="tb-value"><span class="tb-text">…</span></span>
+      </span>
+    </div>
+
+    <div class="tb-tools">
       <span class="conn" id="tb-conn" role="status" aria-live="polite" data-tip-pos="bottom-end">
         <span class="status-dot status-dot--warning" aria-hidden="true"></span>
         <span class="conn-label">Đang kết nối</span>
       </span>
+      <button class="btn btn--ghost btn--icon" id="tb-theme" type="button" aria-pressed="false"
+              data-tip="Đổi nền sáng / tối" data-tip-pos="bottom-end" aria-label="Nền tối">
+        <svg class="theme-icon--light" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+        <svg class="theme-icon--dark" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/></svg>
+      </button>
+      <button class="btn btn--ghost btn--icon" id="tb-motion" type="button" aria-pressed="true"
+              data-tip="Hiệu ứng chuyển động" data-tip-pos="bottom-end" aria-label="Hiệu ứng chuyển động">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/><circle cx="12" cy="12" r="2.5"/></svg>
+      </button>
     </div>
   </header>
 
   <aside class="sidebar">
     <nav class="nav" aria-label="Màn hình">
-      <a class="nav-item" href="#/admin" data-route="admin" data-label="Quản trị phát hành">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5h9M17 6.5h3M4 12h3M11 12h9M4 17.5h11M19 17.5h1"/><circle cx="15" cy="6.5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17.5" r="2"/></svg>
-        <span class="nav-label">Quản trị phát hành</span>
-      </a>
-      <a class="nav-item" href="#/system" data-route="system" data-label="Hệ thống">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>
-        <span class="nav-label">Hệ thống</span>
-      </a>
-      <a class="nav-item nav-item--ext" href="/chat" target="_blank" rel="noopener" data-label="Trang khách hàng">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 15a2 2 0 0 1-2 2H8l-4 3.5V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2z"/></svg>
-        <span class="nav-label">Trang khách hàng</span>
-        <svg class="nav-ext" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 5h5v5M19 5l-8 8M17 14v4a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 5 18V8.5A1.5 1.5 0 0 1 6.5 7H10"/></svg>
-      </a>
-      <span class="nav-sep" role="separator" aria-hidden="true"></span>
-      <a class="nav-item" href="#/overview" data-route="overview" data-label="Tổng quan">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="8" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="5" rx="1.5"/><rect x="13.5" y="11.5" width="7" height="9" rx="1.5"/><rect x="3.5" y="14.5" width="7" height="6" rx="1.5"/></svg>
-        <span class="nav-label">Tổng quan</span>
-      </a>
-      <a class="nav-item" href="#/demo" data-route="demo" data-label="Demo">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M10.2 8.6v6.8l5.4-3.4z"/></svg>
-        <span class="nav-label">Demo</span>
-      </a>
-      <a class="nav-item" href="#/releases" data-route="releases" data-label="Phát hành">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 7.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg>
-        <span class="nav-label">Phát hành</span>
-      </a>
-      <a class="nav-item" href="#/upload" data-route="upload" data-label="Tải lên">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4.5M7.5 9 12 4.5 16.5 9"/><path d="M4.5 14.5v4a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-4"/></svg>
-        <span class="nav-label">Tải lên</span>
-      </a>
-      <a class="nav-item" href="#/invariants" data-route="invariants" data-label="Bất biến">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 19 6v5.2c0 4.3-2.9 8.1-7 9.8-4.1-1.7-7-5.5-7-9.8V6z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg>
-        <span class="nav-label">Bất biến</span>
-      </a>
-      <a class="nav-item" href="#/faults" data-route="faults" data-label="Sự cố">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12z"/></svg>
-        <span class="nav-label">Sự cố</span>
-      </a>
-      <a class="nav-item" href="#/bandwidth" data-route="bandwidth" data-label="Băng thông">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h3.5l2.5-6.5 4.5 13 2.8-6.5H21"/></svg>
-        <span class="nav-label">Băng thông</span>
-      </a>
-      <a class="nav-item" href="#/logs" data-route="logs" data-label="Nhật ký">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><path d="M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01" stroke-width="2.6"/></svg>
-        <span class="nav-label">Nhật ký</span>
-      </a>
+      <div class="nav-group" role="group" aria-labelledby="nav-g1">
+        <div class="nav-group-title" id="nav-g1">Trình diễn</div>
+        <a class="nav-item" href="#/admin" data-route="admin" data-label="Quản trị phát hành">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5h9M17 6.5h3M4 12h3M11 12h9M4 17.5h11M19 17.5h1"/><circle cx="15" cy="6.5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17.5" r="2"/></svg>
+          <span class="nav-label">Quản trị phát hành</span>
+        </a>
+        <a class="nav-item" href="#/system" data-route="system" data-label="Hệ thống">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>
+          <span class="nav-label">Hệ thống</span>
+        </a>
+        <a class="nav-item nav-item--ext" href="/chat" target="_blank" rel="noopener" data-label="Trang khách hàng">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 15a2 2 0 0 1-2 2H8l-4 3.5V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2z"/></svg>
+          <span class="nav-label">Trang khách hàng</span><span class="sr-only"> (mở thẻ mới)</span>
+          <svg class="nav-ext" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 5h5v5M19 5l-8 8M17 14v4a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 5 18V8.5A1.5 1.5 0 0 1 6.5 7H10"/></svg>
+        </a>
+      </div>
+      <div class="nav-group" role="group" aria-labelledby="nav-g2">
+        <div class="nav-group-title" id="nav-g2">Phân tích</div>
+        <a class="nav-item" href="#/overview" data-route="overview" data-label="Tổng quan">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="8" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="5" rx="1.5"/><rect x="13.5" y="11.5" width="7" height="9" rx="1.5"/><rect x="3.5" y="14.5" width="7" height="6" rx="1.5"/></svg>
+          <span class="nav-label">Tổng quan</span>
+        </a>
+        <a class="nav-item" href="#/demo" data-route="demo" data-label="Demo">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M10.2 8.6v6.8l5.4-3.4z"/></svg>
+          <span class="nav-label">Demo</span>
+        </a>
+        <a class="nav-item" href="#/releases" data-route="releases" data-label="Phát hành">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 20 7.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5"/><path d="M12 12v9"/></svg>
+          <span class="nav-label">Phát hành</span>
+        </a>
+        <a class="nav-item" href="#/upload" data-route="upload" data-label="Tải lên">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4.5M7.5 9 12 4.5 16.5 9"/><path d="M4.5 14.5v4a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-4"/></svg>
+          <span class="nav-label">Tải lên</span>
+        </a>
+        <a class="nav-item" href="#/invariants" data-route="invariants" data-label="Bất biến">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 19 6v5.2c0 4.3-2.9 8.1-7 9.8-4.1-1.7-7-5.5-7-9.8V6z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg>
+          <span class="nav-label">Bất biến</span>
+        </a>
+        <a class="nav-item" href="#/faults" data-route="faults" data-label="Sự cố">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12z"/></svg>
+          <span class="nav-label">Sự cố</span>
+        </a>
+        <a class="nav-item" href="#/bandwidth" data-route="bandwidth" data-label="Băng thông">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h3.5l2.5-6.5 4.5 13 2.8-6.5H21"/></svg>
+          <span class="nav-label">Băng thông</span>
+        </a>
+        <a class="nav-item" href="#/logs" data-route="logs" data-label="Nhật ký">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><path d="M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01" stroke-width="2.6"/></svg>
+          <span class="nav-label">Nhật ký</span>
+        </a>
+      </div>
     </nav>
     <div class="sidebar-foot" id="sb-foot"></div>
   </aside>

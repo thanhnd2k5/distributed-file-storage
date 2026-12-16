@@ -1,30 +1,34 @@
 /**
- * "Hệ thống": the live fleet, watched as it works (no scene picker: it just shows the real system).
+ * "Hệ thống": the live fleet drawn as an architecture diagram (js/views/live/diagram.js).
  *
- *   stage     the Demo stage (js/views/demo/stage.js): publisher, origins (Raft role, term, commit), validator,
- *             judge, gateways; rooms A, B, C with four machines each (version, download, barrier vote, flags,
- *             last event). Cards come from every frame; arrows show what just happened.
- *   arrows    while a scene runs: the newest beats of GET /api/story; otherwise built from frame changes
- *             (manifest → Raft, trial, eval questions, verdict, PREPARE, votes, COMMIT, revocation, chunk
- *             transfers from frame.flows, customer questions from user_reply events).
- *   strip     the current release in one line ("v3 tải lên #29 → thử ở phòng A → ĐẠT 6/6 → rào 12/12 →
- *             chốt #31") and the invariant lights I1–I8.
- *   drawer    click a card: that node's own timeline (from the frame's event strip, kept while on screen).
+ *   banner    one sentence: what the system is doing now (from the frame's release lifecycle, Raft, isolation)
+ *   diagram   category tiles in group boxes (Kho gốc, Kiểm định, Phòng A/B/C, Cổng) and the two people
+ *             (người phát hành, khách hàng), joined by fixed connectors; one status line per node, a version
+ *             dot, a download ring, a crown on leaders, a red slash on isolated nodes
+ *   flows     dots that travel along the connectors with a label: while a scene or release trace runs, the
+ *             newest beats of GET /api/story; otherwise built from frame changes (gói, ghi Raft, phòng thử,
+ *             bộ đề, phán quyết, hỏi sẵn sàng, sẵn sàng, chốt, thu hồi, leader mới, khối, câu hỏi khách)
+ *   legend    version dots, tile categories, flow colours
+ *   strip     the current release in one line and the invariant lights I1–I8
+ *   drawer    click a node: that node's own timeline (from the frame's event strip, kept while on screen)
  */
-import { el, icon, setText, injectCSS, versionColor, prefersReducedMotion } from "../core.js";
-import { STORY, pullStory, topologyFromFrame, statesFromFrame, cardView, kindResolver, kindWord, openBarrier } from "./demo/model.js";
-import { createStage } from "./demo/stage.js";
-import { releases, inFlight, storyLine, STAGE_WORD } from "./live/release.js";
+import { el, icon, setText, injectCSS, versionColor, VERSION_OTHER, prefersReducedMotion } from "../core.js";
+import { STORY, pullStory, topologyFromFrame, kindWord } from "./demo/model.js";
+import { createDiagram, legend } from "./live/diagram.js";
+import { releases, inFlight, storyLine } from "./live/release.js";
 
 injectCSS("system", `
-.v-system { max-width: none; height: 100%; min-height: 0; gap: 10px; padding: 12px 16px 12px; container-type: inline-size; }
-.v-system .sy-head { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; min-height: 32px; }
+.v-system { max-width: none; height: 100%; min-height: 0; gap: 10px; padding: 12px 16px 12px; }
+.v-system .sy-head { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; min-height: 36px; }
 .v-system .sy-head h1 { font-size: var(--fs-xl); line-height: var(--lh-xl); font-weight: 600; letter-spacing: -0.012em; }
-.v-system .sy-facts { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; font-size: var(--fs-md); color: var(--text-2); }
-.v-system .sy-facts b { font-weight: 500; color: var(--text); }
-.v-system .sy-facts i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--c, var(--v-none)); }
+.v-system .sy-banner {
+  flex: 1 1 360px; min-width: 0; display: flex; align-items: center; gap: 10px;
+  font-size: 16px; line-height: 24px; font-weight: 500; color: var(--text);
+}
+.v-system .sy-banner .status-dot { flex: none; width: 10px; height: 10px; }
+.v-system .sy-mode { font-size: var(--fs-sm); color: var(--text-3); white-space: nowrap; }
 .v-system .sy-main { position: relative; flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
-.v-system .sy-host.v-demo { flex: 1 1 0; min-height: 0; height: auto; max-width: none; margin: 0; padding: 0; gap: 0; display: flex; flex-direction: column; }
+.v-system .sy-legend { padding: 0 2px; }
 
 /* bottom strip */
 .v-system .sy-foot {
@@ -32,12 +36,12 @@ injectCSS("system", `
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-card);
 }
 .v-system .sy-line { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; flex: 1 1 360px; font-size: var(--fs-md); line-height: 20px; }
-.v-system .sy-line .sy-p { color: var(--text-4); white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.v-system .sy-line .sy-p { color: var(--text-3); white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
 .v-system .sy-line .sy-p.is-done { color: var(--text-2); }
 .v-system .sy-line .sy-p.is-active { color: var(--text); font-weight: 500; }
-.v-system .sy-line .sy-p.is-good { color: var(--good); font-weight: 500; }
+.v-system .sy-line .sy-p.is-good { color: var(--good-ink, var(--good)); font-weight: 500; }
 .v-system .sy-line .sy-p.is-critical { color: var(--critical-ink); font-weight: 500; }
-.v-system .sy-line .sy-arrow { color: var(--text-4); }
+.v-system .sy-line .sy-arrow { color: var(--text-3); }
 .v-system .sy-line .sy-v { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text); }
 .v-system .sy-line .sy-v i { width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
 .v-system .sy-line .sy-none { color: var(--text-3); }
@@ -48,39 +52,27 @@ injectCSS("system", `
 
 /* drawer */
 .v-system .sy-drawer {
-  position: absolute; top: 0; right: 0; bottom: 0; z-index: 6; width: min(380px, 92%);
+  position: absolute; top: 0; right: 0; bottom: 0; z-index: 8; width: min(380px, 92%);
   display: flex; flex-direction: column; background: var(--raised-2); border: 1px solid var(--border-strong);
   border-radius: var(--r-card); box-shadow: var(--shadow-overlay);
 }
 .v-system .sy-dr-head { flex: none; display: flex; align-items: flex-start; gap: 8px; padding: 12px 8px 10px 14px; border-bottom: 1px solid var(--border); }
 .v-system .sy-dr-title { font-size: var(--fs-lg); line-height: 24px; font-weight: 600; }
 .v-system .sy-dr-sub { font-size: var(--fs-sm); color: var(--text-3); }
-.v-system .sy-dr-now { flex: none; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: var(--fs-md); line-height: 20px; color: var(--text-2); }
-.v-system .sy-dr-now b { font-weight: 500; color: var(--text); }
+.v-system .sy-dr-now { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+.v-system .sy-dr-now span {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong); font-size: var(--fs-sm); color: var(--text);
+}
 .v-system .sy-dr-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 6px 0 10px; }
 .v-system .sy-dr-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; padding: 5px 14px; font-size: var(--fs-md); line-height: 20px; color: var(--text); }
-.v-system .sy-dr-row time { font-family: var(--font-mono); font-size: var(--fs-sm); color: var(--text-3); }
+.v-system .sy-dr-row time { font-size: var(--fs-sm); color: var(--text-3); font-variant-numeric: tabular-nums; }
 .v-system .sy-dr-empty { padding: 12px 14px; font-size: var(--fs-md); color: var(--text-3); }
-
-/* narrow windows (three presenter windows side by side): rooms stacked, top row in three bands */
-@container (max-width: 980px) {
-  .v-system .dm-top { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; column-gap: 8px !important; row-gap: 10px; }
-  .v-system .dm-top > .dm-grp:nth-child(1) { grid-column: span 1; }
-  .v-system .dm-top > .dm-grp:nth-child(2) { grid-column: span 3; }
-  .v-system .dm-top > .dm-grp:nth-child(3), .v-system .dm-top > .dm-grp:nth-child(4) { grid-column: span 2; }
-  .v-system .dm-grp-cards { gap: 8px !important; }
-  .v-system .dm-c-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .v-system .dm-rooms { grid-template-columns: minmax(0, 1fr) !important; gap: 10px; }
-  .v-system .dm-room-grid { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; gap: 8px !important; }
-  .v-system .dm-stage { gap: 16px !important; justify-content: flex-start !important; }
-  .v-system .dm-room { padding: 6px 10px 10px !important; gap: 6px !important; }
-  .v-system .dm-card { padding: 6px 8px 7px !important; }
+@media (max-width: 760px) {
+  .v-system { padding: 10px 10px 10px; }
+  .v-system .sy-legend { display: none; }
+  .v-system .sy-banner { font-size: 15px; flex-basis: 100%; order: 3; }
   .v-system .sy-inv { margin-left: 0; }
-  .v-system .sy-host.v-demo, .v-system .dm-stage { flex: none !important; }
-  .v-system .sy-main { flex: none; min-height: 0; }
-}
-@media (max-width: 1100px) {
-  .v-system { height: auto; }
 }
 `);
 
@@ -93,11 +85,26 @@ html.fc-presenter .v-system { padding: 10px 12px 10px; }
 
 const PRESENTER = "fc-presenter";
 const TOUCH_MS = 2500;
-const PLAY_GAP_MS = 900;
+const PLAY_GAP_MS = 500;
 const TL_MAX = 80;
+const CHAT_GAP_MS = 4000;
+/** Story messages too small to draw (Raft acknowledgements and commit notices, room heartbeats). */
+const STORY_NOISE = new Set(["ack", "commit", "room"]);
 
 /* Per-node timelines survive tab switches (until the page reloads). */
-const memory = { timelines: new Map(), seen: new Set(), seenOrder: [], presenter: false };
+const memory = { timelines: new Map(), seen: new Set(), seenOrder: [], presenter: false, firstSeen: new Map() };
+
+const LOADED_AT = Date.now();
+
+/** True when this browser saw a state begin (not merely found it at load) less than ms ago. */
+function fresh(key, ms) {
+  if (!memory.firstSeen.has(key)) {
+    memory.firstSeen.set(key, Date.now());
+    if (memory.firstSeen.size > 200) memory.firstSeen.delete(memory.firstSeen.keys().next().value);
+  }
+  const at = memory.firstSeen.get(key);
+  return at > LOADED_AT + 2500 && Date.now() - at < ms;
+}
 
 /* ------------------------------------------------------------ event words */
 
@@ -127,9 +134,9 @@ function eventWord(e) {
     case "user_reply": return a.version ? `trả lời khách bằng v${a.version} (máy ${a.served_by})` : "";
     case "serve": return a.shadow === "True" ? "" : `trả lời câu hỏi bằng v${a.version}`;
     case "lease_wait": return `chờ lease ${a.seconds} s`;
-    case "origin_unreachable": return "không xác nhận được với Raft: báo bận";
+    case "origin_unreachable": return "không xác nhận được với Raft, báo bận";
     case "leader_elected": case "became_leader": return `thành leader nhiệm kỳ ${a.term || ""}`.trim();
-    case "prepare_reply": return a.ready === "False" || a.vote === "no" ? "rào: CHƯA SẴN SÀNG" : "rào: SẴN SÀNG";
+    case "prepare_reply": case "tpc_vote": return a.ready === "False" || a.vote === "no" ? "rào: chưa sẵn sàng" : "rào: sẵn sàng";
     case "chunk_done": return `đủ khối v${a.version || ""}`;
     case "version_complete": return `đủ khối ${String(a.versions || a.version || "").replace(/[[\]\s]/g, "").split(",").filter(Boolean).map((v) => "v" + v).join(", ")}`;
     case "app_load": return `nạp v${a.version} vào ứng dụng${a.role === "prepare" ? " (chuẩn bị chốt)" : a.role === "trial" ? " (thử)" : ""}`;
@@ -148,13 +155,11 @@ function eventWord(e) {
     case "judge_unavailable": case "judge_blocked": return "không gọi được giám khảo";
     case "judge_switched": return `đổi giám khảo: ${a.judge || a.kind || ""}`;
     case "eval_answers": return "nhận câu trả lời bộ đề";
-    case "tpc_vote": return a.ready === "False" || a.vote === "no" ? "rào: CHƯA SẴN SÀNG" : "rào: SẴN SÀNG";
     case "tpc_broadcast": return "gửi quyết định rào";
     case "tpc_waiting_quorum": return "rào chờ đủ máy";
     case "raft_role": return a.role ? `vai Raft: ${a.role}` : "";
-    case "raft_leader": return `leader Raft${a.term ? ` nhiệm kỳ ${a.term}` : ""}`;
+    case "raft_leader": return `leader Raft${a.term ? `, nhiệm kỳ ${a.term}` : ""}`;
     case "raft_election": return `ứng cử nhiệm kỳ ${a.term || ""}`.trim();
-    case "raft_vote": return "";
     case "quarantine": case "quarantined": return "bị cách ly";
     case "quarantine_lifted": return "hết cách ly";
     case "node_killed": return "bị tắt";
@@ -165,12 +170,195 @@ function eventWord(e) {
     case "stale_view_refused": return "từ chối dữ liệu cũ";
     case "partition": return "mạng bị chia";
     case "heal": return "mạng nối lại";
-    case "shadow_reply": case "pair_collected": case "review_collected": case "blob_gc": case "sync_error":
-    case "stale_notice_ignored": case "stale_leader_ignored": case "leader_follow": case "raft_follow": return "";
     case "revoked": case "death_applied": return `xoá v${a.version || ""} (thu hồi)`;
-    case "peer_state": case "state_snapshot": case "heartbeat": case "raft_committed": return "";
     default: return "";
   }
+}
+
+/** Story labels in the screen's own words: sentence case, no " · ". */
+function normLabel(s) {
+  let t = String(s || "").trim();
+  if (/^PREPARE\b/.test(t)) return "hỏi sẵn sàng";
+  t = t.replace(/^AppendEntries\s*/, "ghi Raft ").replace(/^RequestVote/, "xin phiếu");
+  t = t.replace(/\s+·\s+/g, ", ");
+  t = t.replace(/\p{Lu}{2,}(?:\s+\p{Lu}{2,})*/gu, (w) => w.toLowerCase());
+  return t;
+}
+
+/* ------------------------------------------------------------ node views */
+
+/** A download ring in the version colour; versions past the fixed palette (grey) use the data colour. */
+const ringColor = (v) => (versionColor(v) === VERSION_OTHER ? "var(--accent)" : versionColor(v));
+
+/** What every node of the diagram shows now: status parts, version dot, ring, crown, off / cut. */
+function nodeViews(f, topo) {
+  const out = {};
+  const raft = f.raft || {};
+  const cur = Number(raft.current) || 0;
+  const list = releases(f);
+  const fl = inFlight(list);
+  const newest = list[0] || null;
+  const tx = raft.open_tx || null;
+  const trialV = Number(raft.trial) || 0;
+  const leaders = {};
+  for (const r of raft.rooms || []) leaders[r.room] = r.leader;
+  const isolated = new Set(f.isolated || []);
+
+  for (const o of f.origins || []) {
+    const off = !o.alive;
+    const cut = !off && (!!o.cut || isolated.has(o.id));
+    let parts;
+    if (off) parts = [{ t: "tắt", tone: "critical" }];
+    else if (cut) parts = [{ t: "bị cô lập", tone: "critical" }];
+    else if (o.role === "leader") parts = [{ t: "leader", tone: "strong" }, { t: `nhiệm kỳ ${o.term}`, tone: "muted" }];
+    else if (o.role === "candidate") parts = [{ t: "ứng cử", tone: "warning" }, { t: `nhiệm kỳ ${o.term}`, tone: "muted" }];
+    else parts = [{ t: "follower", tone: "muted" }];
+    out[o.id] = { parts, lead: o.role === "leader" && !off && !cut, off, cut };
+  }
+
+  for (const p of f.peers || []) {
+    const v = Number(p.active) || 0;
+    const off = !p.alive;
+    const cut = !off && (!!p.cut || isolated.has(p.id));
+    const dead = (p.dead || []).map(Number);
+    const prog = p.progress || {};
+    let dl = null;
+    for (const key of Object.keys(prog).sort((a, b) => Number(b) - Number(a))) {
+      const [have, total] = prog[key] || [0, 0];
+      if (Number(key) > v && !dead.includes(Number(key)) && have < total) {
+        dl = { v: Number(key), have, total };
+        break;
+      }
+    }
+    const loaded = (p.loaded || []).map(Number);
+    const has = (x) => { const pr = prog[x]; return !!(pr && pr[1] > 0 && pr[0] >= pr[1]); };
+    let parts = [];
+    let ring = null;
+    if (off) parts = [{ t: "tắt", tone: "critical" }];
+    else if (cut) parts = [{ t: "bị cô lập", tone: "critical" }];
+    else if (tx && v !== tx.version) {
+      const pr = prog[tx.version];
+      if (has(tx.version)) parts = [{ t: "sẵn sàng ✓", tone: "good" }];
+      else if (pr && pr[1]) {
+        parts = [{ t: `tải ${pr[0]}/${pr[1]}`, tone: "strong" }];
+        ring = { p: pr[0] / pr[1], c: ringColor(tx.version) };
+      } else parts = [{ t: "chờ khối", tone: "warning" }];
+    } else if (dl) {
+      parts = [{ t: `tải ${dl.have}/${dl.total}`, tone: "strong" }];
+      ring = { p: dl.have / dl.total, c: ringColor(dl.v) };
+    } else if (trialV && trialV !== v && loaded.includes(trialV)) parts = [{ t: `chạy thử v${trialV}`, tone: "warning" }];
+    else if (p.quarantined) parts = [{ t: "cách ly", tone: "warning" }];
+    else if (p.stalled) parts = [{ t: "kẹt tải", tone: "warning" }];
+    else if (p.slow) parts = [{ t: "chậm", tone: "muted" }];
+    else if (trialV && trialV > v && has(trialV)) parts = [{ t: `có sẵn v${trialV}`, tone: "muted" }];
+    else if (!v) parts = [{ t: "chưa có bản", tone: "muted" }];
+    else if (cur && v !== cur) parts = [{ t: `chạy v${v}`, tone: "strong" }];
+    out[p.id] = { parts, vc: !off && v ? versionColor(v) : null, ring, lead: leaders[p.group] === p.id && !off, off, cut, v };
+  }
+
+  let asked = 0;
+  for (const g of f.gateways || []) {
+    const off = g.alive === false;
+    const cut = !off && (!!g.cut || isolated.has(g.id));
+    asked += Number(g.delivered) || 0;
+    let parts;
+    if (off) parts = [{ t: "tắt", tone: "critical" }];
+    else if (cut) parts = [{ t: "bị cô lập", tone: "critical" }];
+    else parts = g.current ? [{ t: `v${g.current}`, tone: "strong" }, { t: `${g.delivered || 0} câu`, tone: "muted" }] : [{ t: "chưa có bản", tone: "muted" }];
+    out[g.id] = { parts, vc: !off && g.current ? versionColor(g.current) : null, off, cut };
+  }
+
+  const val = f.validator || {};
+  const vid = (topo && topo.validator) || val.id || "validator";
+  const judging = fl && (fl.stage === "trial" || fl.stage === "judging") ? fl : null;
+  {
+    const off = val.alive === false;
+    const cut = !off && (!!val.cut || isolated.has(vid));
+    let parts;
+    if (off) parts = [{ t: "tắt", tone: "critical" }];
+    else if (cut) parts = [{ t: "bị cô lập", tone: "critical" }];
+    else if (val.blocked) parts = [{ t: "giám khảo lỗi", tone: "critical" }];
+    else if (judging) {
+      const ev = judging.eval;
+      if (!ev || !ev.stage || ev.stage === "waiting") parts = [{ t: "chờ máy thử", tone: "muted" }];
+      else if (ev.stage === "reading") parts = [{ t: "đọc bộ đề", tone: "strong" }];
+      else if (ev.total && ev.answered < ev.total) parts = [{ t: `hỏi ${ev.answered}/${ev.total} câu`, tone: "strong" }];
+      else parts = [{ t: "gửi chấm", tone: "strong" }];
+    } else if (newest && newest.decided) parts = [{ t: `đã ký v${newest.v}`, tone: "muted" }];
+    else parts = [{ t: "chờ bản mới", tone: "muted" }];
+    out[vid] = { parts, vc: judging ? versionColor(judging.v) : null, off, cut };
+  }
+  {
+    const d = fl && fl.decided ? fl.decided : newest && newest.decided && !fl ? newest.decided : null;
+    let parts;
+    if (judging && !judging.decided) {
+      const st = judging.eval && judging.eval.stage;
+      parts = st === "judging" || st === "judged" || st === "asking"
+        ? [{ t: "đang chấm", tone: "strong" }]
+        : [{ t: val.judge || "chờ validator", tone: "muted" }];
+    } else if (d) {
+      const pass = d.verdict === "pass";
+      parts = [{ t: `${pass ? "đạt" : "trượt"} ${d.passed}/${d.total}`, tone: pass ? "good" : "critical" }];
+    } else parts = [{ t: val.judge || "chờ validator", tone: "muted" }];
+    out[topo.judge || "judge"] = { parts };
+  }
+  out[topo.publisher || "publisher"] = {
+    parts: fl ? [{ t: `đang phát v${fl.v}`, tone: "strong" }] : newest ? [{ t: `bản gần nhất v${newest.v}`, tone: "muted" }] : [],
+    vc: fl ? versionColor(fl.v) : null,
+  };
+  out.customer = { parts: [{ t: `${asked} câu đã hỏi`, tone: "muted" }] };
+  return out;
+}
+
+/* ---------------------------------------------------------------- banner */
+
+/** The one sentence at the top: { tone, text }. */
+function bannerOf(f) {
+  const raft = f.raft || {};
+  const list = releases(f);
+  const fl = inFlight(list);
+  const newest = list[0] || null;
+  const cur = Number(raft.current) || 0;
+  const leader = raft.leader || "";
+  const trialRoom = f.trial_group || "A";
+  const iso = (f.isolated || []).filter(Boolean);
+  const peers = (f.peers || []).filter((p) => p.alive);
+  const onCur = peers.filter((p) => Number(p.active) === cur).length;
+  const pre = iso.length ? `${iso.join(", ")} đang bị cô lập. ` : "";
+  const leaderNew = !!leader && fresh(`leader:${leader}:${raft.term}`, 45000);
+
+  if (!list.length && !cur) return { tone: "", text: `${pre}Chưa có phiên bản nào. Phát hành bản đầu tiên ở màn hình Quản trị phát hành.` };
+  if (!leader) return { tone: "warning", text: `${pre}Kho gốc đang bầu leader mới. Cổng vẫn trả lời bằng ${cur ? `v${cur}` : "bản cũ"}.` };
+  if (fl) {
+    const v = `v${fl.v}`;
+    const ev = fl.eval;
+    let text;
+    switch (fl.stage) {
+      case "uploaded": text = `${v} vừa vào kho gốc và đang được đưa sang phòng thử ${trialRoom}.`; break;
+      case "trial":
+      case "judging":
+        if (ev && ev.total && ev.answered < ev.total) text = `${v} đang thử ở phòng ${trialRoom}, validator đã hỏi ${ev.answered}/${ev.total} câu.`;
+        else if (ev && (ev.stage === "judging" || ev.stage === "judged" || ev.stage === "asking")) text = `${v} đang thử ở phòng ${trialRoom}, giám khảo đang chấm ${ev.total || ""} câu.`.replace("  ", " ");
+        else text = `${v} đang được nạp vào máy thử ở phòng ${trialRoom}.`;
+        break;
+      case "approved": text = fl.decided ? `${v} đạt ${fl.decided.passed}/${fl.decided.total}. Kho gốc sắp hỏi cả đội máy đã sẵn sàng chưa.` : `${v} đã được duyệt. Kho gốc sắp hỏi cả đội máy đã sẵn sàng chưa.`; break;
+      case "barrier": text = `${v} đang chốt: ${fl.ready}/${(fl.tx && fl.tx.participants) || peers.length} máy đã đủ khối và sẵn sàng.`; break;
+      default: text = `${v} đang được phát hành.`;
+    }
+    return { tone: iso.length ? "critical" : "accent", text: pre + text };
+  }
+  const lead = leaderNew ? `Leader mới là ${leader} (nhiệm kỳ ${raft.term}).` : `Leader là ${leader} (nhiệm kỳ ${raft.term}).`;
+  if (iso.length) return { tone: "critical", text: `${pre}${lead} Đội máy vẫn chạy v${cur}.` };
+  if (newest && newest.stage === "revoked" && fresh(`revoked:${newest.v}:${newest.index}`, 120000)) {
+    const d = newest.decided;
+    const why = d && d.verdict !== "pass" ? ` vì trượt ${d.passed}/${d.total}` : "";
+    return { tone: "critical", text: `${pre}v${newest.v} bị thu hồi${why}. Đội máy vẫn chạy v${cur}.` };
+  }
+  if (newest && newest.stage === "current" && fresh(`current:${newest.v}:${newest.stateIndex}`, 20000)) {
+    return { tone: "good", text: `v${newest.v} vừa thành bản hiện hành trên ${onCur}/${peers.length} máy.` };
+  }
+  if (leaderNew) return { tone: "warning", text: `${lead} Đội máy vẫn chạy v${cur}.` };
+  return { tone: "good", text: `Ổn định: v${cur} là bản hiện hành trên ${onCur}/${peers.length} máy. ${lead}` };
 }
 
 /* ------------------------------------------------------------------- view */
@@ -191,12 +379,14 @@ export function mount(container, ctx = {}) {
   const show = (node, on) => { if (node.hidden === on) node.hidden = !on; };
 
   /* ---- header */
-  const facts = el("div", { class: "sy-facts" });
+  const bannerDot = el("span", { class: "status-dot", "aria-hidden": "true" });
+  const bannerText = el("span");
+  const banner = el("div", { class: "sy-banner", role: "status", "aria-live": "polite" }, bannerDot, bannerText);
+  const mode = el("span", { class: "sy-mode" });
   const presBtn = el("button", { class: "btn btn--ghost btn--sm", type: "button", onclick: () => setPresenter(!memory.presenter) });
-  container.append(el("header", { class: "sy-head" }, el("h1", ctx.title || "Hệ thống"), facts, el("span", { class: "spacer" }), presBtn));
+  container.append(el("header", { class: "sy-head" }, el("h1", ctx.title || "Hệ thống"), banner, mode, presBtn));
 
-  /* ---- stage + drawer */
-  const host = el("div", { class: "v-demo sy-host" });
+  /* ---- diagram + drawer */
   const drTitle = el("div", { class: "sy-dr-title" });
   const drSub = el("div", { class: "sy-dr-sub" });
   const drNow = el("div", { class: "sy-dr-now" });
@@ -206,14 +396,16 @@ export function mount(container, ctx = {}) {
     el("div", { class: "sy-dr-head" }, el("div", { style: "flex: 1 1 auto; min-width: 0" }, drTitle, drSub),
       el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng", onclick: () => openDrawer("") }, icon("x", 14))),
     drNow, drEmpty, drList);
-  const main = el("div", { class: "sy-main" }, host, drawer);
-  const stage = createStage(host, { onCard: (id) => openDrawer(drawerId === id ? "" : id) });
+  const main = el("div", { class: "sy-main" });
+  const diagram = createDiagram(main, { onNode: (id) => openDrawer(drawerId === id ? "" : id) });
+  main.append(drawer);
+  const legendRow = el("div", { class: "dg-legend sy-legend", "aria-label": "Chú giải" });
 
   /* ---- strip */
   const line = el("div", { class: "sy-line", "aria-live": "polite" });
   const inv = el("div", { class: "sy-inv", "aria-label": "Bất biến" });
   const foot = el("footer", { class: "sy-foot" }, line, inv);
-  container.append(main, foot);
+  container.append(main, legendRow, foot);
 
   function setPresenter(on) {
     memory.presenter = !!on;
@@ -262,12 +454,20 @@ export function mount(container, ctx = {}) {
     return fresh;
   }
 
-  /* ---- arrows from frame changes */
+  /* ---- flows from frame changes */
   function leaderOf(f) { return (f.raft && f.raft.leader) || ((f.origins || []).find((o) => o.leader) || {}).id || ""; }
+
+  /** A story / flow endpoint as a diagram node id. */
+  function nodeId(id, f) {
+    if (id === "@origin" || id === "@push") return leaderOf(f) || ((f.origins || [])[0] || {}).id || "";
+    if (id === "_client" || id === "client") return "customer";
+    return id;
+  }
 
   function diff(f, fresh) {
     const raft = f.raft || {};
     const val = f.validator || {};
+    const vid = val.id || "validator";
     const peers = (f.peers || []).filter((p) => p.alive);
     const peerIds = peers.map((p) => p.id);
     const gws = (f.gateways || []).filter((g) => g.alive !== false).map((g) => g.id);
@@ -302,13 +502,12 @@ export function mount(container, ctx = {}) {
     let n = 0;
     const msg = (from, to, label, mk, w = 0, v) => ({ id: `m${now}-${n++}`, from, to: [].concat(to).filter(Boolean), label, mk, w, v });
 
-    // a new version: manifest to the leader, replicated
-    for (const [v, st] of cur.versions) {
+    // a new version: the package to the leader, replicated by Raft
+    for (const [v] of cur.versions) {
       if (prev.versions.has(v)) continue;
       const row = (raft.versions || []).find((r) => r.version === v) || {};
-      add(msg("publisher", leader, `manifest v${v}`, "upload", 0, v), msg(leader, others, `AppendEntries #${row.index || ""}`, "raft", 1));
+      add(msg("publisher", leader, `gói v${v}`, "upload", 0, v), msg(leader, others, `ghi Raft #${row.index || ""}`, "append", 1));
       touch(["publisher", leader, ...others]);
-      if (st === "dead") continue;
     }
     // trial room
     if (cur.trial && cur.trial !== prev.trial) {
@@ -320,11 +519,11 @@ export function mount(container, ctx = {}) {
     for (const [v, a] of Object.entries(cur.answered)) {
       const was = prev.answered[v];
       if (was === undefined && appHost) {
-        add(msg(f.validator && f.validator.id || "validator", appHost, "câu hỏi bộ đề", "eval", 0, Number(v)));
-        touch(["validator", appHost]);
+        add(msg(vid, appHost, "câu hỏi bộ đề", "eval", 0, Number(v)));
+        touch([vid, appHost]);
       } else if (a > (was || 0) && appHost && now - (prev.evalAt || 0) > 1500) {
-        add(msg(appHost, f.validator && f.validator.id || "validator", `trả lời ${a}`, "eval", 0, Number(v)));
-        touch(["validator", appHost]);
+        add(msg(vid, appHost, "câu hỏi bộ đề", "eval", 0, Number(v)), msg(appHost, vid, `đã trả lời ${a}`, "eval-reply", 1, Number(v)));
+        touch([vid, appHost]);
         cur.evalAt = now;
       }
     }
@@ -334,44 +533,43 @@ export function mount(container, ctx = {}) {
       if (prev.decided.has(v)) continue;
       const d = (val.decided || {})[v] || {};
       const pass = d.verdict === "pass";
-      const vid = (f.validator && f.validator.id) || "validator";
-      add(msg(vid, "judge", `chấm ${d.total || ""} mục`, "judge", 0),
-        msg("judge", vid, `${pass ? "ĐẠT" : "TRƯỢT"} ${d.passed}/${d.total}`, pass ? "verdict-pass" : "verdict-fail", 1),
-        msg(vid, leader, `phán quyết ${pass ? "ĐẠT" : "TRƯỢT"} (ký)`, pass ? "verdict-pass" : "verdict-fail", 2));
+      add(msg(vid, "judge", `chấm ${d.total || ""} câu`, "judge", 0),
+        msg("judge", vid, `${pass ? "đạt" : "trượt"} ${d.passed}/${d.total}`, pass ? "verdict-pass" : "verdict-fail", 1),
+        msg(vid, leader, `phán quyết: ${pass ? "đạt" : "trượt"}`, pass ? "verdict-pass" : "verdict-fail", 2));
       touch([vid, "judge", leader]);
     }
-    // barrier opens: PREPARE
+    // barrier opens
     if (cur.openTx && cur.openTx !== prev.openTx) {
-      add(msg(leader, peerIds, `PREPARE ${cur.openTx}`, "prepare", 0, raft.open_tx && raft.open_tx.version));
+      add(msg(leader, peerIds, "hỏi sẵn sàng", "prepare", 0, raft.open_tx && raft.open_tx.version));
       touch([leader, ...peerIds]);
     }
     // votes (a machine that just has every chunk while the barrier is open)
     if (cur.openTx) {
       const fresh2 = [...cur.ready].filter((id) => !(prev.openTx === cur.openTx && prev.ready.has(id)));
       if (fresh2.length) {
-        add(...fresh2.map((id) => msg(id, leader, "SẴN SÀNG", "vote-yes", 0)));
+        add(...fresh2.map((id) => msg(id, leader, "sẵn sàng", "vote-yes", 0)));
         touch(fresh2);
       }
     }
     // commit
     if (cur.decision && cur.decision !== prev.decision) {
       const v = raft.last_tx && raft.last_tx.version;
-      add(msg(leader, peerIds, `COMMIT #${cur.decision}`, "commit-tx", 0, v), msg(leader, gws, `hiện hành v${v} #${cur.decision}`, "commit-tx", 1, v));
+      add(msg(leader, peerIds, `chốt #${cur.decision}`, "commit-tx", 0, v), msg(leader, gws, `hiện hành v${v}`, "commit-tx", 1, v));
       touch([leader, ...peerIds, ...gws]);
     }
     if (cur.abort && cur.abort !== prev.abort) {
-      add(msg(leader, peerIds, `HUỶ ${cur.abort}`, "abort-tx", 0));
+      add(msg(leader, peerIds, "huỷ rào", "abort-tx", 0));
       touch([leader]);
     }
     // revocation
     for (const v of cur.deaths) {
       if (prev.deaths.has(v)) continue;
-      add(msg(leader, [...peerIds, ...gws], `thu hồi v${v}`, "revoke", 0, v));
+      add(msg(leader, [...peerIds, ...gws], `cờ thu hồi v${v}`, "revoke", 0, v));
       touch([leader, ...peerIds, ...gws]);
     }
     // a new Raft leader
     if (cur.leader && prev.leader && cur.leader !== prev.leader) {
-      add(msg(cur.leader, others, `leader mới · nhiệm kỳ ${cur.term}`, "raft", 0));
+      add(msg(cur.leader, others, `leader mới, nhiệm kỳ ${cur.term}`, "raft", 0));
       touch([cur.leader]);
     }
     // chunk transfers
@@ -379,31 +577,39 @@ export function mount(container, ctx = {}) {
       const pairs = new Map();
       for (const x of f.flows || []) {
         if (!(x.seq > prev.flowSeq) || !x.src || !x.dst) continue;
-        const k = `${x.src}>${x.dst}`;
-        const p = pairs.get(k) || { from: x.src, to: x.dst, n: 0, v: x.version, kind: x.kind };
+        const from = nodeId(x.src, f);
+        const to = nodeId(x.dst, f);
+        if (!from || !to || from === to) continue;
+        const k = `${from}>${to}`;
+        const p = pairs.get(k) || { from, to, n: 0, v: x.version, kind: x.kind };
         p.n += 1;
         pairs.set(k, p);
       }
       const list = [...pairs.values()].sort((a, b) => b.n - a.n).slice(0, 14);
       if (list.length) {
-        add(...list.map((p) => Object.assign(msg(p.from, p.to, `${p.n} khối`, "chunk", 0, p.v), { n: p.n })));
+        add(...list.map((p) => Object.assign(msg(p.from, p.to, `${p.n} khối`, p.kind === "upload" ? "upload" : "chunk", 0, p.v), { n: p.n })));
         touch(list.flatMap((p) => [p.from, p.to]));
       }
     }
-    // customer questions (at most one pair every ~1.5 s)
-    if (now - lastChat > 1500) {
+    // customer questions (one round trip every few seconds at most)
+    let chat = null;
+    if (now - lastChat > CHAT_GAP_MS) {
       const reply = fresh.filter((e) => e.ev === "user_reply").pop();
       if (reply) {
         const a = kv(reply.text);
         if (a.served_by && a.version) {
           lastChat = now;
-          add(msg(reply.node, a.served_by, "câu hỏi khách", "ask", 0), msg(a.served_by, reply.node, `trả lời v${a.version}`, "read", 1, Number(a.version)));
-          touch([reply.node, a.served_by]);
+          const gw = reply.node;
+          const v = Number(a.version);
+          chat = [msg("customer", gw, "câu hỏi", "ask", 0), msg(gw, a.served_by, "", "ask", 1),
+            msg(a.served_by, gw, `trả lời v${v}`, "read", 2, v), msg(gw, "customer", "", "read", 3, v)];
+          touch([gw, a.served_by, "customer"]);
         }
       }
     }
     prev = cur;
     if (groups.length && !storyActive()) enqueue(groups.filter((g) => g.length));
+    if (chat) enqueue([chat]);
   }
 
   function touch(ids) {
@@ -411,7 +617,7 @@ export function mount(container, ctx = {}) {
     for (const id of ids) if (id) touched.set(id, until);
   }
 
-  /* ---- arrows from the scene story (while a scene runs) */
+  /* ---- flows from the scene story (while a scene or a release trace runs) */
   function storyActive() {
     return !!(live && live.trace && live.trace.status === "running" && STORY.data && STORY.data.id === live.trace.id);
   }
@@ -423,16 +629,21 @@ export function mount(container, ctx = {}) {
     const beats = (s.beats || []).filter((b) => b.k > storyK.k);
     if (!beats.length) return;
     storyK.k = Math.max(...beats.map((b) => b.k));
-    const pick = beats.filter((b) => (b.messages || []).length && b.ph !== "setup").pop();
-    if (!pick) return;
-    enqueue([pick.messages.map((m) => Object.assign({}, m))]);
-    touch(pick.focus || []);
+    // every new beat in order (a fast run can bring several at once); the queue keeps the newest
+    const picks = beats.filter((b) => (b.messages || []).length && b.ph !== "setup");
+    const groups = picks.map((b) => b.messages.map((m) => Object.assign({}, m, {
+      from: nodeId(m.from, live),
+      to: [].concat(m.to || []).map((x) => nodeId(x, live)).filter((x) => x && x !== nodeId(m.from, live)),
+      label: normLabel(m.label),
+    })).filter((m) => m.from && m.to.length && !STORY_NOISE.has(m.mk))).filter((g) => g.length);
+    if (groups.length) enqueue(groups);
+    for (const b of picks) touch((b.focus || []).map((x) => nodeId(x, live)));
   }
 
-  /* ---- drawing queue: groups play one after the other as waves, at most ~1 batch per 0.9 s */
+  /* ---- drawing queue: groups play one after the other */
   function enqueue(groups) {
     for (const g of groups) if (g.length) queue.push(g);
-    if (queue.length > 6) queue.splice(0, queue.length - 6);
+    if (queue.length > 10) queue.splice(0, queue.length - 10);
     pump();
   }
 
@@ -443,101 +654,31 @@ export function mount(container, ctx = {}) {
       setTimeout(pump, wait);
       return;
     }
-    const batch = queue.splice(0, 3);
+    const batch = queue.splice(0, queue.length > 6 ? 3 : 2);
     const msgs = [];
     let base = 0;
     for (const g of batch) {
       let top = 0;
       for (const m of g) {
-        const w = Math.min(3, base + (m.w || 0));
+        const w = Math.min(5, base + (m.w || 0));
         msgs.push(Object.assign({}, m, { w }));
         top = Math.max(top, w);
       }
-      base = Math.min(3, top + 1);
+      base = Math.min(5, top + 1);
     }
     playedAt = performance.now();
-    playing = stage.play(msgs, {
-      D: 0.65, gap: 0.12, instant: prefersReducedMotion(),
-      onDone: () => { playing = null; setTimeout(pump, 0); },
+    const token = { ctl: null };
+    playing = token;
+    const ctl = diagram.play(msgs, {
+      instant: prefersReducedMotion(),
+      onDone: () => {
+        if (playing !== token) return;
+        playing = null;
+        playedAt = performance.now();
+        setTimeout(pump, 0);
+      },
     });
-    if (!playing || prefersReducedMotion()) { playing = null; setTimeout(pump, 0); }
-  }
-
-  /* ---- card states */
-  function augment(f, states) {
-    const raft = f.raft || {};
-    const val = f.validator || {};
-    const list = releases(f);
-    const fl = inFlight(list);
-    const newest = list[0] || null;
-    const tx = raft.open_tx || null;
-    const done = raft.last_tx && raft.last_tx.state === "commit" ? raft.last_tx : null;
-    const freshDead = newest && newest.stage === "revoked" ? newest.v : 0;
-    for (const p of f.peers || []) {
-      const s = states[p.id];
-      if (!s) continue;
-      s.dead = (s.dead || []).filter((v) => v === freshDead);
-      if (tx && p.alive) {
-        const pr = (p.progress || {})[tx.version];
-        const ready = pr && pr[1] > 0 && pr[0] >= pr[1];
-        s.tpc = { st: ready ? "ready" : "wait", tx: tx.txid, v: tx.version };
-      } else if (done && Number(p.active) === done.version && fl == null && newest && newest.v === done.version && newest.stage === "current") {
-        s.tpc = { st: "done", tx: done.txid, v: done.version };
-      }
-      const tl = memory.timelines.get(p.id);
-      s.last = tl && tl.length ? tl[tl.length - 1].text : "";
-    }
-    for (const o of f.origins || []) {
-      const s = states[o.id];
-      if (!s) continue;
-      const tl = memory.timelines.get(o.id);
-      s.last = tl && tl.length ? tl[tl.length - 1].text : "";
-    }
-    for (const g of f.gateways || []) {
-      const s = states[g.id];
-      if (!s) continue;
-      const tl = memory.timelines.get(g.id);
-      s.last = tl && tl.length ? tl[tl.length - 1].text : "";
-    }
-    const vid = val.id || "validator";
-    const vs = states[vid];
-    const judgeOn = fl && (fl.stage === "judging" || fl.stage === "trial");
-    if (vs) {
-      if (judgeOn) {
-        vs.v = fl.v;
-        const ev = fl.eval;
-        vs.stage = !ev ? "chờ bản thử nạp xong" : ev.stage === "reading" ? "đọc bộ đề" : ev.total && ev.answered < ev.total ? `hỏi bộ đề ${ev.answered}/${ev.total}` : "gửi giám khảo chấm";
-      } else if (newest && newest.decided) {
-        vs.v = newest.v;
-        vs.stage = `đã ký phán quyết v${newest.v}`;
-      }
-      vs.last = val.blocked ? "giám khảo đang bị chặn" : "";
-    }
-    const js = states.judge;
-    if (js) {
-      js.name = val.judge || js.name;
-      const d = fl && fl.decided ? fl.decided : newest && newest.decided ? newest.decided : null;
-      const subj = fl && (fl.decided || judgeOn) ? fl : newest;
-      if (judgeOn && !fl.decided) {
-        js.v = fl.v;
-        js.stage = fl.eval && (fl.eval.stage === "judging" || fl.eval.stage === "judged") ? "đang chấm" : "chờ validator";
-      } else if (d && subj) {
-        js.v = subj.v;
-        js.stage = d.reason ? String(d.reason) : "đã chấm";
-        js.verdict = `${d.verdict === "pass" ? "ĐẠT" : "TRƯỢT"} ${d.passed}/${d.total}`;
-      }
-      js.last = val.blocked ? "bị chặn: không chấm được" : "";
-    }
-    const ps = states.publisher;
-    if (ps) {
-      const bw = f.bandwidth || {};
-      const kb = (f.scale && f.scale.chunk_kb) || 64;
-      ps.v = newest ? newest.v : 0;
-      ps.sent = bw.upload_mb ? Math.round((bw.upload_mb * 1024) / kb) : 0;
-      ps.stage = newest ? `v${newest.v}: ${(STAGE_WORD[newest.stage] || "").toLowerCase()}` : "";
-      ps.last = newest && newest.notes ? newest.notes : "";
-    }
-    return states;
+    token.ctl = ctl;
   }
 
   /* ---- painting */
@@ -550,33 +691,40 @@ export function mount(container, ctx = {}) {
     const f = live;
     const t = topologyFromFrame(f);
     if (t.origins.length || t.rooms.length) {
-      if (stage.setTopology(t)) { playing = null; queue.length = 0; }
+      if (diagram.setTopology(t)) { playing = null; queue.length = 0; legendRow._k = ""; }
       topo = t;
     }
     if (!topo) return;
-    const states = augment(f, statesFromFrame(f, topo));
     const now = performance.now();
     const hot = new Set();
     for (const [id, until] of touched) {
       if (until > now) hot.add(id);
       else touched.delete(id);
     }
-    stage.paint(states, { touched: hot });
-    paintFacts(f);
+    const views = nodeViews(f, topo);
+    diagram.paint(views, { touched: hot });
+    paintHead(f);
+    paintLegend(f);
     paintStrip(f);
-    if (drawerId) paintDrawer(states);
+    if (drawerId) paintDrawer(views);
   }
 
-  function paintFacts(f) {
-    const raft = f.raft || {};
-    const cur = raft.current || 0;
-    const key = `${f.mode}|${cur}|${raft.current_index}|${raft.leader}|${raft.term}`;
-    if (facts._k === key) return;
-    facts._k = key;
-    facts.replaceChildren(
-      el("span", null, el("i", { style: { "--c": versionColor(cur) } }), "Hiện hành ", el("b", null, cur ? `v${cur}` : "—"), raft.current_index ? ` · #${raft.current_index}` : ""),
-      el("span", null, "Leader ", el("b", null, raft.leader || "đang bầu"), raft.term ? ` · nhiệm kỳ ${raft.term}` : ""),
-      el("span", { class: "faint" }, f.mode === "live" ? "Cụm thật" : "Mô phỏng"));
+  function paintHead(f) {
+    const b = bannerOf(f);
+    setText(bannerText, b.text);
+    const cls = `status-dot${b.tone && b.tone !== "accent" ? ` status-dot--${b.tone}` : ""}${b.tone === "accent" ? " is-pulsing" : ""}`;
+    if (bannerDot.className !== cls) bannerDot.className = cls;
+    if (b.tone === "accent") bannerDot.style.setProperty("--dot", "var(--accent)");
+    else bannerDot.style.removeProperty("--dot");
+    setText(mode, f.mode === "live" ? "Cụm thật" : "Mô phỏng");
+  }
+
+  function paintLegend(f) {
+    const cur = Number((f.raft || {}).current) || 0;
+    const k = String(cur);
+    if (legendRow._k === k) return;
+    legendRow._k = k;
+    legendRow.replaceChildren(...legend(cur, versionColor));
   }
 
   function paintStrip(f) {
@@ -606,7 +754,7 @@ export function mount(container, ctx = {}) {
         return el("span", {
           class: ["sy-inv-i", it.state === "fail" && "is-fail"], role: "img",
           "aria-label": `${it.id} ${it.title}: ${it.state === "fail" ? "vi phạm" : it.state === "pass" ? "đạt" : "chưa kiểm"}`,
-          title: `${it.id} · ${it.title}\n${it.state === "fail" ? `Vi phạm ${it.count}` : it.state === "pass" ? `Đạt · đã kiểm ${it.checked}` : "Chưa kiểm"}`,
+          title: `${it.id}: ${it.title}\n${it.state === "fail" ? `Vi phạm ${it.count}` : it.state === "pass" ? `Đạt, đã kiểm ${it.checked}` : "Chưa kiểm"}`,
         }, el("span", { class: `status-dot${tone ? ` status-dot--${tone}` : ""}`, "aria-hidden": "true" }), it.id);
       }));
     }
@@ -615,10 +763,10 @@ export function mount(container, ctx = {}) {
   /* ---- drawer */
   function openDrawer(id) {
     drawerId = id || "";
-    stage.setSelected(drawerId);
+    diagram.setSelected(drawerId);
     show(drawer, !!drawerId);
     drList._k = "";
-    if (drawerId && live && topo) paintDrawer(augment(live, statesFromFrame(live, topo)));
+    if (drawerId && live && topo) paintDrawer(nodeViews(live, topo));
     if (drawerId) backfill();
   }
 
@@ -627,18 +775,18 @@ export function mount(container, ctx = {}) {
   async function backfill() {
     if (performance.now() - backfilledAt < 20000) return;
     backfilledAt = performance.now();
-    const since = Date.now() - 10 * 60 * 1000;
+    const sinceMs = Date.now() - 10 * 60 * 1000;
     let page = null;
     try {
-      const res = await fetch(`/api/story?since=${since}`, { cache: "no-store" });
+      const res = await fetch(`/api/story?since=${sinceMs}`, { cache: "no-store" });
       page = res.ok ? await res.json() : null;
     } catch { page = null; }
     if (!alive || !page || !page.index) return;
-    const base = Number(page.since) || since;
+    const base = Number(page.since) || sinceMs;
     const cutoff = base + (Number(page.now) || 0) * 1000;  // the story covers everything up to here
     for (const [node, lines] of Object.entries(page.index)) {
       const mine = (memory.timelines.get(node) || []).filter((x) => x.at > cutoff);
-      const tl = (lines || []).filter((x) => x && x[2]).map(([, t, text]) => ({ at: base + (Number(t) || 0) * 1000, text: String(text), n: 1 }));
+      const tl = (lines || []).filter((x) => x && x[2]).map(([, t, text]) => ({ at: base + (Number(t) || 0) * 1000, text: normLabel(String(text)), n: 1 }));
       tl.push(...mine);
       tl.sort((a, b) => a.at - b.at);
       if (tl.length > TL_MAX) tl.splice(0, tl.length - TL_MAX);
@@ -648,18 +796,37 @@ export function mount(container, ctx = {}) {
     paint();
   }
 
-  function paintDrawer(states) {
-    const kindOf = kindResolver(topo);
-    const s = states[drawerId] || {};
-    const kind = s.kind || kindOf(drawerId);
-    const vm = cardView(drawerId, s, { openTx: openBarrier(states), kindOf });
-    setText(drTitle, vm.name);
-    setText(drSub, kindWord(kind, s, topo));
-    const parts = [vm.sub, vm.chip && vm.chip.text, vm.l2 && vm.l2.text, vm.l3 && vm.l3.text, ...vm.flags.map((x) => x.text)].filter(Boolean);
-    const nowKey = parts.join(" · ");
+  function kindOf(id) {
+    if (!topo) return "peer";
+    if ((topo.origins || []).includes(id)) return "origin";
+    if ((topo.gateways || []).includes(id)) return "gateway";
+    if (id === topo.validator) return "validator";
+    if (id === "judge" || id === topo.judge) return "judge";
+    if (id === "publisher" || id === topo.publisher) return "publisher";
+    if (id === "customer") return "customer";
+    return "peer";
+  }
+
+  function paintDrawer(views) {
+    const kind = kindOf(drawerId);
+    const v = views[drawerId] || {};
+    const peer = (live.peers || []).find((p) => p.id === drawerId);
+    const names = { publisher: "Người phát hành", judge: "Giám khảo", customer: "Khách hàng", validator: "Validator" };
+    setText(drTitle, names[kind] || drawerId);
+    const room = peer ? { room: peer.group, app: !!peer.app } : null;
+    const peerWord = room ? [`Phòng ${room.room}`, topo && topo.trial === room.room ? "phòng thử" : "", room.app ? "máy chạy trợ lý" : ""].filter(Boolean).join(", ") : "";
+    setText(drSub, kind === "customer" ? "Khách hàng hỏi trợ lý qua cổng" : kind === "peer" ? peerWord : kindWord(kind, room, topo));
+    const facts = [];
+    if (v.off) facts.push("tắt");
+    if (v.cut) facts.push("bị cô lập");
+    if (peer && peer.alive) facts.push(Number(peer.active) ? `đang chạy v${peer.active}` : "chưa chạy bản nào");
+    if (v.lead) facts.push(kind === "origin" ? "leader Raft" : `trưởng phòng ${peer ? peer.group : ""}`.trim());
+    for (const p of v.parts || []) if (p.t && !facts.includes(p.t)) facts.push(p.t);
+    const nowKey = facts.join("|");
     if (drNow._k !== nowKey) {
       drNow._k = nowKey;
-      drNow.replaceChildren(el("b", null, "Bây giờ: "), nowKey || "—");
+      drNow.replaceChildren(...facts.map((t) => el("span", null, t)));
+      show(drNow, facts.length > 0);
     }
     const tl = memory.timelines.get(drawerId) || [];
     const key = `${drawerId}|${tl.length}|${tl.length ? tl[tl.length - 1].at + tl[tl.length - 1].n : 0}`;
@@ -671,17 +838,23 @@ export function mount(container, ctx = {}) {
       el("span", null, x.text, x.n > 1 ? el("span", { class: "faint" }, ` ×${x.n}`) : null))));
   }
 
-  /* ---- resize: drop arrows drawn for the old layout */
+  /* ---- resize: lay the diagram out again */
   let resizeTimer = 0;
   let lastSize = "";
   const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
-    const size = `${Math.round(stage.root.clientWidth)}x${Math.round(stage.root.clientHeight)}`;
+    const size = `${Math.round(diagram.root.clientWidth)}x${Math.round(diagram.root.clientHeight)}`;
     if (size === lastSize) return;
     lastSize = size;
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { if (alive) { stage.clearWires(); playing = null; } }, 150);
+    resizeTimer = setTimeout(() => {
+      if (!alive) return;
+      if (playing && playing.ctl) playing.ctl.cancel();
+      playing = null;
+      diagram.relayout();
+      setTimeout(pump, 0);
+    }, 120);
   }) : null;
-  if (ro) ro.observe(stage.root);
+  if (ro) ro.observe(diagram.root);
 
   const onStory = () => { fromStory(); };
   STORY.onChange = onStory;
@@ -707,7 +880,7 @@ export function mount(container, ctx = {}) {
       document.removeEventListener("keydown", onKey);
       document.documentElement.classList.remove(PRESENTER);
       if (STORY.onChange === onStory) STORY.onChange = null;
-      stage.destroy();
+      diagram.destroy();
     },
   };
 }

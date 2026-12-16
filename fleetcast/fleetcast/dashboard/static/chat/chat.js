@@ -156,7 +156,7 @@ async function loadBrand() {
 function applyBrand(b) {
   if (b.name) {
     ui.brandName.textContent = b.name;
-    document.title = `${b.name} · Hỗ trợ khách hàng`;
+    document.title = `Hỗ trợ khách hàng ${b.name}`;
     if (b.full) ui.brandName.title = String(b.full);
     const letter = String(b.short || b.name).trim().replace(/^[^\p{L}\p{N}]+/u, "").slice(0, b.short ? 2 : 1).toUpperCase() || "H";
     ui.brandMark.textContent = letter;
@@ -179,33 +179,59 @@ function applyBrand(b) {
 
 const rows = new Map();  // msg id → <li>
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+const GLYPHS = {
+  check: '<circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.3 2.4 2.4 4.6-4.9"/>',
+  alert: '<path d="M10.3 4.2 2.8 17.5a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4M12 17h.01"/>',
+  back: '<path d="M4 12a8 8 0 1 0 2.34-5.66L4 8.5"/><path d="M4 4v4.5h4.5"/>',
+};
+function glyph(name) {
+  const s = document.createElementNS(SVG_NS, "svg");
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("fill", "none");
+  s.setAttribute("stroke", "currentColor");
+  s.setAttribute("stroke-width", "2");
+  s.setAttribute("stroke-linecap", "round");
+  s.setAttribute("stroke-linejoin", "round");
+  s.setAttribute("aria-hidden", "true");
+  s.innerHTML = GLYPHS[name] || "";
+  return s;
+}
+
+/** One labelled field of the technical footnote: small label, value in bold. */
+const field = (label, value, cls = "") => h("span", { class: `tf${cls ? " " + cls : ""}` }, label ? h("span", null, label) : null, h("b", null, value));
+
 function techLine(m) {
   if (m.who === "me") return null;
   if (m.error) {
     const tried = (m.tried || []).map((x) => x.gateway).filter(Boolean);
-    return h("span", { class: "tech", title: (m.tried || []).map((x) => `${x.gateway}: ${x.code}${x.message ? " · " + x.message : ""}`).join("\n") || null },
-      h("span", { class: "is-bad" }, "Lỗi"), h("code", null, m.code || "?"),
-      tried.length ? `· đã thử ${tried.join(", ")}` : null,
-      isNum(m.ms) ? `· ${secs(m.ms)}` : null);
+    return h("span", { class: "tech", title: (m.tried || []).map((x) => `${x.gateway}: ${x.code}${x.message ? ", " + x.message : ""}`).join("\n") || null },
+      field("Lỗi", m.code || "?", "tf--bad"),
+      tried.length ? field("Đã thử", tried.join(", ")) : null,
+      isNum(m.ms) ? field("Thời gian", secs(m.ms)) : null);
   }
   const fail = (m.tried || []).filter((x) => x && x.gateway);
-  const via = fail.length ? ` (${fail.map((x) => `${x.gateway} ${x.code === "ORIGIN_UNREACHABLE" ? "bận" : "lỗi"}`).join(", ")})` : "";
-  return h("span", { class: "tech", title: `Raft #${m.raft_index} · máy ${m.served_by} · cổng ${m.gateway}${fail.length ? "\n" + fail.map((x) => `${x.gateway}: ${x.code}`).join("\n") : ""}` },
-    h("span", { class: "tech-dot", style: `background:${versionColor(m.version)}` }),
-    h("span", null, h("b", null, `Phiên bản v${m.version}`), ` · trả lời bởi ${m.served_by || "?"} qua ${m.gateway || "?"}${via} · ${secs(m.ms)} · Raft #${m.raft_index}`),
-    m.back ? h("span", { class: "is-bad" }, "· cũ hơn bản đã thấy") : null);
+  return h("span", { class: "tech", title: fail.length ? fail.map((x) => `${x.gateway}: ${x.code}`).join("\n") : null },
+    h("span", { class: "tf tf--ver" }, h("span", { class: "tech-dot", style: `background:${versionColor(m.version)}` }), h("b", null, `v${m.version}`)),
+    field("Máy", m.served_by || "?"),
+    field("Cổng", m.gateway || "?"),
+    fail.length ? field("Bỏ qua", fail.map((x) => `${x.gateway} ${x.code === "ORIGIN_UNREACHABLE" ? "bận" : "lỗi"}`).join(", "), "tf--warn") : null,
+    field("Thời gian", secs(m.ms)),
+    m.raft_index ? field("Raft", `#${m.raft_index}`) : null,
+    m.back ? h("span", { class: "flag" }, glyph("back"), "Cũ hơn bản đã thấy") : null);
 }
 
 function renderMsg(m, isNew) {
   if (m.who === "div") {
-    return h("li", { class: "divider", role: "separator" },
-      h("span", { class: "tech-dot", style: `background:${versionColor(m.version)}` }),
-      m.first ? h("span", null, "Trả lời bằng phiên bản ", h("b", null, `v${m.version}`))
-        : h("span", null, "Từ đây trả lời bằng phiên bản ", h("b", null, `v${m.version}`)));
+    return h("li", { class: `divider${isNew ? " is-new" : ""}`, role: "separator" },
+      h("span", { class: "divider-in" },
+        h("span", { class: "tech-dot", style: `background:${versionColor(m.version)}` }),
+        m.first ? h("span", null, "Trả lời bằng phiên bản ", h("b", null, `v${m.version}`))
+          : h("span", null, "Từ đây trả lời bằng phiên bản ", h("b", null, `v${m.version}`))));
   }
   const me = m.who === "me";
   const meta = h("div", { class: "msg-meta" },
-    me && m.auto ? h("span", { class: "auto-tag" }, "khách tự hỏi ·") : null,
+    me && m.auto ? h("span", { class: "auto-tag" }, "Khách tự hỏi") : null,
     h("time", { datetime: new Date(m.t).toISOString() }, clock(m.t)),
     techLine(m),
     m.error && !m.retried ? h("button", { class: "retry", type: "button", onclick: () => retry(m) }, "Thử lại") : null);
@@ -270,12 +296,9 @@ function paintChrome() {
   const s = state.stats;
   const back = s.back || 0;
   ui.stats.replaceChildren(...[
-    h("span", null, h("b", null, String(s.answered || 0)), " câu"),
-    h("span", { "aria-hidden": "true" }, "·"),
-    h("span", { class: `stats-dot${back ? " is-bad" : ""}`, "aria-hidden": "true" }),
-    h("span", { class: back ? "bad" : "ok" }, `${back} câu lùi phiên bản`),
-    s.busy ? h("span", { "aria-hidden": "true" }, "·") : null,
-    s.busy ? h("span", null, `${s.busy} lần hệ thống bận`) : null].filter(Boolean));
+    h("span", { class: "stat" }, h("b", null, String(s.answered || 0)), "câu trả lời"),
+    h("span", { class: `stat ${back ? "is-bad" : "is-ok"}` }, glyph(back ? "alert" : "check"), h("b", null, String(back)), "câu lùi phiên bản"),
+    s.busy ? h("span", { class: "stat is-warn" }, glyph("alert"), h("b", null, String(s.busy)), "lần hệ thống bận") : null].filter(Boolean));
 }
 
 function setPresence(kind) {
@@ -302,7 +325,7 @@ function showTyping(on) {
   ui.msgs.append(typingRow);
   typingTimer = setInterval(() => {
     const ms = performance.now() - started;
-    wait.textContent = ms > 1500 ? `đang chờ trả lời · ${Math.floor(ms / 1000)} s` : "";
+    wait.textContent = ms > 1500 ? `Đang chờ trả lời, ${Math.floor(ms / 1000)} s` : "";
   }, 500);
   scrollDown(true);
 }
