@@ -1,0 +1,18 @@
+# Build context is the fleetcast/ directory (see deploy/Dockerfile).
+.venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+.git
+tests
+docs
+runs
+logs
+data
+keys
+deploy/.env
+deploy/keys
+deploy/logs
+deploy/models
+*.env

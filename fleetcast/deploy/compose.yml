@@ -1,0 +1,404 @@
+# FleetCast on one machine: 3 origin nodes, 3 rooms x 4 machines, 2 gateways,
+# 1 validator, the dashboard, the post-release monitor and the Telegram bot
+# (21 containers), plus optional profiles:
+#   tools -> `cli`   (python -m fleetcast <command> inside the cluster network)
+#   llm   -> `llama` (llama.cpp server; set LLAMA_URL=http://llama:8080 to use it)
+# The live demo (real model, short eval set, operator console) adds deploy/compose.demo.yml:
+#   docker compose -f deploy/compose.yml -f deploy/compose.demo.yml --profile llm up -d --build
+#   (docs/demo-live.md; `python scripts/demo_live.py up` does keygen + this command)
+#
+# Run from the fleetcast/ directory (docs: README.md "Chạy bằng Docker"):
+#   python -m fleetcast keygen --key-dir deploy/keys --spec deploy/cluster.json
+#   (writes origin.key, operator.key, validator.key, rollback.key; git ignores deploy/keys/;
+#   on an older setup add only the bot's key: keygen --only rollback with the same flags)
+#   put the Claude API key in deploy/keys/anthropic_api_key (an empty file is fine
+#   with FLEETCAST_JUDGE=rules), and the Telegram bot's token and allowed ids in
+#   deploy/keys/telegram_token and deploy/keys/telegram_chats (empty files = the bot
+#   stays idle; docs/demo-live.md), then:
+#   docker compose -f deploy/compose.yml up -d --build
+#
+# Service names equal the host names in deploy/cluster.json (lower case, port 7000).
+# Keys travel as Docker secrets (files under /run/secrets), not environment
+# variables, so `docker inspect` does not show them (design review, minor item).
+# Each role gets only its own key: origin nodes the origin key, the validator its
+# own key and the API key, the operator tools (cli, dashboard) the operator key, the
+# Telegram bot the rollback key (a rollback to a recent good version or one machine's
+# quarantine, nothing else) and its token.
+name: fleetcast
+
+x-node: &node
+  image: fleetcast:local
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  init: true
+  # SIGINT lets `run` finish cleanly: peers write a state_snapshot event that the
+  # checker needs for I2/I3/I4 end-of-run checks. `docker compose kill` (SIGKILL)
+  # is the crash: no snapshot.
+  stop_signal: SIGINT
+  stop_grace_period: 15s
+
+services:
+  # Raft member + chunk store; the only role that holds the origin key
+  origin-1:
+    <<: *node
+    hostname: origin-1
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "origin-1", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      FLEETCAST_SIGNING_KEY_FILE: /run/secrets/origin_key
+    secrets: [origin_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-origin-1:/data
+
+  origin-2:
+    <<: *node
+    hostname: origin-2
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "origin-2", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      FLEETCAST_SIGNING_KEY_FILE: /run/secrets/origin_key
+    secrets: [origin_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-origin-2:/data
+
+  origin-3:
+    <<: *node
+    hostname: origin-3
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "origin-3", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      FLEETCAST_SIGNING_KEY_FILE: /run/secrets/origin_key
+    secrets: [origin_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-origin-3:/data
+
+  # room A (trial room)
+  a1:
+    <<: *node
+    hostname: a1
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "A1", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-a1:/data
+
+  a2:
+    <<: *node
+    hostname: a2
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "A2", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-a2:/data
+
+  a3:
+    <<: *node
+    hostname: a3
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "A3", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-a3:/data
+
+  # A4 runs the assistant (mock unless LLAMA_URL is set)
+  a4:
+    <<: *node
+    hostname: a4
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "A4", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      LLAMA_URL: ${LLAMA_URL:-}
+      LLAMA_MAX_TOKENS: ${LLAMA_MAX_TOKENS:-160}
+      LLAMA_TIMEOUT: ${LLAMA_TIMEOUT:-30}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-a4:/data
+
+  # room B
+  b1:
+    <<: *node
+    hostname: b1
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "B1", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-b1:/data
+
+  b2:
+    <<: *node
+    hostname: b2
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "B2", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-b2:/data
+
+  b3:
+    <<: *node
+    hostname: b3
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "B3", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-b3:/data
+
+  # B4 runs the assistant (mock unless LLAMA_URL is set)
+  b4:
+    <<: *node
+    hostname: b4
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "B4", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      LLAMA_URL: ${LLAMA_URL:-}
+      LLAMA_MAX_TOKENS: ${LLAMA_MAX_TOKENS:-160}
+      LLAMA_TIMEOUT: ${LLAMA_TIMEOUT:-30}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-b4:/data
+
+  # room C
+  c1:
+    <<: *node
+    hostname: c1
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "C1", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-c1:/data
+
+  c2:
+    <<: *node
+    hostname: c2
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "C2", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-c2:/data
+
+  c3:
+    <<: *node
+    hostname: c3
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "C3", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-c3:/data
+
+  # C4 runs the assistant (mock unless LLAMA_URL is set)
+  c4:
+    <<: *node
+    hostname: c4
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "C4", "--data", "/data", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      LLAMA_URL: ${LLAMA_URL:-}
+      LLAMA_MAX_TOKENS: ${LLAMA_MAX_TOKENS:-160}
+      LLAMA_TIMEOUT: ${LLAMA_TIMEOUT:-30}
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - data-c4:/data
+
+  # stateless version-aware gateway (keeps nothing on disk)
+  gw-1:
+    <<: *node
+    hostname: gw-1
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "gw-1", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      FLEETCAST_MIRROR_FRACTION: ${FLEETCAST_MIRROR_FRACTION:-}  # empty = the spec's value
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+
+  gw-2:
+    <<: *node
+    hostname: gw-2
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "gw-2", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      FLEETCAST_MIRROR_FRACTION: ${FLEETCAST_MIRROR_FRACTION:-}  # empty = the spec's value
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+
+  # release judge: grades the version's published eval set (never user questions),
+  # signs the verdict with its own key and sends it to the Raft leader
+  validator:
+    <<: *node
+    hostname: validator
+    command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "validator", "--logs", "/logs"]
+    environment:
+      FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      FLEETCAST_JUDGE: ${FLEETCAST_JUDGE:-claude}  # claude | rules (offline) | sim
+      FLEETCAST_VALIDATOR_KEY_FILE: /run/secrets/validator_key
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+      FLEETCAST_JUDGE_MODEL:  # optional; default claude-haiku-5-5 (fleetcast/judge.py)
+      FLEETCAST_EVAL_MIN_CASES: ${FLEETCAST_EVAL_MIN_CASES:-10}  # smallest eval set accepted
+      FLEETCAST_EVAL_PARALLEL: ${FLEETCAST_EVAL_PARALLEL:-2}  # eval questions asked at once
+    secrets: [validator_key, anthropic_api_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+
+  # Control screen, reads /logs and talks gRPC to the nodes. Published on
+  # 127.0.0.1 only: it has fault buttons. Override with DASHBOARD_BIND=0.0.0.0.
+  dashboard:
+    <<: *node
+    hostname: dashboard
+    command: ["dashboard", "--mode", "live", "--host", "0.0.0.0", "--port", "8080",
+              "--spec", "/app/deploy/cluster.json", "--logs", "/logs"]
+    ports:
+      - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-8080}:8080"
+    environment:
+      FLEETCAST_OPERATOR_KEY_FILE: /run/secrets/operator_key
+      FLEETCAST_EVAL_PROFILE: ${FLEETCAST_EVAL_PROFILE:-full}  # eval set of console demo releases
+      FLEETCAST_DEMO_WEIGHTS_MB: ${FLEETCAST_DEMO_WEIGHTS_MB:-64}  # stand-in adapter size
+    secrets: [operator_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/upload', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # post-release monitor (outside the core): one probe question from its own bank to each
+  # app host through a gateway every FLEETCAST_MONITOR_INTERVAL s, marked as a probe (never
+  # counted as a customer), graded by hard checks and the judge; alerts are log events
+  # (bug_alert) for the Telegram bot and the dashboard. It holds no key.
+  monitor:
+    <<: *node
+    hostname: monitor
+    command: ["monitor", "--spec", "/app/deploy/cluster.json", "--logs", "/logs"]
+    environment:
+      FLEETCAST_JUDGE: ${FLEETCAST_MONITOR_JUDGE:-rules}  # rules | claude (probes only)
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+      FLEETCAST_MONITOR_INTERVAL: ${FLEETCAST_MONITOR_INTERVAL:-60}  # s between probe rounds
+      FLEETCAST_MONITOR_WINDOW: ${FLEETCAST_MONITOR_WINDOW:-10}  # latest probes of the version
+      FLEETCAST_MONITOR_THRESHOLD: ${FLEETCAST_MONITOR_THRESHOLD:-3}  # wrong ones that alert
+    secrets: [anthropic_api_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+
+  # Telegram bot (outside the core, never on the data path): long polling, alerts with
+  # buttons to the allowed ids, a press = a Raft rollback / quarantine signed with the
+  # rollback key. An empty token file: one log line, then it idles.
+  telebot:
+    <<: *node
+    hostname: telebot
+    command: ["telebot", "--spec", "/app/deploy/cluster.json", "--logs", "/logs"]
+    environment:
+      FLEETCAST_TELEGRAM_TOKEN_FILE: /run/secrets/telegram_token
+      FLEETCAST_TELEGRAM_CHATS_FILE: /run/secrets/telegram_chats
+      FLEETCAST_ROLLBACK_KEY_FILE: /run/secrets/rollback_key
+      FLEETCAST_TELEGRAM_API: ${FLEETCAST_TELEGRAM_API:-}  # empty = https://api.telegram.org
+    secrets: [telegram_token, telegram_chats, rollback_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+
+  # One-off commands inside the cluster network (the spec's host names only
+  # resolve here), e.g.
+  #   docker compose -f deploy/compose.yml --profile tools run --rm cli status --spec /app/deploy/cluster.json
+  cli:
+    <<: *node
+    profiles: ["tools"]
+    command: ["--help"]
+    environment:
+      FLEETCAST_OPERATOR_KEY_FILE: /run/secrets/operator_key
+    secrets: [operator_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+      - packages:/packages
+
+  # Optional real model: llama.cpp's OpenAI-compatible server. It loads a GGUF
+  # from deploy/models/model.gguf on the host; FleetCast only distributes the
+  # prompt file it sends with each request (see docs/upgrades.md).
+  # On a laptop CPU: LLAMA_THREADS cores for the matrix work, LLAMA_PARALLEL slots served at
+  # once (3 app hosts + the validator share it), each slot gets LLAMA_CTX / LLAMA_PARALLEL tokens.
+  llama:
+    profiles: ["llm"]
+    image: ghcr.io/ggml-org/llama.cpp:server
+    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8080",
+              "-t", "${LLAMA_THREADS:-4}", "-c", "${LLAMA_CTX:-4096}", "--parallel", "${LLAMA_PARALLEL:-3}"]
+    volumes:
+      - ./models:/models:ro
+    cpus: ${LLAMA_CPUS:-4}
+    # A quarter of a node's CPU weight: when the model and Raft compete for CPU (a 2-CPU
+    # Docker Desktop), heartbeats win and grading waits, instead of the origins losing
+    # their leader for a minute and electing dozens of terms.
+    cpu_shares: ${LLAMA_CPU_SHARES:-256}
+    mem_limit: ${LLAMA_MEM:-3g}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+secrets:
+  origin_key:
+    file: ./keys/origin.key
+  operator_key:
+    file: ./keys/operator.key
+  validator_key:
+    file: ./keys/validator.key
+  anthropic_api_key:
+    file: ./keys/anthropic_api_key
+  rollback_key:
+    file: ./keys/rollback.key
+  telegram_token:
+    file: ./keys/telegram_token
+  telegram_chats:
+    file: ./keys/telegram_chats
+
+volumes:
+  logs:
+  packages:
+  data-origin-1:
+  data-origin-2:
+  data-origin-3:
+  data-a1:
+  data-a2:
+  data-a3:
+  data-a4:
+  data-b1:
+  data-b2:
+  data-b3:
+  data-b4:
+  data-c1:
+  data-c2:
+  data-c3:
+  data-c4:

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 410" width="720" height="410" font-family="system-ui,-apple-system,Segoe UI,sans-serif" role="img" aria-label="E3 · Byte phải tải khi v2 chỉ khác v1 vài khối">
+<rect width="720" height="410" fill="#ffffff"/>
+<text x="72" y="24" font-size="15" font-weight="600" fill="#191919">E3 · Byte phải tải khi v2 chỉ khác v1 vài khối</text>
+<text x="72" y="42" font-size="12" fill="#666666">Dữ liệu mô phỏng · 12 máy · gói 4 MiB = 64 khối 64 KiB · k = 0: v2 đã đổi 2 lớp, lời nhắc, bộ đề</text>
+<text x="72" y="57" font-size="12" fill="#666666">thêm k khối trọng số · đo được trùng khít lý thuyết</text>
+<line x1="72" x2="580" y1="338.0" y2="338.0" stroke="#e7e7e7"/>
+<text x="64" y="342.0" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">0</text>
+<line x1="72" x2="580" y1="288.8" y2="288.8" stroke="#e7e7e7"/>
+<text x="64" y="292.8" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">1</text>
+<line x1="72" x2="580" y1="239.6" y2="239.6" stroke="#e7e7e7"/>
+<text x="64" y="243.6" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">2</text>
+<line x1="72" x2="580" y1="190.4" y2="190.4" stroke="#e7e7e7"/>
+<text x="64" y="194.4" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">3</text>
+<line x1="72" x2="580" y1="141.2" y2="141.2" stroke="#e7e7e7"/>
+<text x="64" y="145.2" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">4</text>
+<line x1="72" x2="580" y1="92.0" y2="92.0" stroke="#e7e7e7"/>
+<text x="64" y="96.0" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">5</text>
+<line x1="72" x2="580" y1="338" y2="338" stroke="#c2c2c2"/>
+<text x="580" y="390" font-size="11" fill="#666666" text-anchor="end">số khối trọng số bị đổi</text>
+<text x="72" y="84" font-size="11" fill="#666666">MiB mỗi máy tải</text>
+<text x="72.0" y="354" font-size="11" fill="#666666" text-anchor="middle" style="font-variant-numeric:tabular-nums">0</text>
+<text x="79.9" y="354" font-size="11" fill="#666666" text-anchor="middle" style="font-variant-numeric:tabular-nums">1</text>
+<text x="103.8" y="354" font-size="11" fill="#666666" text-anchor="middle" style="font-variant-numeric:tabular-nums">4</text>
+<text x="199.0" y="354" font-size="11" fill="#666666" text-anchor="middle" style="font-variant-numeric:tabular-nums">16</text>
+<text x="326.0" y="354" font-size="11" fill="#666666" text-anchor="middle" style="font-variant-numeric:tabular-nums">32</text>
+<text x="580.0" y="354" font-size="11" fill="#666666" text-anchor="middle" style="font-variant-numeric:tabular-nums">64</text>
+<line x1="72" x2="580" y1="141.0" y2="141.0" stroke="#666666" stroke-dasharray="4 4"/>
+<polyline points="72.0,288.6 79.9,285.5 103.8,279.4 199.0,251.7 326.0,214.8 580.0,141.0" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="72.0" cy="288.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="79.9" cy="285.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="103.8" cy="279.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="199.0" cy="251.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="326.0" cy="214.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="580.0" cy="141.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<polyline points="72.0,288.6 79.9,285.5 103.8,279.4 199.0,251.7 326.0,214.8 580.0,141.0" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="72.0" cy="288.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="79.9" cy="285.5" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="103.8" cy="279.4" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="199.0" cy="251.7" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="326.0" cy="214.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<circle cx="580.0" cy="141.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="586.0" y="145.0" font-size="11" fill="#666666">cả gói</text>
+<text x="588.0" y="158.0" font-size="11" fill="#191919">Đo được = Lý thuyết</text>
+<rect x="72" y="378" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="86" y="387" font-size="11" fill="#666666">Đo được</text>
+<rect x="145" y="378" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="159" y="387" font-size="11" fill="#666666">Lý thuyết</text>
+</svg>

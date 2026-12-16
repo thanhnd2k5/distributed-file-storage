@@ -1,0 +1,14 @@
+fault,relay,release_s,recovery_s,one_room_leader,stuck_in_trial_while_blocked,after_unblock_s,origin_mib,relay_fetches,relay_fallbacks,fallback_reasons,invariants_ok
+không lỗi,False,3.53,0.0,,,,9.76,0,0,0,True
+giết leader Raft,False,4.747,0.333,,,,10.01,0,0,0,True
+giết trưởng nhóm B,False,3.635,0.273,True,,,10.7,0,0,0,True
+cắt đôi nhóm A,False,3.35,0.0,True,,,9.76,0,0,0,True
+cô lập trưởng nhóm A,False,3.714,0.441,True,,,10.26,0,0,0,True
+chặn mạng giám khảo 3 s,False,4.337,0.961,,True,0.961,9.76,0,0,0,True
+không lỗi,True,5.654,0.0,,,,3.25,108,0,0,True
+giết leader Raft,True,5.672,0.28,,,,3.38,108,0,0,True
+giết trưởng nhóm B,True,4.619,0.425,True,,,5.19,89,19,unreachable 19,True
+cắt đôi nhóm A,True,4.712,0.0,True,,,3.25,108,0,0,True
+cô lập trưởng nhóm A,True,4.791,0.428,True,,,3.38,109,2,failed 2,True
+chặn mạng giám khảo 3 s,True,4.814,1.459,,True,1.459,3.25,108,0,0,True
+cắt đường giữa phòng B và C,True,5.602,0.764,,,,5.63,68,40,unreachable 40,True

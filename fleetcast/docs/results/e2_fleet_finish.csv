@@ -1,0 +1,8 @@
+mode,room_link_mibps,machines,file_bytes,p50_s,max_s,max_s_spec_scale,origin_copies,cross_room_copies,relay_fallbacks,fallback_reasons,formula_s
+direct,0.0,30,8392984,47.42,47.971,1535.1,30.0,0.0,0,0,24.0
+flat,0.0,30,8392984,11.153,11.461,366.8,5.04,18.47,0,0,1.5
+fleetcast,0.0,30,8392984,9.493,9.683,309.9,3.0,0.0,0,0,2.4
+fleetcast-relay,0.0,30,8392984,18.283,18.793,601.4,1.0,2.0,0,0,2.67
+flat,5.0,30,8392984,11.647,12.092,386.9,5.29,9.77,0,0,1.5
+fleetcast,5.0,30,8392984,9.53,9.791,313.3,3.0,0.0,0,0,2.4
+fleetcast-relay,5.0,30,8392984,18.313,18.795,601.4,1.02,1.99,2,timeout 2,2.67

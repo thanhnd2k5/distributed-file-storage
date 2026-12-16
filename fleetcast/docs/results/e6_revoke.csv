@@ -1,0 +1,2 @@
+verdict,reason,judge,v3_user_replies,v3_shadow_replies,revoked_s,spread_to_all_live_s,c2_v3_only_chunks_before_off,c2_v3_only_chunks_after,c2_catchup_s,invariants_ok
+fail,"0/20 câu đạt (ngưỡng 80%); trượt điều kiện bắt buộc (price-basic: văn bản hỏng, sai giá, price-pro: văn bản hỏng, sai giá, price-team: văn bản hỏng, sai giá).",hard_checks,0,0,1.601,0.0,18,0,0.032,True

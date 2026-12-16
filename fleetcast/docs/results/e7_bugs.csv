@@ -1,0 +1,14 @@
+bug,enabled,expected_invariant,caught,all_ok,violations
+(none) full story v1→v2→v3,False,all,False,True,
+no_term_check,False,I6,False,True,
+no_term_check,True,I6,True,False,B1 followed room leader B2 from Raft index 2 after index 3 / B1 followed B2 but Raft index 2 assigned A3
+no_rehash,False,I2,False,True,
+no_rehash,True,I2,True,False,A1 stored chunk 979ee27eaf36 whose bytes hash to 34ffcd906975 / A1 holds corrupted chunk 979ee27eaf36 / A2 stored chunk 979ee27eaf36 whose bytes hash to 34ffcd906975
+allow_downgrade,False,I1,False,True,
+allow_downgrade,True,I1,True,False,B1 went from v2 to v1 at Raft index 9 (previous switch at 14) / B1 went from v1 to v2 at Raft index 14 (previous switch at 14)
+ignore_death_cert,False,I3,False,True,
+ignore_death_cert,True,I3,True,False,A1 still holds 2 chunks only used by revoked v3 / A2 still holds 2 chunks only used by revoked v3 / A3 still holds 2 chunks only used by revoked v3
+skip_approval,False,I5,False,True,
+skip_approval,True,I5,True,False,readiness barrier for v2 started at Raft index 12 without an approval before it
+stale_gateway,False,I7,False,True,
+stale_gateway,True,I7,True,False,gw-1 answered v1 to a request that arrived after v2 was committed / gw-1 answered v1 to a request that arrived after v2 was committed / gw-1 answered v1 to a request that arrived after v2 was committed

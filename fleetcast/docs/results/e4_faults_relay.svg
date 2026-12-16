@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 410" width="720" height="410" font-family="system-ui,-apple-system,Segoe UI,sans-serif" role="img" aria-label="E4 · Chịu lỗi giữa lúc phát v2, chế độ relay">
+<rect width="720" height="410" fill="#ffffff"/>
+<text x="72" y="24" font-size="15" font-weight="600" fill="#191919">E4 · Chịu lỗi giữa lúc phát v2, chế độ relay</text>
+<text x="72" y="42" font-size="12" fill="#666666">Dữ liệu mô phỏng · nhịp tim 0,1 s · nghi chết sau 0,2 s · bầu Raft 0,25–0,5 s · máy gửi 4 MiB/s</text>
+<text x="72" y="57" font-size="12" fill="#666666">relay_fallback 1 s</text>
+<line x1="72" x2="580" y1="338.0" y2="338.0" stroke="#e7e7e7"/>
+<text x="64" y="342.0" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">0</text>
+<line x1="72" x2="580" y1="256.0" y2="256.0" stroke="#e7e7e7"/>
+<text x="64" y="260.0" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">2</text>
+<line x1="72" x2="580" y1="174.0" y2="174.0" stroke="#e7e7e7"/>
+<text x="64" y="178.0" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">4</text>
+<line x1="72" x2="580" y1="92.0" y2="92.0" stroke="#e7e7e7"/>
+<text x="64" y="96.0" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric:tabular-nums">6</text>
+<line x1="72" x2="580" y1="338" y2="338" stroke="#c2c2c2"/>
+<text x="580" y="390" font-size="11" fill="#666666" text-anchor="end"></text>
+<text x="72" y="84" font-size="11" fill="#666666">giây</text>
+<path d="M84.0,338 V110.2 Q84.0,106.2 88.0,106.2 H102.3 Q106.3,106.2 106.3,110.2 V338 Z" fill="#257de0"><title>Phát xong (từ lúc phát) không lỗi: 5.7</title></path>
+<text x="95.1" y="101.2" font-size="10" fill="#191919" text-anchor="middle">5.7</text>
+<path d="M108.3,338 V338.0 Q108.3,338.0 108.3,338.0 H130.6 Q130.6,338.0 130.6,338.0 V338 Z" fill="#f47230"><title>Hồi phục (từ lúc gây lỗi) không lỗi: 0</title></path>
+<text x="119.4" y="333.0" font-size="10" fill="#191919" text-anchor="middle">0</text>
+<text x="108.3" y="354" font-size="11" fill="#666666" text-anchor="middle">không lỗi</text>
+<path d="M156.6,338 V109.4 Q156.6,105.4 160.6,105.4 H174.9 Q178.9,105.4 178.9,109.4 V338 Z" fill="#257de0"><title>Phát xong (từ lúc phát) giết leader Raft: 5.7</title></path>
+<text x="167.7" y="100.4" font-size="10" fill="#191919" text-anchor="middle">5.7</text>
+<path d="M180.9,338 V330.5 Q180.9,326.5 184.9,326.5 H199.1 Q203.1,326.5 203.1,330.5 V338 Z" fill="#f47230"><title>Hồi phục (từ lúc gây lỗi) giết leader Raft: 0.28</title></path>
+<text x="192.0" y="321.5" font-size="10" fill="#191919" text-anchor="middle">0.28</text>
+<text x="180.9" y="354" font-size="11" fill="#666666" text-anchor="middle">giết leader</text>
+<text x="180.9" y="367" font-size="11" fill="#666666" text-anchor="middle">Raft</text>
+<path d="M229.1,338 V152.6 Q229.1,148.6 233.1,148.6 H247.4 Q251.4,148.6 251.4,152.6 V338 Z" fill="#257de0"><title>Phát xong (từ lúc phát) giết trưởng nhóm B: 4.6</title></path>
+<text x="240.3" y="143.6" font-size="10" fill="#191919" text-anchor="middle">4.6</text>
+<path d="M253.4,338 V324.6 Q253.4,320.6 257.4,320.6 H271.7 Q275.7,320.6 275.7,324.6 V338 Z" fill="#f47230"><title>Hồi phục (từ lúc gây lỗi) giết trưởng nhóm B: 0.42</title></path>
+<text x="264.6" y="315.6" font-size="10" fill="#191919" text-anchor="middle">0.42</text>
+<text x="253.4" y="354" font-size="11" fill="#666666" text-anchor="middle">giết trưởng</text>
+<text x="253.4" y="367" font-size="11" fill="#666666" text-anchor="middle">nhóm B</text>
+<path d="M301.7,338 V148.8 Q301.7,144.8 305.7,144.8 H320.0 Q324.0,144.8 324.0,148.8 V338 Z" fill="#257de0"><title>Phát xong (từ lúc phát) cắt đôi nhóm A: 4.7</title></path>
+<text x="312.9" y="139.8" font-size="10" fill="#191919" text-anchor="middle">4.7</text>
+<path d="M326.0,338 V338.0 Q326.0,338.0 326.0,338.0 H348.3 Q348.3,338.0 348.3,338.0 V338 Z" fill="#f47230"><title>Hồi phục (từ lúc gây lỗi) cắt đôi nhóm A: 0</title></path>
+<text x="337.1" y="333.0" font-size="10" fill="#191919" text-anchor="middle">0</text>
+<text x="326.0" y="354" font-size="11" fill="#666666" text-anchor="middle">cắt đôi</text>
+<text x="326.0" y="367" font-size="11" fill="#666666" text-anchor="middle">nhóm A</text>
+<path d="M374.3,338 V145.6 Q374.3,141.6 378.3,141.6 H392.6 Q396.6,141.6 396.6,145.6 V338 Z" fill="#257de0"><title>Phát xong (từ lúc phát) cô lập trưởng nhóm A: 4.8</title></path>
+<text x="385.4" y="136.6" font-size="10" fill="#191919" text-anchor="middle">4.8</text>
+<path d="M398.6,338 V324.5 Q398.6,320.5 402.6,320.5 H416.9 Q420.9,320.5 420.9,324.5 V338 Z" fill="#f47230"><title>Hồi phục (từ lúc gây lỗi) cô lập trưởng nhóm A: 0.43</title></path>
+<text x="409.7" y="315.5" font-size="10" fill="#191919" text-anchor="middle">0.43</text>
+<text x="398.6" y="354" font-size="11" fill="#666666" text-anchor="middle">cô lập</text>
+<text x="398.6" y="367" font-size="11" fill="#666666" text-anchor="middle">trưởng nhóm</text>
+<path d="M446.9,338 V144.6 Q446.9,140.6 450.9,140.6 H465.1 Q469.1,140.6 469.1,144.6 V338 Z" fill="#257de0"><title>Phát xong (từ lúc phát) chặn mạng giám khảo 3 s: 4.8</title></path>
+<text x="458.0" y="135.6" font-size="10" fill="#191919" text-anchor="middle">4.8</text>
+<path d="M471.1,338 V282.2 Q471.1,278.2 475.1,278.2 H489.4 Q493.4,278.2 493.4,282.2 V338 Z" fill="#f47230"><title>Hồi phục (từ lúc gây lỗi) chặn mạng giám khảo 3 s: 1.5</title></path>
+<text x="482.3" y="273.2" font-size="10" fill="#191919" text-anchor="middle">1.5</text>
+<text x="471.1" y="354" font-size="11" fill="#666666" text-anchor="middle">chặn mạng</text>
+<text x="471.1" y="367" font-size="11" fill="#666666" text-anchor="middle">giám khảo 3</text>
+<path d="M519.4,338 V112.3 Q519.4,108.3 523.4,108.3 H537.7 Q541.7,108.3 541.7,112.3 V338 Z" fill="#257de0"><title>Phát xong (từ lúc phát) cắt đường giữa phòng B và C: 5.6</title></path>
+<text x="530.6" y="103.3" font-size="10" fill="#191919" text-anchor="middle">5.6</text>
+<path d="M543.7,338 V310.7 Q543.7,306.7 547.7,306.7 H562.0 Q566.0,306.7 566.0,310.7 V338 Z" fill="#f47230"><title>Hồi phục (từ lúc gây lỗi) cắt đường giữa phòng B và C: 0.76</title></path>
+<text x="554.9" y="301.7" font-size="10" fill="#191919" text-anchor="middle">0.76</text>
+<text x="543.7" y="354" font-size="11" fill="#666666" text-anchor="middle">cắt đường</text>
+<text x="543.7" y="367" font-size="11" fill="#666666" text-anchor="middle">giữa phòng</text>
+<rect x="72" y="378" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="86" y="387" font-size="11" fill="#666666">Phát xong (từ lúc phát)</text>
+<rect x="257" y="378" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="271" y="387" font-size="11" fill="#666666">Hồi phục (từ lúc gây lỗi)</text>
+</svg>
