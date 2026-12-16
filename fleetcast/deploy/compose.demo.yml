@@ -53,6 +53,8 @@ services:
       FLEETCAST_JUDGE: ${FLEETCAST_JUDGE:-rules}
       FLEETCAST_EVAL_MIN_CASES: ${FLEETCAST_EVAL_MIN_CASES:-5}
       FLEETCAST_EVAL_PARALLEL: ${FLEETCAST_EVAL_PARALLEL:-2}
+      # one eval answer on the shared llama takes 16-30 s with two at once: beyond LLAMA_TIMEOUT
+      FLEETCAST_EVAL_TIMEOUT: ${FLEETCAST_EVAL_TIMEOUT:-90}
 
   monitor:
     environment:

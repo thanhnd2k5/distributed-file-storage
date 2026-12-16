@@ -1034,6 +1034,7 @@ trễ theo lô 0,5 s) và sự kiện ghi trước lúc mở dấu vết bị b�
 | `FLEETCAST_DEMO_WEIGHTS_MB` | dashboard (live) | Cỡ adapter giả trong bản demo (mặc định 64) |
 | `FLEETCAST_EVAL_MIN_CASES` | validator | Bộ câu hỏi nhỏ nhất validator nhận (mặc định 10; demo 5). Là cấu hình của validator, không phải của gói: gói không tự hạ được ngưỡng kiểm của mình |
 | `FLEETCAST_EVAL_PARALLEL` | validator | Số câu hỏi chấm gửi cùng lúc (mặc định 2) |
+| `FLEETCAST_EVAL_TIMEOUT` | validator | Giây chờ một câu hỏi chấm trên máy phòng thử; `0` (mặc định) là giới hạn giám khảo của hồ sơ thời gian (30 s). Demo: 90, lớn hơn `LLAMA_TIMEOUT` (v2.11) |
 | `FLEETCAST_MIRROR_FRACTION` | cổng | Ghi đè `mirror_fraction` của spec (demo 0,2) |
 | `LLAMA_MAX_TOKENS`, `LLAMA_TIMEOUT` | máy chạy ứng dụng | Giới hạn câu trả lời của mô hình thật (demo 120 token, 60 s) |
 | `FLEETCAST_MONITOR_INTERVAL` | `monitor` | Giây giữa hai vòng thăm dò (mặc định 60; demo 8). Mỗi vòng hỏi mỗi máy chạy ứng dụng một câu |
@@ -1159,6 +1160,10 @@ một tiến trình llama 2 CPU mỗi 8 s, nên câu kiểm định của phòng
 nghỉ khi có bản ở trạng thái `uploaded`, `trial`, `approved` hoặc `committing` (`monitor_paused`). Công tắc của
 dashboard (`monitor_control` mới nhất) giữ nguyên qua lần khởi động lại của `monitor`. Cảnh báo hết hạn mà chưa ai
 bấm được nhắc lại đúng một lần (`bug_alert.reminder`), sau đó chờ người quyết định.
+Validator: lượt hỏi phòng thử chưa đủ câu trả lời (máy chưa nạp xong bản) được hỏi lại sau `2 × sync_interval`
+(tối thiểu 0,5 s) thay vì nửa giới hạn giám khảo (15 s), vì chưa gọi giám khảo nào; mỗi câu hỏi chấm chờ được
+`FLEETCAST_EVAL_TIMEOUT` giây. Đo trên cụm thật: một bản lỗi mất 123 s mới bị thu hồi vì câu đầu bị huỷ lúc 30 s
+ở A1, A2, A3 rồi mới được A4 trả lời.
 
 **v2.10**, mọi máy chạy trợ lý (`apps`; không đổi dây gRPC, lệnh Raft, bất biến hay dạng spec):
 `demo_spec(apps="none"|"last"|"all")`, mặc định `"last"` như cũ (`app_last=False` vẫn là

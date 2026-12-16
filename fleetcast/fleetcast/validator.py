@@ -186,6 +186,11 @@ class ValidatorService:
         # the smallest eval set it accepts and how many questions it asks at once.
         self.min_cases = max(1, _env_int("FLEETCAST_EVAL_MIN_CASES", MIN_CASES))
         self.ask_parallel = max(1, _env_int("FLEETCAST_EVAL_PARALLEL", ASK_PARALLEL))
+        # Seconds one eval question may take on a trial host (0: the timing profile's judge limit).
+        # The demo shares one llama among 12 machines: two answers at once took 16-30 s, a 30 s
+        # limit cancelled them half-way and the same question started over on the next host
+        # (a broken release took 2 minutes to fail instead of 20 s).
+        self.ask_timeout = max(0, _env_int("FLEETCAST_EVAL_TIMEOUT", 0))
         # "Dừng sau giám khảo" (dashboard): with hold on, a graded verdict waits here, unsent,
         # until the operator continues. Only this service proposes verdicts, so a held verdict
         # lives in its memory, not in Raft: a Raft leader change while it waits changes nothing,
@@ -337,7 +342,13 @@ class ValidatorService:
             result = await self._grade(version, manifest, notes, baseline, old)
             if result is None:
                 # Back off by half the judge's limit: a paid judge is not retried every second.
-                self.retry_at[version] = loop.time() + max(self._judge_limit() / 2, 0.5)
+                # A trial room that has not loaded the version yet (or has not answered every
+                # question) cost no judge call: ask it again soon, not 15 s later.
+                if self.stage.get(version) == "asking":
+                    wait = max(self.timing.sync_interval * 2, 0.5)
+                else:
+                    wait = max(self._judge_limit() / 2, 0.5)
+                self.retry_at[version] = loop.time() + wait
                 return
             self.grades[version] = result
         if self.hold_on and version not in self.released:
@@ -502,7 +513,7 @@ class ValidatorService:
             return dict(answers)
         self.stage[version] = "asking"
         gate = asyncio.Semaphore(self.ask_parallel)
-        timeout = max(self.timing.rpc_timeout * 4, self.timing.judge_timeout)
+        timeout = float(self.ask_timeout) or max(self.timing.rpc_timeout * 4, self.timing.judge_timeout)
         stop = asyncio.Event()
 
         async def ask(index: int, case) -> None:
