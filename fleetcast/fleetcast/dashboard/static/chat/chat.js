@@ -168,7 +168,11 @@ async function loadBrand() {
 }
 
 function applyBrand(b) {
-  if (b.hotline) hotline = b.hotline;
+  if (b.hotline) {
+    hotline = b.hotline;
+    const num = document.getElementById("hotline-num");
+    if (num) { num.textContent = String(b.hotline); num.parentElement.hidden = false; }
+  }
   if (b.name) {
     ui.brandName.textContent = b.name;
     document.title = `Hỗ trợ khách hàng ${b.name}`;
