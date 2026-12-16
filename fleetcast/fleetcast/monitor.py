@@ -65,6 +65,13 @@ from fleetcast.util import PROBE_PREFIX
 
 ALERT_TTL = 600.0  # seconds: Telegram buttons and the dashboard's alert expire after 10 minutes
 IGNORE_FOR = 1800.0  # "Bỏ qua": no new alert of the same source for this version for 30 minutes
+# An alert nobody answered expires (ALERT_TTL) and the next wrong answer paged again, every 10
+# minutes for as long as the version ran. One reminder; then it waits for a person.
+MAX_UNANSWERED = 2
+# Release stages during which the monitor rests (state.IN_FLIGHT): its probes share the app
+# hosts' model with the trial room's eval questions, and on a small demo machine a probe round
+# every few seconds slowed the trial and made the readiness barrier time out.
+BUSY_STAGES = ("uploaded", "trial", "approved", "committing")
 PROBE_SESSION = "probe:monitor"
 SURE_RIGHT = 3  # latest answers, all right, that make another machine "answering right"
 
@@ -312,13 +319,20 @@ class AlertBook:
                 return alert
         return None
 
+    def unanswered(self, version: int, source: str) -> int:
+        """Alerts of this version and source nobody acted on (open or expired)."""
+        return sum(1 for a in self.alerts.values()
+                   if a["version"] == version and a["source"] == source and not a.get("action"))
+
     def _quiet(self, version: int, source: str) -> bool:
         return self.clock() < self.quiet_until.get((version, source), 0.0) \
-            or self.open_alert(version, source) is not None
+            or self.open_alert(version, source) is not None \
+            or self.unanswered(version, source) >= MAX_UNANSWERED
 
     def _alert(self, version: int, source: str, context: dict[str, Any], **fields: Any) -> dict[str, Any]:
         now = self.clock()
         targets = list(context.get("targets") or [])
+        reminder = self.unanswered(version, source) > 0  # the one before expired unanswered
         alert = {
             "alert_id": f"al-{uuid.uuid4().hex[:12]}",
             "version": int(version),
@@ -328,6 +342,7 @@ class AlertBook:
             "targets": targets,
             "created": int(now * 1000),
             "expires": int((now + self.ttl) * 1000),
+            **({"reminder": True} if reminder else {}),
             **fields,
         }
         if alert.get("suggest") == "rollback" and alert["target"] is None:
@@ -529,6 +544,9 @@ def alert_text(alert: dict[str, Any]) -> str:
     else:
         head = f"Nhân viên báo lỗi {label}: {alert.get('note') or 'không ghi chú'}."
     lines = [f"CẢNH BÁO. {head}"]
+    if alert.get("reminder"):
+        lines.append(f"Nhắc lại lần cuối: cảnh báo trước về {label} hết hạn mà chưa ai bấm. "
+                     "Sau tin này bộ giám sát không gửi thêm cho tới khi có người quyết định.")
     skipped = int(alert.get("skipped") or 0) if source == "monitor" else 0
     left_out = [w for w in alert.get("weak") or [] if w.get("skipped")] if skipped else []
     if left_out:
@@ -592,7 +610,8 @@ class Monitor:
 
     def __init__(self, spec: ClusterSpec, node_id: str, net: Network, sink: LogSink,
                  judge: Judge | None, *, interval: float | None = None, window: int | None = None,
-                 threshold: int | None = None, probing: bool = True, seed: int | None = None):
+                 threshold: int | None = None, probing: bool = True, seed: int | None = None,
+                 per_round: int | None = None):
         self.spec = spec
         self.id = node_id
         self.net = net
@@ -609,6 +628,12 @@ class Monitor:
         )
         self.origin = OriginClient(node_id, net, spec.origin_ids(), self.timing)
         self.rng = random.Random(seed)
+        # App hosts asked per round, taken in turn across the rooms (0: all of them). The demo
+        # runs every machine's assistant on one shared model: 12 questions a round kept it busy.
+        self.per_round = int(per_round if per_round is not None
+                             else _env_float("FLEETCAST_MONITOR_HOSTS", 0))
+        self.cursor = 0
+        self.paused = ""  # why probing rests now ("" while probing)
         self.probing = probing
         self.running = False
         self.task: asyncio.Task | None = None
@@ -714,13 +739,33 @@ class Monitor:
         current = int(view.get("current") or 0)
         if not current:
             return []
+        busy = sorted(int(v) for v, s in (view.get("lifecycle") or {}).items() if s in BUSY_STAGES)
+        reason = f"v{busy[0]} đang phát hành" if busy else ""
+        if reason != self.paused:  # once per change, not every round
+            self.paused = reason
+            self.log.emit("monitor_paused", on=bool(reason), reason=reason)
+        if reason:
+            return []
         quarantined = set(view.get("quarantined") or {})
         live = {m for g in (view.get("groups") or {}).values() for m in g.get("live", [])}
-        hosts = [n.id for n in self.spec.app_hosts()
-                 if n.id not in quarantined and (not live or n.id in live)]
+        hosts = [h for h in self.host_order()
+                 if h not in quarantined and (not live or h in live)]
+        if 0 < self.per_round < len(hosts):
+            start = self.cursor % len(hosts)
+            hosts = (hosts[start:] + hosts[:start])[:self.per_round]
+            self.cursor = start + self.per_round
         self.rounds += 1
         results = await asyncio.gather(*(self._probe(view, host) for host in hosts))
         return [r for r in results if r]
+
+    def host_order(self) -> list[str]:
+        """The app hosts, rooms interleaved (A1, B1, C1, A2, …): a few per round still cover every room."""
+        rooms: dict[str, list[str]] = {}
+        for n in self.spec.app_hosts():
+            rooms.setdefault(self.spec.group_of(n.id), []).append(n.id)
+        lines = [sorted(ids) for _, ids in sorted(rooms.items())]
+        depth = max((len(x) for x in lines), default=0)
+        return [line[i] for i in range(depth) for line in lines if i < len(line)]
 
     async def _probe(self, view: dict[str, Any], host: str) -> dict[str, Any] | None:
         current = int(view.get("current") or 0)
@@ -780,6 +825,31 @@ class Monitor:
         return event
 
 
+def last_control(logs: str) -> dict[str, Any] | None:
+    """The newest ``monitor_control`` event (the dashboard's switch) in the logs, or None."""
+    newest: dict[str, Any] | None = None
+    try:
+        names = sorted(n for n in os.listdir(logs) if n.startswith("dashboard") and n.endswith(".jsonl"))
+    except OSError:
+        return None
+    for name in names:
+        try:
+            with open(os.path.join(logs, name), encoding="utf-8") as fh:
+                for line in fh:
+                    if '"monitor_control"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if event.get("ev") == "monitor_control" and \
+                            (newest is None or event.get("ts", 0) >= newest.get("ts", 0)):
+                        newest = event
+        except OSError:
+            continue
+    return newest
+
+
 def _past_probes(path: str) -> list[dict[str, Any]]:
     """The ``probe_result`` events of one JSONL log file (none if it does not exist yet)."""
     events: list[dict[str, Any]] = []
@@ -813,6 +883,13 @@ async def run_service(spec_path: str, logs: str, node_id: str = "monitor") -> No
         judge = make_judge("rules")
     monitor = Monitor(spec, node_id, net, sink, judge)
     monitor.book.learn(_past_probes(os.path.join(logs, f"{node_id}.jsonl")))
+    # The dashboard's switch outlives a restart: the monitor came back probing although the
+    # operator had turned it off (the tail below starts at the end of the logs).
+    last = last_control(logs)
+    if last is not None:
+        monitor.probing = bool(last.get("on", True))
+        if last.get("interval"):
+            monitor.interval = float(last["interval"])
     tail = LogTail(logs, from_end=True)
     await monitor.start()
     try:

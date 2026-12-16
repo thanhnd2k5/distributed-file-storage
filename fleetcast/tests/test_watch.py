@@ -456,3 +456,83 @@ def test_a_version_a_person_rolled_back_from_never_pages_again_while_still_curre
     other.act(alert["alert_id"], "rollback", ok=False)
     other.alerts[alert["alert_id"]]["expires"] = 0  # the open alert ran out
     assert _ask(other, 39, rows, ctx) != []
+
+
+# -- load on a shared model: a few hosts a round, rest during a release, keep the switch ------------
+def _stub_monitor(per_round, lifecycle):
+    from fleetcast.eventlog import LogSink
+
+    spec = demo_spec(timing="fast", apps="all")
+    sink = LogSink()
+    monitor = Monitor(spec, "_monitor", None, sink, RuleJudge(), interval=1.0, probing=True,
+                      per_round=per_round)
+    asked: list[list[str]] = []
+    view = {"current": 5, "lifecycle": lifecycle, "groups": {}, "quarantined": {}}
+
+    async def fake_view():
+        return view
+
+    async def fake_probe(_view, host):
+        asked[-1].append(host)
+
+    async def round_():
+        asked.append([])
+        await monitor.probe_round()
+        return asked[-1]
+
+    monitor._view = fake_view
+    monitor._probe = fake_probe
+    return monitor, view, round_, sink
+
+
+def test_a_few_hosts_a_round_in_turn_across_the_rooms():
+    monitor, _, round_, _ = _stub_monitor(3, {"5": "current"})
+    assert monitor.host_order()[:6] == ["A1", "B1", "C1", "A2", "B2", "C2"]
+    seen = [asyncio.run(round_()) for _ in range(4)]
+    assert seen[0] == ["A1", "B1", "C1"] and seen[1] == ["A2", "B2", "C2"]
+    assert sorted(h for r in seen for h in r) == sorted(monitor.host_order())  # all 12 in 4 rounds
+    every, _, round_all, _ = _stub_monitor(0, {"5": "current"})
+    assert len(asyncio.run(round_all())) == 12  # 0: every host, as before
+
+
+def test_the_monitor_rests_while_a_release_is_in_flight():
+    monitor, view, round_, sink = _stub_monitor(3, {"5": "current", "6": "trial"})
+    assert asyncio.run(round_()) == []
+    assert asyncio.run(round_()) == []
+    view["lifecycle"] = {"5": "retired", "6": "current", "7": "committing"}
+    assert asyncio.run(round_()) == []
+    view["lifecycle"] = {"5": "retired", "6": "current"}
+    assert len(asyncio.run(round_())) == 3
+    paused = [(e["on"], e["reason"]) for e in sink.events if e["ev"] == "monitor_paused"]
+    # logged once per change, with the version that holds it
+    assert paused == [(True, "v6 đang phát hành"), (True, "v7 đang phát hành"), (False, "")]
+
+
+def test_the_dashboard_switch_outlives_a_monitor_restart(tmp_path):
+    from fleetcast.monitor import last_control
+
+    assert last_control(str(tmp_path)) is None
+    lines = [{"ts": 1, "node": "dashboard", "ev": "monitor_control", "on": True, "interval": 8},
+             {"ts": 2, "node": "dashboard", "ev": "user_reply"},
+             {"ts": 3, "node": "dashboard", "ev": "monitor_control", "on": False}]
+    (tmp_path / "dashboard.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n{broken\n",
+                                              encoding="utf-8")
+    assert last_control(str(tmp_path))["on"] is False
+
+
+def test_an_unanswered_alert_is_repeated_once_then_waits_for_a_person():
+    now = [1000.0]
+    book = AlertBook(window=10, threshold=3, app_hosts=3, clock=lambda: now[0])
+    ctx = {"current": 9, "label": "v9", "targets": [8], "before": [8]}
+    rows = [("A1", "A", False, "compare"), ("B1", "B", False, "switch"), ("C1", "C", False, "compare")]
+    first = _ask(book, 9, rows, ctx)
+    assert len(first) == 1 and not first[0].get("reminder")
+    now[0] += 601  # the buttons expired, nobody pressed
+    again = _ask(book, 9, rows, ctx)
+    assert len(again) == 1 and again[0]["reminder"] is True
+    assert "Nhắc lại lần cuối" in alert_text(again[0])
+    now[0] += 601
+    assert _ask(book, 9, rows * 3, ctx) == []  # no third page
+    book.act(again[0]["alert_id"], "ignore")  # a person decided: the usual rules again
+    now[0] += 1801
+    assert len(_ask(book, 9, rows, ctx)) == 1

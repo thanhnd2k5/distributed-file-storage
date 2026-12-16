@@ -1037,6 +1037,7 @@ trễ theo lô 0,5 s) và sự kiện ghi trước lúc mở dấu vết bị b�
 | `FLEETCAST_MIRROR_FRACTION` | cổng | Ghi đè `mirror_fraction` của spec (demo 0,2) |
 | `LLAMA_MAX_TOKENS`, `LLAMA_TIMEOUT` | máy chạy ứng dụng | Giới hạn câu trả lời của mô hình thật (demo 120 token, 60 s) |
 | `FLEETCAST_MONITOR_INTERVAL` | `monitor` | Giây giữa hai vòng thăm dò (mặc định 60; demo 8). Mỗi vòng hỏi mỗi máy chạy ứng dụng một câu |
+| `FLEETCAST_MONITOR_HOSTS` | `monitor` | Số máy hỏi mỗi vòng, lần lượt xen kẽ các phòng (A1, B1, C1, A2, …); `0` (mặc định) là mọi máy. Demo: 3, vì 12 máy dùng chung một tiến trình llama (v2.11) |
 | `FLEETCAST_MONITOR_WINDOW`, `FLEETCAST_MONITOR_THRESHOLD` | `monitor` | Cảnh báo khi ít nhất `THRESHOLD` (3) trong `WINDOW` (10) câu thăm dò gần nhất của bản hiện hành sai, không tính câu sai thuộc loại các bản trước cũng hay sai (v2.11) |
 | `FLEETCAST_JUDGE` (của `monitor`, đặt từ `FLEETCAST_MONITOR_JUDGE`) | `monitor` | Giám khảo cho câu thăm dò đã qua kiểm cứng: `rules` (mặc định) hoặc `claude` |
 | `FLEETCAST_REPORT_THRESHOLD` | dashboard | Số phiên khách khác nhau bấm "Báo sai" trong 5 phút để có cảnh báo (mặc định 3) |
@@ -1153,6 +1154,11 @@ còn là bản hiện hành trong lúc rào của bản quay lui đang chạy (�
 bấm). Giám khảo Claude chấm câu ở `effort: medium` thay vì `low`: ở `low`, 2/6 lần chấm lại sáu câu đúng của một
 bản tốt (v36) có câu hai lần chấm không khớp nên cả bản bị thu hồi; ở `medium` là 0/6, mỗi lần chấm 2,5–3,1 s,
 và ba câu sai (tổng đài, tốc độ, lộ lời nhắc) vẫn trượt cả 3/3 lần.
+Tải của bộ giám sát: mỗi vòng hỏi `FLEETCAST_MONITOR_HOSTS` máy lần lượt (demo 3; trước là cả 12 máy, 12 câu vào
+một tiến trình llama 2 CPU mỗi 8 s, nên câu kiểm định của phòng thử chờ tới 25 s và rào hết giờ). Bộ giám sát
+nghỉ khi có bản ở trạng thái `uploaded`, `trial`, `approved` hoặc `committing` (`monitor_paused`). Công tắc của
+dashboard (`monitor_control` mới nhất) giữ nguyên qua lần khởi động lại của `monitor`. Cảnh báo hết hạn mà chưa ai
+bấm được nhắc lại đúng một lần (`bug_alert.reminder`), sau đó chờ người quyết định.
 
 **v2.10**, mọi máy chạy trợ lý (`apps`; không đổi dây gRPC, lệnh Raft, bất biến hay dạng spec):
 `demo_spec(apps="none"|"last"|"all")`, mặc định `"last"` như cũ (`app_last=False` vẫn là

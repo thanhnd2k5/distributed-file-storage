@@ -57,6 +57,8 @@ services:
   monitor:
     environment:
       FLEETCAST_MONITOR_INTERVAL: ${FLEETCAST_MONITOR_INTERVAL:-8}
+      # 3 machines a round, in turn (all 12 share one llama: 12 questions a round kept it busy)
+      FLEETCAST_MONITOR_HOSTS: ${FLEETCAST_MONITOR_HOSTS:-3}
 
   dashboard:
     # read-only, only for the model's name on the Thành phần page (GGUF header)
