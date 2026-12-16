@@ -41,12 +41,28 @@ services:
   c3: *llm
   c4: *llm
 
+  # Raft first when the 2 CPUs are busy (a release: 12 machines hashing 8 MB chunks while llama
+  # answers): late heartbeats started elections in bursts (term 77 -> 93 in 12 minutes).
+  # cpu_shares only weighs in under contention; llama keeps its 256 (deploy/compose.yml).
+  origin-1:
+    cpu_shares: ${ORIGIN_CPU_SHARES:-4096}
+  origin-2:
+    cpu_shares: ${ORIGIN_CPU_SHARES:-4096}
+  origin-3:
+    cpu_shares: ${ORIGIN_CPU_SHARES:-4096}
+
   gw-1:
     environment:
       FLEETCAST_MIRROR_FRACTION: ${FLEETCAST_MIRROR_FRACTION:-0.2}
+      # all 12 machines share one llama: wait for its answer instead of asking the next
+      # machine (= the same llama) after 4 s
+      FLEETCAST_SERVE_TIMEOUT: ${FLEETCAST_SERVE_TIMEOUT:-45}
   gw-2:
     environment:
       FLEETCAST_MIRROR_FRACTION: ${FLEETCAST_MIRROR_FRACTION:-0.2}
+      # all 12 machines share one llama: wait for its answer instead of asking the next
+      # machine (= the same llama) after 4 s
+      FLEETCAST_SERVE_TIMEOUT: ${FLEETCAST_SERVE_TIMEOUT:-45}
 
   validator:
     environment:

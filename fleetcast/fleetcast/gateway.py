@@ -29,6 +29,7 @@ validator: user questions are not sent to the judge (design review, minor).
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 import uuid
 
@@ -57,6 +58,22 @@ def answer_failed(exc: Exception) -> bool:
     return any(text.startswith(m) or m in text for m in ANSWER_FAILED)
 
 
+def serve_timeout(rpc_timeout: float) -> float:
+    """Seconds one machine may take to answer before the gateway asks the next one.
+
+    ``FLEETCAST_SERVE_TIMEOUT`` (0 or unset: 4 x ``rpc_timeout``). With a model per machine, a
+    slow machine is worth skipping after a few seconds. In the demo the 12 machines share ONE
+    llama: an answer took 2-30 s, the 4 s limit cancelled it half-way and the same question went
+    to the next machine, i.e. to the same llama again. One customer question became up to 24
+    cancelled llama requests; under that load Raft missed heartbeats and customers timed out.
+    """
+    try:
+        value = float(os.environ.get("FLEETCAST_SERVE_TIMEOUT") or 0)
+    except ValueError:
+        value = 0.0
+    return value if value > 0 else rpc_timeout * 4
+
+
 class Gateway:
     def __init__(self, spec: ClusterSpec, node_id: str, net: Network, sink: LogSink,
                  seed: int | None = None, bugs: Bugs = Bugs()):
@@ -67,6 +84,7 @@ class Gateway:
         self.log = EventLog(node_id, sink)
         self.origin = OriginClient(node_id, net, spec.origin_ids(), self.timing)
         self.rng = random.Random(seed if seed is not None else hash(node_id))
+        self.serve_timeout = serve_timeout(self.timing.rpc_timeout)
         self.current = 0
         self.current_index = 0
         self.trial = 0
@@ -224,9 +242,7 @@ class Gateway:
         for attempt in range(2):
             for host in self.ready_hosts(version, request.group):
                 try:
-                    reply = await self.net.call(
-                        self.id, host, "Peer/Serve", serve, self.timing.rpc_timeout * 4
-                    )
+                    reply = await self.net.call(self.id, host, "Peer/Serve", serve, self.serve_timeout)
                 except (NetError, RemoteError) as exc:
                     if answer_failed(exc):
                         failed.append(host)
@@ -277,7 +293,7 @@ class Gateway:
                     self.id, host, "Peer/Serve",
                     pb.ServeRequest(request_id=request_id, question=question, version=trial,
                                     shadow=True, raft_index=self.view_index),
-                    self.timing.rpc_timeout * 4,
+                    self.serve_timeout,
                 )
             except (NetError, RemoteError):
                 continue

@@ -1034,6 +1034,7 @@ trễ theo lô 0,5 s) và sự kiện ghi trước lúc mở dấu vết bị b�
 | `FLEETCAST_DEMO_WEIGHTS_MB` | dashboard (live) | Cỡ adapter giả trong bản demo (mặc định 64) |
 | `FLEETCAST_EVAL_MIN_CASES` | validator | Bộ câu hỏi nhỏ nhất validator nhận (mặc định 10; demo 5). Là cấu hình của validator, không phải của gói: gói không tự hạ được ngưỡng kiểm của mình |
 | `FLEETCAST_EVAL_PARALLEL` | validator | Số câu hỏi chấm gửi cùng lúc (mặc định 2) |
+| `FLEETCAST_SERVE_TIMEOUT` | gateway | Giây chờ một máy trả lời câu của khách (và bản sao gửi phòng thử) trước khi hỏi máy kế; `0` (mặc định) là `4 × rpc_timeout` (4 s). Demo: 45, vì 12 máy dùng chung một llama (v2.11) |
 | `FLEETCAST_EVAL_TIMEOUT` | validator | Giây chờ một câu hỏi chấm trên máy phòng thử; `0` (mặc định) là giới hạn giám khảo của hồ sơ thời gian (30 s). Demo: 90, lớn hơn `LLAMA_TIMEOUT` (v2.11) |
 | `FLEETCAST_MIRROR_FRACTION` | cổng | Ghi đè `mirror_fraction` của spec (demo 0,2) |
 | `LLAMA_MAX_TOKENS`, `LLAMA_TIMEOUT` | máy chạy ứng dụng | Giới hạn câu trả lời của mô hình thật (demo 120 token, 60 s) |
@@ -1164,6 +1165,10 @@ Validator: lượt hỏi phòng thử chưa đủ câu trả lời (máy chưa n
 (tối thiểu 0,5 s) thay vì nửa giới hạn giám khảo (15 s), vì chưa gọi giám khảo nào; mỗi câu hỏi chấm chờ được
 `FLEETCAST_EVAL_TIMEOUT` giây. Đo trên cụm thật: một bản lỗi mất 123 s mới bị thu hồi vì câu đầu bị huỷ lúc 30 s
 ở A1, A2, A3 rồi mới được A4 trả lời.
+Cổng: mỗi máy được chờ `FLEETCAST_SERVE_TIMEOUT` giây (demo 45) thay vì 4 s. Trong demo 12 máy dùng chung một llama:
+một câu trả lời mất 2–30 s, cổng huỷ ở giây thứ 4 rồi hỏi máy kế, tức lại chính llama đó, nên một câu của khách
+thành tới 24 yêu cầu bị huỷ dở; với tải đó Raft lỡ nhịp tim (nhiệm kỳ 77 → 93 trong 12 phút) và khách gặp
+`TIMEOUT`. `compose.demo.yml` cũng cho ba nút kho gốc `cpu_shares` 4096 (mặc định 1024, llama 256).
 
 **v2.10**, mọi máy chạy trợ lý (`apps`; không đổi dây gRPC, lệnh Raft, bất biến hay dạng spec):
 `demo_spec(apps="none"|"last"|"all")`, mặc định `"last"` như cũ (`app_last=False` vẫn là
