@@ -262,6 +262,7 @@ class OriginNode:
                 data = reply.data if reply is not None else None
             if data is None or await sha256_hex_async(data) != digest:
                 continue
+            self.log.emit("chunk_repair_copy", hash=digest, src=holders[0], to=target, bytes=len(data))
             if target == self.id:
                 self.blobs.put(digest, data, verify=False)
             elif await self._quiet_call(
@@ -410,6 +411,7 @@ class OriginNode:
         request = pb.PrepareRequest(
             txid=txid, version=version, coordinator=self.id, raft_term=self.raft.term
         )
+        rounds, round_logged = 0, -1.0
         while self.is_leader():
             if self.state.tpc[txid]["state"] != "started":
                 return  # revoked meanwhile: the revocation already aborted it
@@ -429,6 +431,20 @@ class OriginNode:
                     failed, blame = f"{participant} voted no: {reply.reason}", [participant]
                 elif reply.total and reply.have > progress[participant][0]:
                     progress[participant] = (reply.have, now)
+            rounds += 1
+            fresh = sorted(p for p, r in zip(pending, replies) if r is not None and r.vote == "yes")
+            if rounds == 1 or fresh or now - round_logged >= 1.0:
+                # Observational only (dashboard story): what this round of "ready?" got back,
+                # logged on the first round, when new "yes" votes arrive and about once a second.
+                round_logged = now
+                self.log.emit(
+                    "tpc_round", txid=txid, version=version, round=rounds, yes=fresh, ready=len(yes),
+                    waiting={p: [r.have, r.total] for p, r in zip(pending, replies)
+                             if r is not None and r.vote == "not_ready"},
+                    reasons={p: r.reason for p, r in zip(pending, replies)
+                             if r is not None and r.vote in ("not_ready", "no") and not r.total},
+                    silent=sorted(p for p, r in zip(pending, replies) if r is None),
+                )
             if failed:
                 reason = failed
                 break

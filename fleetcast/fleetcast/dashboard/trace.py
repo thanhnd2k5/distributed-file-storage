@@ -15,6 +15,9 @@ The last trace is kept after its scene ends. It holds
 
 Times in records and spans are seconds since the scene started; ``started`` and
 ``ended`` are on the backend clock of ``frame["t"]``.
+
+It also feeds a ``Story`` (``fleetcast.dashboard.story``): the same events as numbered beats of
+messages and card states, for the Demo screen's "Giải thích" mode (``GET /api/story``).
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from collections.abc import Callable
 from itertools import islice
 from typing import Any
 
+from fleetcast.dashboard.story import Story
 from fleetcast.peer import ORIGIN, PUSH
 
 MAX_RECORDS = 3000
@@ -72,10 +76,13 @@ class SceneTrace:
         self._now: Callable[[], float] = lambda: 0.0
         self._version_of: Callable[[str], int | None] = lambda digest: None
         self._lane_of: Callable[[str], str] = lambda node: "fleet"
+        self.story = Story({})
 
     # ------------------------------------------------------------ control --
     def start(self, n: int, title: str, pace: str, now: Callable[[], float],
-              version_of: Callable[[str], int | None], lane_of: Callable[[str], str]) -> None:
+              version_of: Callable[[str], int | None], lane_of: Callable[[str], str],
+              topology: dict[str, Any] | None = None,
+              snapshot: dict[str, dict[str, Any]] | None = None) -> None:
         self.id += 1
         self.n, self.title, self.pace = n, title, pace
         self.status, self.active = "running", True
@@ -86,6 +93,13 @@ class SceneTrace:
         self.spans.clear()
         self.raft_seen.clear()
         self.once.clear()
+        self.story = Story(topology or {}, snapshot, version_of=self._story_version, pace=pace)
+
+    def _story_version(self, digest: str) -> int | None:
+        try:
+            return self._version_of(digest)
+        except Exception:  # noqa: BLE001 - a trace must never break event delivery
+            return None
 
     def stop(self, status: str) -> None:
         if not self.active:
@@ -94,11 +108,17 @@ class SceneTrace:
         self.status = status
         self.ended = self._now()
 
-    def new_fleet(self) -> None:
+    def new_fleet(self, topology: dict[str, Any] | None = None) -> None:
         """A scene rebuilt the fleet: Raft indexes start again from 1."""
         self.raft_seen.clear()
         if self.active:
             self._add("raft", "fleet_reset", "", "Đội máy mới: log Raft bắt đầu lại từ #1")
+            self.story.reset_fleet(self._t(), topology)
+
+    def mark(self, what: str) -> None:
+        """``ff_start`` / ``ff_end``: a scene fast-forwards its set-up (rate limits off meanwhile)."""
+        if self.active:
+            self.story.mark(self._t(), what)
 
     # -------------------------------------------------------------- views --
     def head(self) -> dict[str, Any]:
@@ -117,6 +137,14 @@ class SceneTrace:
             "spans": [dict(span, src=dict(span["src"])) for span in self.spans.values()],
         }
 
+    def story_page(self) -> dict[str, Any]:
+        """The scene as beats (see ``fleetcast.dashboard.story``), plus the trace head."""
+        now = self._t() if self.active else (round((self.ended or 0) - (self.started or 0), 3)
+                                              if self.started is not None else 0.0)
+        return {"id": self.id, "n": self.n, "title": self.title, "status": self.status, "pace": self.pace,
+                "started": self.started, "ended": self.ended, "now": now, "rev": self.story.rev,
+                **self.story.build()}
+
     # ------------------------------------------------------------- inputs --
     def step(self, entry: dict[str, Any]) -> None:
         """A narration line (``scene.log`` entry: text and an optional short ``head``)."""
@@ -126,13 +154,18 @@ class SceneTrace:
         extra: dict[str, Any] = {"k": self.steps}
         if entry.get("head"):
             extra["head"] = str(entry["head"])
-        self._add("step", "say", "", str(entry.get("text", "")), **extra)
+        record = self._add("step", "say", "", str(entry.get("text", "")), **extra)
+        self.story.step(self.steps, record["t"], str(entry.get("head") or ""), record["text"])
 
     def on_event(self, event: dict[str, Any]) -> None:
         if not self.active:
             return
         ev = event.get("ev", "")
         node = str(event.get("node", "?"))
+        try:
+            self.story.feed(event, self._t())
+        except Exception:  # noqa: BLE001 - the story must never break event delivery
+            pass
         if ev == "chunk_stored":
             if event.get("ok", True):
                 self._chunk(node, event)

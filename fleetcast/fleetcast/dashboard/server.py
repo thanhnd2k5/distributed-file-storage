@@ -33,6 +33,7 @@ from fleetcast.checker import NAMES, check
 from fleetcast.cluster import SimCluster
 from fleetcast.config import BUG_NAMES, MIB, Bugs, ClusterSpec, demo_spec
 from fleetcast.dashboard.scenes import BUG_LABELS, DEFAULT_BUG, SCENES, stall
+from fleetcast.dashboard.story import snapshot_from_frame
 from fleetcast.dashboard.trace import SceneTrace
 from fleetcast.dashboard.uploads import Uploads
 from fleetcast.net.base import NetError, RemoteError, pb
@@ -51,7 +52,7 @@ VERSION_CHANGES = {"tpc_decide", "verdict", "revoke"}
 NOISY = {
     "chunk_stored", "chunk_served", "peer_state", "serve", "user_reply", "shadow_reply",
     "have_flush", "heartbeat", "raft_append", "pair_collected", "tpc_vote", "tpc_broadcast",
-    "gateway_view", "tpc_done",
+    "gateway_view", "tpc_done", "raft_committed", "tpc_round", "chunk_repair_copy",
 }
 SIM_JUDGES = ("rules", "sim")
 LIVE_JUDGES = ("rules", "claude")
@@ -145,6 +146,18 @@ def _kind_of(signed: Any) -> str:
     """The package kind a (signed) manifest names; ``model`` for manifests without one."""
     body = _manifest_body(signed) if signed is not None else None
     return str((body or {}).get("package_kind") or "model")
+
+
+def story_topology(spec: ClusterSpec) -> dict[str, Any]:
+    """The nodes of a fleet, laid out as the Demo stage shows them (``GET /api/story``)."""
+    return {
+        "origins": spec.origin_ids(),
+        "rooms": [{"id": group, "machines": [{"id": node.id, "app": bool(node.app)} for node in members]}
+                  for group, members in spec.groups.items()],
+        "gateways": [node.id for node in spec.gateways],
+        "validator": spec.validator.id if spec.validator else "",
+        "trial": spec.trial_group,
+    }
 
 
 def raft_block(view: dict[str, Any], leader: str | None, term: int) -> dict[str, Any]:
@@ -475,7 +488,7 @@ class SimBackend(Backend):
         generation = self.generation
         self.cluster = cluster
         self._reset_metrics()
-        self.trace.new_fleet()
+        self.trace.new_fleet(story_topology(cluster.spec))
         if getattr(self, "uploads", None) is not None:
             self.uploads.last = None  # its version number belonged to the previous fleet
 
@@ -509,6 +522,8 @@ class SimBackend(Backend):
         return self.cluster.spec.timing_profile().settle_window
 
     def rates(self, on: bool) -> None:
+        # Scenes turn rate limits off to fast-forward their set-up: the story folds that into one beat.
+        self.trace.mark("ff_end" if on else "ff_start")
         net = self.cluster.net
         for node in self.cluster.spec.peers():
             net.set_rate(node.id, self.peer_rate if on else 0.0)
@@ -615,7 +630,8 @@ class SimBackend(Backend):
         record = self.scene
         record["pace"] = pace
         self.trace.start(n, title, pace, now=self.now, version_of=self.trace_version,
-                         lane_of=self.trace_lane)
+                         lane_of=self.trace_lane, topology=story_topology(self.cluster.spec),
+                         snapshot=snapshot_from_frame(self.frame()))
         self.set_pace(pace)
 
         def say(text: str, head: str | None = None) -> None:
@@ -1180,6 +1196,15 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+    @app.middleware("http")
+    async def revalidate_static(request: Request, call_next):
+        # Browsers cache ES modules heuristically and then show an old screen after an update;
+        # "no-cache" makes them revalidate (ETag, usually a cheap 304) on every load.
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/api/state")
     async def state() -> Response:
         return Response(_json(backend_of().frame()), media_type="application/json")
@@ -1188,6 +1213,11 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
     async def trace(since: int = 0) -> Response:
         """The running or last scene's trace: records with seq > since, plus every span."""
         return Response(_json(backend_of().trace.page(since)), media_type="application/json")
+
+    @app.get("/api/story")
+    async def story() -> Response:
+        """The running or last scene as numbered beats: messages, card states, a timeline per node."""
+        return Response(_json(backend_of().trace.story_page()), media_type="application/json")
 
     @app.post("/api/scene/{n}")
     async def scene(n: int, body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:

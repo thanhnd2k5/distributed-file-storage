@@ -354,3 +354,72 @@ def test_sim_upload_stages_files_and_publishes_them_for_review(monkeypatch):
         states = {i["id"]: i["state"] for i in client.get("/api/state").json()["invariants"]["items"]}
         assert "fail" not in states.values(), states
         assert client.delete("/api/upload").json()["staged"] == []
+
+
+def test_sim_scene_2_story_tells_the_release_as_beats():
+    """GET /api/story: scene 2 as numbered beats, in order, with real Raft indexes, every message
+    between nodes of the fleet, and card states that fold to the scene's end state."""
+    with TestClient(create_app("sim")) as client:
+        assert client.post("/api/scene/2", json={"pace": "normal"}).status_code == 200
+        frame = wait_scene(client, 120)
+        scene = frame["scene"]
+        assert scene["status"] == "done", (scene.get("error"), scene)
+        story = client.get("/api/story").json()
+        assert story["id"] == frame["trace"]["id"] and story["n"] == 2 and story["status"] == "done"
+
+        topo = story["topology"]
+        machines = {m["id"] for room in topo["rooms"] for m in room["machines"]}
+        nodes = machines | set(topo["origins"]) | set(topo["gateways"]) | {
+            topo["validator"], topo["publisher"], topo["judge"]}
+        assert len(machines) == 12 and len(nodes) == 20 and set(story["initial"]) == nodes
+
+        beats = story["beats"]
+        assert [b["k"] for b in beats] == list(range(1, len(beats) + 1))
+        assert [b["t0"] for b in beats] == sorted(b["t0"] for b in beats)
+        for beat in beats:
+            assert beat["title"], beat
+            assert set(beat["changes"]) <= nodes and set(beat["focus"]) <= nodes
+            for m in beat["messages"]:
+                assert m["label"] and m["from"] in nodes and m["to"], m
+                assert set(m["to"]) <= nodes and m["from"] not in m["to"], m
+
+        def first(prefix: str) -> int:
+            return next(i for i, b in enumerate(beats) if b["ph"].startswith(prefix))
+
+        key = ["create:2", "trial:2", "eval:2", "judge:2", "verdict:2", "tpc:", "prepare:", "votes:",
+               "decide:", "bcast:", "gw:2"]
+        order = [first(prefix) for prefix in key]
+        assert order == sorted(order), [beats[i]["ph"] for i in order]
+
+        # the single commit point: the Raft index the scene reports, replicated with AppendEntries
+        commit = scene["result"]["commit_index"]
+        decide = beats[first("decide:")]
+        assert f"#{commit}" in decide["title"] and "CHỐT" in decide["title"], decide["title"]
+        appends = [m["label"] for m in decide["messages"] if m["mk"] == "append"]
+        assert appends == [f"AppendEntries #{commit}"], appends
+        prepare = beats[first("prepare:")]
+        asked = next(m for m in prepare["messages"] if m["mk"] == "prepare")
+        assert set(asked["to"]) == machines and asked["from"] in topo["origins"]
+        verdict = beats[first("verdict:2")]
+        signed = [m for m in verdict["messages"] if m["from"] == topo["validator"]]
+        assert signed and signed[0]["to"][0] in topo["origins"], verdict["messages"]
+        # the decision reaches the 12 machines and each one switches to v2 in that beat
+        bcast = beats[first("bcast:")]
+        sent = next(m for m in bcast["messages"] if m["mk"] == "commit-tx")
+        assert sent["label"] == f"COMMIT #{commit}" and set(sent["to"]) == machines
+        assert {n for n, patch in bcast["changes"].items() if patch.get("v") == 2} == machines
+
+        # folding every beat's changes gives the end of the scene
+        state = {n: dict(s) for n, s in story["initial"].items()}
+        for beat in beats:
+            for n, patch in beat["changes"].items():
+                if patch.get("_reset"):
+                    state[n] = {k: v for k, v in patch.items() if k != "_reset"}
+                else:
+                    state[n] = {**state[n], **patch}
+        assert all(state[m]["v"] == 2 for m in machines)
+        assert all(state[g]["v"] == 2 for g in topo["gateways"])
+        assert all(state[o]["commit"] >= commit for o in topo["origins"])
+        # every node's own timeline points at real beats
+        for node, lines in story["index"].items():
+            assert node in nodes and all(1 <= k <= len(beats) for k, _t, _text in lines)

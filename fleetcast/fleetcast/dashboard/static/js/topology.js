@@ -843,33 +843,33 @@ export function createTopology(container, opts = {}) {
       });
     });
 
-    // Origin cluster: a tight triangle at the top centre, Raft leader crowned.
+    // Origin cluster: the Raft nodes in a spaced row at the top centre (a tight triangle read as
+    // one blob), each with its name under it; the Raft leader is crowned.
     const oIds = model.origins;
     const nO = oIds.length;
     const labelRoom = compact ? 0 : fs + 4;
-    const oR = clamp(Math.min(mR * 0.95, (topH - 8 - labelRoom) / 6.3), 4.5, 18);
-    const tri = nO <= 1 ? 0 : nO === 2 ? oR * 1.7 : oR * 2.1;
+    const oR = clamp(Math.min(mR * 0.95, (topH - 12 - labelRoom * 2) / 3.2), 4.5, 16);
+    const span = mx1 - mx0;
+    const oGap = nO <= 1 ? 0 : clamp(span / (nO + 3), oR * 4, compact ? 70 : 120);
     const cx = (mx0 + mx1) / 2;
-    const cy = pad + 2 + oR * 2.15 + tri;
+    const cy = pad + 4 + oR * 1.6;
+    const tri = nO <= 1 ? 0 : (oGap * (nO - 1)) / 2;
     L.oR = oR;
     L.tri = tri;
     clusterPt.x = cx;
     clusterPt.y = cy;
     clusterPt.R = tri + oR;
-    const angles = nO === 3 ? [150, -90, 30] : nO === 2 ? [180, 0] : oIds.map((_, i) => -90 + (i * 360) / Math.max(1, nO));
     oIds.forEach((id, i) => {
       const n = nodes.get(id);
       if (!n) return;
-      const a = (angles[i] * Math.PI) / 180;
-      const c = Math.cos(a);
-      n.x = cx + c * tri;
-      n.y = cy + Math.sin(a) * tri;
+      n.x = cx - tri + i * oGap;
+      n.y = cy;
       n.r = oR;
       n.placed = true;
-      if (nO <= 1 || Math.abs(c) < 0.35) n.lab = { x: n.x + oR + 6, y: n.y, align: 'left' };
-      else n.lab = { x: n.x + Math.sign(c) * (oR + 5), y: n.y + oR * 0.45, align: c > 0 ? 'left' : 'right' };
+      n.lab = compact ? { x: n.x + oR + 5, y: n.y, align: 'left' }
+        : { x: n.x, y: n.y + oR + fs * 0.95, align: 'center' };
     });
-    const bottom = nO ? cy + (nO === 3 ? tri * 0.5 : nO === 2 ? 0 : tri) + oR : cy;
+    const bottom = nO ? cy + oR + (compact ? 0 : fs * 1.7) : cy;
     L.clusterLabelY = bottom + 4;
     clusterPt.linkY = compact ? bottom + 3 : bottom + 4 + fs + 3;
 

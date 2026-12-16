@@ -315,6 +315,8 @@ class RaftNode:
             self.voted_for = request.candidate
             self._persist()
             self._reset_deadline()
+        # Observational only (dashboard story): elections are rare, so every answer is logged.
+        self.log.emit("raft_vote", candidate=request.candidate, term=request.term, granted=granted)
         return pb.VoteReply(term=self.term, granted=granted)
 
     # --------------------------------------------------------- replication --
@@ -371,7 +373,12 @@ class RaftNode:
                 break  # only entries of the current term commit by counting (Raft §5.4.2)
             replicas = 1 + sum(1 for peer in self.peers if self.match_index.get(peer, 0) >= index)
             if replicas >= self.majority():
+                first = self.commit_index + 1
                 self.commit_index = index
+                # Observational only (dashboard story): the followers that had acknowledged
+                # these entries when the majority was reached.
+                self.log.emit("raft_committed", index=index, first=first, term=self.term,
+                              acked=sorted(p for p in self.peers if self.match_index.get(p, 0) >= index))
                 self._apply_committed()
                 for event in self._kick.values():
                     event.set()  # tell followers the new commit index promptly
@@ -380,9 +387,10 @@ class RaftNode:
     async def rpc_append_entries(self, request: pb.AppendRequest) -> pb.AppendReply:
         if request.term < self.term:
             return pb.AppendReply(term=self.term, success=False)
+        known = self.leader_id  # before stepping down, so a candidate that loses also reports its leader
         if request.term > self.term or self.role != "follower":
             self._step_down(request.term, request.leader)
-        if self.leader_id != request.leader:
+        if known != request.leader:
             self.leader_id = request.leader
             self.log.emit("raft_follow", term=self.term, leader=request.leader)
         self._reset_deadline()

@@ -141,37 +141,28 @@ python -m fleetcast dashboard --mode sim                     # http://127.0.0.1:
 Băng thông, Nhật ký. Trang tĩnh (ES module thuần, không CDN, không bước build) nằm trong
 `fleetcast/dashboard/static/`.
 
-- **Demo**: chọn cảnh 1–9, chọn tốc độ rồi bấm Chạy.
-  - "Chậm" giảm tốc độ tải của các máy 4 lần (cảnh 1: 8 s → 26 s).
-  - Bản đồ vẽ từng khối bay theo màu phiên bản, sóng chuyển phiên bản khi chốt, và sóng đỏ khi thu
-    hồi. Cột "Các bước" luôn hiện tiêu đề ngắn của từng bước.
-  - Dưới bản đồ, tab "Dấu vết" là biểu đồ thời gian. Mỗi phần có một làn riêng:
-
-    | Làn | Hiện gì |
-    | --- | --- |
-    | Raft | mốc #chỉ số |
-    | Kho gốc | lượt gửi khối |
-    | Từng phòng | một thanh cho mỗi máy |
-    | Giám khảo | từ lúc chấm tới phán quyết |
-    | Rào 2PC | từ lúc mở rào tới lúc chốt |
-    | Gateway | các lượt trả lời |
-
-    Bấm vào một thanh để xem sự kiện thật của nó và làm nổi các máy liên quan. Tab "Nhật ký" là
-    danh sách sự kiện của cảnh.
-  - Hết cảnh có thể "Xem lại" ở 0.25×–2×. Bật "Dừng ở mỗi bước" thì lượt xem lại dừng ở từng bước;
-    bấm → hoặc Space để đi tiếp.
-  - "Trình chiếu" ẩn thanh bên và thanh trên; bấm Esc để thoát.
-  - Nút ✱ trên thanh trên bật hoặc tắt hiệu ứng chuyển động.
+- **Demo**: chọn cảnh 1–9, chọn tốc độ ("Chậm" giảm tốc độ tải của các máy 4 lần) rồi bấm Chạy.
+  - Mỗi máy là một thẻ trạng thái: vai trò (trưởng phòng / máy ứng dụng), bản đang chạy, đang tải
+    "khối 43/67", trạng thái trong rào 2PC (được hỏi / SẴN SÀNG / CHƯA / đã chốt), cờ (tắt, chậm,
+    cách ly, đã xoá) và dòng "vừa xảy ra". Mỗi nút kho gốc có thẻ riêng (leader/follower, nhiệm kỳ,
+    mục log mới nhất); giám khảo, gateway và người phát hành cũng có thẻ.
+  - Hết cảnh, màn hình chuyển sang **Giải thích**: lần chạy thật được tách thành từng bước
+    (`GET /api/story`, `fleetcast/dashboard/story.py`). Mỗi bước vẽ các thông điệp có nhãn giữa các
+    thẻ ("PREPARE tx-v2", "SẴN SÀNG ×12", "AppendEntries #14", "A3 → A1: 12 khối", "cờ thu hồi
+    v3"), kèm một câu "vì sao". Bấm → hoặc Space để sang bước sau, hoặc tự chạy 2/4/6 s mỗi bước.
+    Mỗi thông điệp đều dựa trên sự kiện thật của lần chạy.
+  - Bấm vào một thẻ để xem dòng thời gian riêng của máy đó. "Chi tiết" mở nhật ký sự kiện của cảnh.
+  - "Trình chiếu" ẩn thanh bên và thanh trên; bấm Esc để thoát. Nút ✱ trên thanh trên bật hoặc tắt
+    hiệu ứng chuyển động.
 - **Tải lên**: tự tải file của bạn rồi xem giám khảo kiểm (xem
   [Ba loại gói ngoài mô hình](#ba-loại-gói-ngoài-mô-hình)).
-- Dữ liệu dấu vết của cảnh nằm ở `GET /api/trace?since=<seq>` (`fleetcast/dashboard/trace.py`).
+- Dữ liệu thô của cảnh: `GET /api/trace?since=<seq>` (`fleetcast/dashboard/trace.py`).
 
 **Đã chạy** (Python 3.11, Windows, simulator và gRPC trên 127.0.0.1), lần cuối 2026-12-16:
 
 | Test | Kết quả |
 | --- | --- |
-| `python -m pytest -q tests/` (toàn bộ 89 test) | 88 đạt. Test hỏng: `test_raft.py::test_partitioned_leader_cannot_confirm_reads_or_commit` (phía đa số chưa bầu xong leader trong 15 s lúc máy đang bận chạy dashboard, trình duyệt và agent khác). Chạy lại `tests/test_raft.py`: 4/4 đạt. |
-| `tests/test_dashboard.py` + `tests/test_kinds.py` sau các sửa cuối (cảnh 8/9, tải lên) | 23 đạt |
+| `python -m pytest -q tests/` (toàn bộ 90 test, sau khi thêm chế độ Giải thích) | 90 đạt |
 
 Chưa chạy lại ở lần này: Docker. Claude API thật chỉ chạy trong E9 và một lần tải ảnh qua dashboard
 (xem [Giám khảo](#giám-khảo) và [Ba loại gói ngoài mô hình](#ba-loại-gói-ngoài-mô-hình)).
