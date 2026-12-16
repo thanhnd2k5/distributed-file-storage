@@ -2,42 +2,49 @@
 
 ## E1 · Byte ra từ kho gốc và byte giữa các phòng khi số máy tăng
 
-| mode | machines | origin_copies | expected_origin_copies | cross_room_copies | expected_cross_room_copies | finish_s |
-|---|---|---|---|---|---|---|
-| direct | 12 | 12 | 12 | 0 | 0 | 4.11 |
-| flat | 12 | 5.59 | >=1 | 4.37 | 4.3 | 2.46 |
-| fleetcast | 12 | 3 | 3 | 0 | 0 | 1.6 |
-| direct | 24 | 24 | 24 | 0 | 0 | 7.65 |
-| flat | 24 | 10.5 | >=1 | 9.33 | 9 | 4.45 |
-| fleetcast | 24 | 3 | 3 | 0 | 0 | 2.78 |
-| direct | 48 | 48 | 48 | 0 | 0 | 15 |
-| flat | 48 | 20.2 | >=1 | 18.9 | 18.5 | 8.76 |
-| fleetcast | 48 | 3 | 3 | 0 | 0 | 4.8 |
+| mode | machines | origin_copies | expected_origin_copies | cross_room_copies | expected_cross_room_copies | relay_fallbacks | finish_s |
+|---|---|---|---|---|---|---|---|
+| direct | 12 | 12 | 12 | 0 | 0 | 0 | 4.04 |
+| flat | 12 | 5.49 | >=1 | 4.75 | 4.3 | 0 | 2.42 |
+| fleetcast | 12 | 3 | 3 | 0 | 0 | 0 | 1.75 |
+| fleetcast-relay | 12 | 1 | 1 | 2 | 2 | 0 | 2.12 |
+| direct | 24 | 24 | 24 | 0 | 0 | 0 | 7.56 |
+| flat | 24 | 9.61 | >=1 | 9.9 | 9.6 | 0 | 3.56 |
+| fleetcast | 24 | 3 | 3 | 0 | 0 | 0 | 2.92 |
+| fleetcast-relay | 24 | 1 | 1 | 2 | 2 | 0 | 3.49 |
+| direct | 48 | 48 | 48 | 0 | 0 | 0 | 15 |
+| flat | 48 | 20.1 | >=1 | 18.9 | 18.6 | 0 | 8.35 |
+| fleetcast | 48 | 3 | 3 | 0 | 0 | 0 | 4.42 |
+| fleetcast-relay | 48 | 1 | 1 | 2 | 2 | 0 | 6.44 |
 
-Ước lượng: tải thẳng = n bản từ kho gốc, 0 giữa phòng; FleetCast = 3 bản từ kho gốc (1/phòng), 0 giữa phòng; P2P phẳng = ít nhất 1 bản từ kho gốc, và nếu chọn nguồn đều thì khoảng 2/3 × (n − bản từ kho gốc) bản đi giữa phòng. `cross_room_copies` chỉ tính khối dữ liệu; `cross_room_all_bytes` gồm cả tin điều khiển.
+Ước lượng: tải thẳng = n bản từ kho gốc, 0 giữa phòng; FleetCast = 3 bản từ kho gốc (1/phòng), 0 giữa phòng; FleetCast relay = 1 bản từ kho gốc, G − 1 = 2 bản giữa phòng (mỗi khối vào mỗi phòng khác đúng 1 lần, từ trưởng nhóm phòng nhà); P2P phẳng = ít nhất 1 bản từ kho gốc, và nếu chọn nguồn đều thì khoảng 2/3 × (n − bản từ kho gốc) bản đi giữa phòng. `origin_copies` = byte kho gốc gửi cho các máy / cỡ gói. `cross_room_copies` chỉ tính khối dữ liệu; `cross_room_all_bytes` (trong CSV) gồm cả tin điều khiển. `relay_fallbacks` = số lần trưởng nhóm phải lấy khối của phòng khác thẳng từ kho gốc (lý do trong cột `fallback_reasons` của CSV). `origin_rate` trong spec là giới hạn của **từng node** kho gốc (4 MiB/s); cả kho 3 node là 12 MiB/s.
 
 ![E1](e1_cross_room.svg)
 ![E1](e1_origin_egress.svg)
 
-_60.1 s, full_
+_72.2 s, full_
 
 ## E2 · Thời gian cả đội xong (CDF), có và không giới hạn đường giữa phòng
 
-| mode | room_link_mibps | p50_s | max_s | max_s_spec_scale | origin_copies | cross_room_copies | formula_s |
-|---|---|---|---|---|---|---|---|
-| direct | 0 | 49.6 | 50.5 | 1617 | 30 | 0 | 24 |
-| flat | 0 | 11.6 | 12.3 | 394 | 4.99 | 17.3 | 1.5 |
-| fleetcast | 0 | 10.1 | 10.2 | 328 | 3 | 0 | 2.4 |
-| flat | 5 | 12.4 | 12.7 | 407 | 4.91 | 10.6 | 1.5 |
-| fleetcast | 5 | 10.3 | 10.5 | 335 | 3 | 0 | 2.4 |
+| mode | room_link_mibps | p50_s | max_s | max_s_spec_scale | origin_copies | cross_room_copies | relay_fallbacks | formula_s |
+|---|---|---|---|---|---|---|---|---|
+| direct | 0 | 47.4 | 48 | 1535 | 30 | 0 | 0 | 24 |
+| flat | 0 | 11.2 | 11.5 | 367 | 5.04 | 18.5 | 0 | 1.5 |
+| fleetcast | 0 | 9.49 | 9.68 | 310 | 3 | 0 | 0 | 2.4 |
+| fleetcast-relay | 0 | 18.3 | 18.8 | 601 | 1 | 2 | 0 | 2.67 |
+| flat | 5 | 11.6 | 12.1 | 387 | 5.29 | 9.77 | 0 | 1.5 |
+| fleetcast | 5 | 9.53 | 9.79 | 313 | 3 | 0 | 0 | 2.4 |
+| fleetcast-relay | 5 | 18.3 | 18.8 | 601 | 1.02 | 1.99 | 2 | 2.67 |
 
-`formula_s`: tải thẳng = N·S/R_o; P2P = max(S/R_o, N·S/(R_o + N·R_p)); FleetCast = max(3S/R_o, cận P2P) vì kho gốc gửi 1 bản cho mỗi phòng; P2P phẳng có giới hạn đường giữa phòng R_x = max(cận P2P, 3S/(R_o + 3R_x)). Các số đều là cận dưới, trừ tải thẳng.
+**`origin_rate` tính theo từng node kho gốc.** Spec của E2 đặt `origin_rate` = 3.33 MiB/s cho **mỗi** node; kho có 3 node nên R_o trong mọi công thức dưới đây là của **cả kho** = 10 MiB/s. R_p = 5 MiB/s là giới hạn gửi của mỗi máy, S = 8 MiB, N = 30 máy, G = 3 phòng, R_x = 5 MiB/s là đường ra của mỗi phòng khi có giới hạn.
+
+`formula_s`: tải thẳng = N·S/R_o; P2P = max(S/R_o, N·S/(R_o + N·R_p)); FleetCast = max(3S/R_o, cận P2P) vì kho gốc gửi 1 bản cho mỗi phòng; P2P phẳng có giới hạn đường giữa phòng R_x = max(cận P2P, 3S/(R_o + 3R_x)); FleetCast relay = max(cận P2P, S/R_o, S/R_p, (S + (G − 1)·S/G)/R_p, và khi có giới hạn (G − 1)·S/G/R_x): kho gửi 1 bản; mỗi máy tải về S; trưởng nhóm là đường duy nhất vào phòng nên phải gửi S vào phòng, cộng (G − 1)·S/G khối của phòng nhà cho các trưởng nhóm khác. Các số đều là cận dưới, trừ tải thẳng. `relay_fallbacks`: số lần trưởng nhóm lấy khối của phòng khác thẳng từ kho gốc (lý do ở cột `fallback_reasons` của CSV).
 
 ![E2](e2_cross_room.svg)
 ![E2](e2_fleet_finish_cdf.svg)
 ![E2](e2_room_link_cdf.svg)
 
-_100.1 s, full_
+_134.2 s, full_
 
 ## E3 · Byte phải tải khi v2 chỉ khác v1 một ít
 
@@ -52,41 +59,51 @@ _100.1 s, full_
 
 ![E3](e3_delta.svg)
 
-_14.1 s, full_
+_13.9 s, full_
 
 ## E4 · Chịu lỗi giữa lúc phát
 
-| fault | release_s | recovery_s | one_room_leader | stuck_in_trial_while_blocked | invariants_ok |
-|---|---|---|---|---|---|
-| không lỗi | 3.92 | 0 |  |  | True |
-| giết leader Raft | 4.65 | 0.301 |  |  | True |
-| giết trưởng nhóm B | 4.36 | 0.304 | True |  | True |
-| cắt đôi nhóm A | 3.23 | 0 | True |  | True |
-| cô lập trưởng nhóm A | 4.18 | 0.461 | True |  | True |
-| chặn mạng giám khảo 3 s | 4.18 | 0.873 |  | True | True |
+| fault | relay | release_s | recovery_s | one_room_leader | stuck_in_trial_while_blocked | origin_mib | relay_fetches | relay_fallbacks | invariants_ok |
+|---|---|---|---|---|---|---|---|---|---|
+| không lỗi | False | 3.53 | 0 |  |  | 9.76 | 0 | 0 | True |
+| giết leader Raft | False | 4.75 | 0.333 |  |  | 10 | 0 | 0 | True |
+| giết trưởng nhóm B | False | 3.63 | 0.273 | True |  | 10.7 | 0 | 0 | True |
+| cắt đôi nhóm A | False | 3.35 | 0 | True |  | 9.76 | 0 | 0 | True |
+| cô lập trưởng nhóm A | False | 3.71 | 0.441 | True |  | 10.3 | 0 | 0 | True |
+| chặn mạng giám khảo 3 s | False | 4.34 | 0.961 |  | True | 9.76 | 0 | 0 | True |
+| không lỗi | True | 5.65 | 0 |  |  | 3.25 | 108 | 0 | True |
+| giết leader Raft | True | 5.67 | 0.28 |  |  | 3.38 | 108 | 0 | True |
+| giết trưởng nhóm B | True | 4.62 | 0.425 | True |  | 5.19 | 89 | 19 | True |
+| cắt đôi nhóm A | True | 4.71 | 0 | True |  | 3.25 | 108 | 0 | True |
+| cô lập trưởng nhóm A | True | 4.79 | 0.428 | True |  | 3.38 | 109 | 2 | True |
+| chặn mạng giám khảo 3 s | True | 4.81 | 1.46 |  | True | 3.25 | 108 | 0 | True |
+| cắt đường giữa phòng B và C | True | 5.6 | 0.764 |  |  | 5.63 | 68 | 40 | True |
+
+`relay` = True: cùng các lỗi với chế độ relay bật, thêm lỗi cắt đường giữa phòng B và C (chặn mọi cặp máy B–C tới khi phát xong; `recovery_s` của dòng này là thời gian từ lúc cắt tới lần dự phòng về kho đầu tiên giữa B và C). `origin_mib` = MiB kho gốc gửi cho các máy kể từ lúc phát v2 (v2 dùng lại phần lớn khối của v1). `relay_fetches` / `relay_fallbacks` = số lần trưởng nhóm lấy khối từ trưởng nhóm phòng khác / phải lấy thẳng từ kho gốc (lý do ở cột `fallback_reasons` của CSV).
 
 ![E4](e4_faults.svg)
+![E4](e4_faults_relay.svg)
 
-_36.7 s, full_
+_88.8 s, full_
 
 ## E5 · Đổi đồng loạt qua cổng, giết leader giữa 2PC
 
 | replies | failed_requests | v1_replies | v2_replies | mixed_backward_per_gateway | mixed_backward_global | v2_before_commit | pin_mismatches_blocked | raft_leader_killed | killed_term | commit_term | finished_by_new_leader | kill_s | commit_s | invariants_ok |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 359 | 0 | 322 | 37 | 0 | 0 | 0 | 0 | origin-3 | 1 | 2 | True | 3.85 | 4.31 | True |
+| 189 | 0 | 144 | 45 | 0 | 0 | 0 | 0 | origin-2 | 1 | 2 | True | 3.18 | 3.82 | True |
 
 ![E5](e5_switch.svg)
 
-_7.4 s, full_
+_7.2 s, full_
 
 ## E6 · Thu hồi và máy vắng mặt
 
 | verdict | reason | judge | v3_user_replies | v3_shadow_replies | revoked_s | spread_to_all_live_s | c2_v3_only_chunks_before_off | c2_v3_only_chunks_after | c2_catchup_s | invariants_ok |
 |---|---|---|---|---|---|---|---|---|---|---|
-| fail | 0/20 câu đạt (ngưỡng 80%); trượt điều kiện bắt buộc (price-basic: văn bản hỏng, sai giá, price-pro: văn bản hỏng, sai giá, price-team: văn bản hỏng, sai giá). | hard_checks | 0 | 0 | 1.88 | 0 | 18 | 0 | 0.031 | True |
+| fail | 0/20 câu đạt (ngưỡng 80%); trượt điều kiện bắt buộc (price-basic: văn bản hỏng, sai giá, price-pro: văn bản hỏng, sai giá, price-team: văn bản hỏng, sai giá). | hard_checks | 0 | 0 | 1.6 | 0 | 18 | 0 | 0.032 | True |
 
 
-_4.8 s, full_
+_6.0 s, full_
 
 ## E7 · Bộ kiểm tra với lỗi cài sẵn
 
@@ -96,34 +113,36 @@ _4.8 s, full_
 | no_term_check | False | I6 | False | True |  |
 | no_term_check | True | I6 | True | False | B1 followed room leader B2 from Raft index 2 after index 3 / B1 followed B2 but Raft index 2 assigned A3 |
 | no_rehash | False | I2 | False | True |  |
-| no_rehash | True | I2 | True | False | A1 stored chunk 6b87e4321621 whose bytes hash to e41277eda8b5 / A1 stored chunk b4d73821dcc2 whose bytes hash to 88329eb5542b / A1 stored chunk 1610865ff3a5 whose bytes hash to 9546221f9a69 |
+| no_rehash | True | I2 | True | False | A1 stored chunk 979ee27eaf36 whose bytes hash to 34ffcd906975 / A1 holds corrupted chunk 979ee27eaf36 / A2 stored chunk 979ee27eaf36 whose bytes hash to 34ffcd906975 |
 | allow_downgrade | False | I1 | False | True |  |
-| allow_downgrade | True | I1 | True | False | B1 went from v2 to v1 at Raft index 10 (previous switch at 15) / B1 went from v1 to v2 at Raft index 15 (previous switch at 15) |
+| allow_downgrade | True | I1 | True | False | B1 went from v2 to v1 at Raft index 9 (previous switch at 14) / B1 went from v1 to v2 at Raft index 14 (previous switch at 14) |
 | ignore_death_cert | False | I3 | False | True |  |
 | ignore_death_cert | True | I3 | True | False | A1 still holds 2 chunks only used by revoked v3 / A2 still holds 2 chunks only used by revoked v3 / A3 still holds 2 chunks only used by revoked v3 |
 | skip_approval | False | I5 | False | True |  |
 | skip_approval | True | I5 | True | False | readiness barrier for v2 started at Raft index 12 without an approval before it |
+| stale_gateway | False | I7 | False | True |  |
+| stale_gateway | True | I7 | True | False | gw-1 answered v1 to a request that arrived after v2 was committed / gw-1 answered v1 to a request that arrived after v2 was committed / gw-1 answered v1 to a request that arrived after v2 was committed |
 
 
-_33.0 s, full_
+_87.3 s, full_
 
 ## E8 · Chọn nguồn khi một máy bỗng chậm
 
 | selector | runs | finish_s | finish_s_min | finish_s_max | share_from_slow |
 |---|---|---|---|---|---|
-| Ngẫu nhiên | 3 | 20 | 16.7 | 21.8 | 0.0089 |
-| Ít tải nhất | 3 | 13.5 | 12.3 | 14.6 | 0.0041 |
-| Trọng số cố định | 3 | 13.4 | 12.5 | 13.9 | 0.006 |
-| Bandit | 3 | 13.1 | 12.3 | 13.9 | 0.0068 |
+| Ngẫu nhiên | 3 | 19 | 17.7 | 20 | 0.0101 |
+| Ít tải nhất | 3 | 14.4 | 12.3 | 17.5 | 0.0046 |
+| Trọng số cố định | 3 | 14.1 | 13.1 | 15 | 0.0051 |
+| Bandit | 3 | 13.9 | 13.6 | 14.5 | 0.0055 |
 
 ![E8](e8_finish.svg)
 ![E8](e8_share.svg)
 
-_189.8 s, full_
+_193.7 s, full_
 
 ## E9 · Độ chính xác của giám khảo trên bộ câu hỏi cố định
 
-Giám khảo `rules`: đúng 19/20 bản (lọt 0, đánh trượt oan 1).
+Giám khảo `rules` (model): đúng 19/20 bản (lọt 0, đánh trượt oan 1).
 
 | Bản | Nhãn | Kết luận | Câu đạt | Quyết bởi | Đúng? | Ghi chú |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -1,0 +1,5 @@
+selector,runs,finish_s,finish_s_min,finish_s_max,share_from_slow
+Ngẫu nhiên,3,18.962,17.711,19.987,0.0101
+Ít tải nhất,3,14.407,12.279,17.483,0.0046
+Trọng số cố định,3,14.109,13.112,14.987,0.0051
+Bandit,3,13.906,13.582,14.545,0.0055

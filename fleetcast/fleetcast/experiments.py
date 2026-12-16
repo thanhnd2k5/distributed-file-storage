@@ -2,6 +2,7 @@
 
     python -m fleetcast experiment all --out runs/
     python -m fleetcast experiment E2 --out runs/ --quick
+    python -m fleetcast experiment all --out runs-relay/ --relay   # every FleetCast run in relay mode
 
 Every run uses the same code as the containers, on SimNetwork, with each
 node's upload limited in code (rate.py). Sizes and rates are scaled down from
@@ -20,6 +21,7 @@ import math
 import statistics
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,8 @@ from fleetcast.scenarios import bug_matrix, release_v1, release_v2, run_story, t
 CHUNK = 64 * 1024
 # Slower background chatter so 48 machines in one process stay responsive.
 BIG_SWARM = {"heartbeat": 0.25, "have_flush": 0.05, "sync_interval": 0.5, "report_interval": 0.5}
+# `experiment --relay`: every FleetCast cluster below runs in relay mode (ClusterSpec.relay).
+RELAY = False
 
 
 def swarm_timing() -> dict[str, float]:
@@ -46,6 +50,7 @@ def swarm_timing() -> dict[str, float]:
 # ------------------------------------------------------------------ helpers --
 def light_spec(rooms: tuple[str, ...], per_room: int, **extra: Any):
     """'Máy nhẹ': no application, no gateways; only distribution."""
+    extra.setdefault("relay", RELAY)
     return demo_spec(rooms=rooms, per_room=per_room, gateways=0, app_last=False,
                      timing="fast", chunk_size=CHUNK, **extra)
 
@@ -60,6 +65,8 @@ class Recorder:
         self.peer_stored = 0
         self.p2p_bytes = 0
         self.stored_from: list[tuple[float, str, str]] = []  # (ts, node, source)
+        self.relay_fetches = 0
+        self.fallbacks: Counter[str] = Counter()  # relay_fallback events by reason
         cluster.sink.subscribers.append(self.on_event)
 
     def on_event(self, event: dict[str, Any]) -> None:
@@ -67,8 +74,12 @@ class Recorder:
         if kind == "version_complete":
             for version in event["versions"]:
                 self.complete.setdefault(int(version), {}).setdefault(event["node"], event["ts"] / 1000)
-        elif kind == "chunk_served":
+        elif kind == "chunk_served" and event["to"] in self.peers:  # not origin-to-origin repair
             self.origin_bytes += event["bytes"]
+        elif kind == "relay_fetch":
+            self.relay_fetches += 1
+        elif kind == "relay_fallback":
+            self.fallbacks[event["reason"]] += 1
         elif kind == "chunk_stored" and event["node"] in self.peers:
             self.peer_stored += event["bytes"]
             if event["source"] != ORIGIN:
@@ -113,8 +124,19 @@ async def checked_stop(cluster: SimCluster) -> bool:
 
 # ------------------------------------------------------------- fleet runs --
 SITES = ("A", "B", "C")
-NAMES = {"direct": "Tải thẳng", "flat": "P2P phẳng", "fleetcast": "FleetCast"}
-COLORS = {"direct": charts.SERIES[0], "flat": charts.SERIES[1], "fleetcast": charts.SERIES[2]}
+NAMES = {"direct": "Tải thẳng", "flat": "P2P phẳng", "fleetcast": "FleetCast",
+         "fleetcast-relay": "FleetCast relay"}
+COLORS = {"direct": charts.SERIES4[0], "flat": charts.SERIES4[1], "fleetcast": charts.SERIES4[2],
+          "fleetcast-relay": charts.SERIES4[3]}
+
+
+def fleet_modes() -> list[str]:
+    """With --relay the plain FleetCast line would be the relay line too: keep one."""
+    return [m for m in NAMES if not (RELAY and m == "fleetcast")]
+
+
+def fallback_text(counts: Counter) -> str:
+    return ", ".join(f"{reason} {n}" for reason, n in sorted(counts.items())) or "0"
 
 
 def fleet_spec(mode: str, n: int, **common: Any):
@@ -122,7 +144,10 @@ def fleet_spec(mode: str, n: int, **common: Any):
 
     direct: every machine downloads from the origin. flat: one swarm of n (any
     machine may fetch from any other, across sites). fleetcast: one room per site.
+    fleetcast-relay: the same rooms, chunks relayed between room leaders.
     """
+    if mode == "fleetcast-relay":
+        return light_spec(SITES, n // len(SITES), relay=True, **common)
     if mode != "flat":
         return light_spec(SITES, n // len(SITES), direct=mode == "direct", **common)
     spec = light_spec(("F",), n, flat=True, trial_group="F", **common)
@@ -169,9 +194,10 @@ async def e1(out: Path, quick: bool) -> dict[str, Any]:
     size = 1 * MIB if quick else 2 * MIB
     peer_rate = 6 * MIB
     origin_rate = peer_rate * 2 / 3  # per origin node: 12 MiB/s in total
+    rooms = len(SITES)
     rows = []
     for n in machines:
-        for mode in NAMES:
+        for mode in fleet_modes():
             spec = fleet_spec(mode, n, peer_rate=peer_rate, origin_rate=origin_rate,
                               timing_overrides=swarm_timing())
             cluster, rec = await launch(spec, seed=n)
@@ -183,25 +209,35 @@ async def e1(out: Path, quick: bool) -> dict[str, Any]:
             rows.append({
                 "mode": mode, "machines": n, "file_bytes": total,
                 "origin_bytes": rec.origin_bytes, "origin_copies": round(copies, 2),
-                "expected_origin_copies": {"direct": n, "fleetcast": 3}.get(mode, ">=1"),
+                "expected_origin_copies": {"direct": n, "fleetcast": 1 if RELAY else rooms,
+                                           "fleetcast-relay": 1}.get(mode, ">=1"),
                 "p2p_bytes": rec.p2p_bytes,
                 "cross_room_bytes": run["cross_room"],
                 "cross_room_copies": round(run["cross_room"] / total, 2),
-                "expected_cross_room_copies": round(2 / 3 * (n - copies), 1) if mode == "flat" else 0,
+                "expected_cross_room_copies": (
+                    round(2 / 3 * (n - copies), 1) if mode == "flat"
+                    else rooms - 1 if mode == "fleetcast-relay" or (RELAY and mode == "fleetcast")
+                    else 0),
                 "cross_room_all_bytes": run["cross_room_all"],
+                "relay_fetches": rec.relay_fetches,
+                "relay_fallbacks": sum(rec.fallbacks.values()),
+                "fallback_reasons": fallback_text(rec.fallbacks),
                 "finish_s": round(finish, 3),
             })
-            print(f"  E1 {mode:9} n={n:2}: origin copies {copies:5.2f}, cross-room copies "
-                  f"{run['cross_room'] / total:5.2f}, finish {finish:.2f}s", flush=True)
+            print(f"  E1 {mode:15} n={n:2}: origin copies {copies:5.2f}, cross-room copies "
+                  f"{run['cross_room'] / total:5.2f}, fallbacks {fallback_text(rec.fallbacks)}, "
+                  f"finish {finish:.2f}s", flush=True)
     write_csv(out / "e1_origin_egress.csv", rows)
     subtitle = (f"Dữ liệu mô phỏng · gói {size // MIB} MiB · 3 phòng A, B, C · "
-                f"mỗi máy gửi {peer_rate // MIB} MiB/s, kho gốc {3 * origin_rate / MIB:.0f} MiB/s")
-    colors = [COLORS[m] for m in NAMES]
+                f"mỗi máy gửi {peer_rate // MIB} MiB/s, kho gốc {3 * origin_rate / MIB:.0f} MiB/s "
+                f"(3 node × {origin_rate / MIB:g} MiB/s)")
+    modes = fleet_modes()
+    colors = [COLORS[m] for m in modes]
     charts.line_chart(
         out / "e1_origin_egress.svg",
         "E1 · Byte ra từ kho gốc khi số máy tăng",
         subtitle, "số máy", "bản (× kích thước gói)",
-        {NAMES[m]: [(r["machines"], r["origin_copies"]) for r in rows if r["mode"] == m] for m in NAMES},
+        {NAMES[m]: [(r["machines"], r["origin_copies"]) for r in rows if r["mode"] == m] for m in modes},
         colors=colors,
     )
     charts.line_chart(
@@ -209,18 +245,24 @@ async def e1(out: Path, quick: bool) -> dict[str, Any]:
         "E1 · Byte khối đi giữa các phòng khi số máy tăng",
         subtitle, "số máy", "bản (× kích thước gói)",
         {NAMES[m]: [(r["machines"], r["cross_room_copies"]) for r in rows if r["mode"] == m]
-         for m in NAMES},
+         for m in modes},
         colors=colors,
     )
     notes = (
         "Ước lượng: tải thẳng = n bản từ kho gốc, 0 giữa phòng; FleetCast = 3 bản từ kho gốc "
-        "(1/phòng), 0 giữa phòng; P2P phẳng = ít nhất 1 bản từ kho gốc, và nếu chọn nguồn đều "
-        "thì khoảng 2/3 × (n − bản từ kho gốc) bản đi giữa phòng. `cross_room_copies` chỉ tính "
-        "khối dữ liệu; `cross_room_all_bytes` gồm cả tin điều khiển."
+        "(1/phòng), 0 giữa phòng; FleetCast relay = 1 bản từ kho gốc, G − 1 = 2 bản giữa phòng "
+        "(mỗi khối vào mỗi phòng khác đúng 1 lần, từ trưởng nhóm phòng nhà); P2P phẳng = ít nhất "
+        "1 bản từ kho gốc, và nếu chọn nguồn đều thì khoảng 2/3 × (n − bản từ kho gốc) bản đi giữa "
+        "phòng. `origin_copies` = byte kho gốc gửi cho các máy / cỡ gói. `cross_room_copies` chỉ "
+        "tính khối dữ liệu; `cross_room_all_bytes` (trong CSV) gồm cả tin điều khiển. "
+        "`relay_fallbacks` = số lần trưởng nhóm phải lấy khối của phòng khác thẳng từ kho gốc "
+        "(lý do trong cột `fallback_reasons` của CSV). `origin_rate` trong spec là giới hạn của "
+        f"**từng node** kho gốc ({origin_rate / MIB:g} MiB/s); cả kho 3 node là "
+        f"{3 * origin_rate / MIB:g} MiB/s."
     )
     return {"rows": rows, "table": md_table(rows, [
         "mode", "machines", "origin_copies", "expected_origin_copies", "cross_room_copies",
-        "expected_cross_room_copies", "finish_s"]) + "\n\n" + notes}
+        "expected_cross_room_copies", "relay_fallbacks", "finish_s"]) + "\n\n" + notes}
 
 
 # ----------------------------------------------------------------------- E2 --
@@ -236,9 +278,25 @@ async def e2(out: Path, quick: bool) -> dict[str, Any]:
     bound_fleetcast = max(3 * size / origin_total, bound_p2p)
     # with the link, each of the 3 rooms still needs S from outside: R_o + 3 x link in total
     bound_flat_link = max(bound_p2p, 3 * size / (origin_total + 3 * link))
+    # Relay: the origin sends one copy (S/R_o); a machine downloads S (S/R_p); each room
+    # leader is the only way into its room, so its upload carries S to its room plus
+    # (G - 1)·S/G of its home chunks to the other leaders; with a room link R_x those
+    # (G - 1)·S/G also leave the room over that link.
+    rooms = len(SITES)
+    relay_out = (rooms - 1) * size / rooms
+
+    def bound_relay(limit: float) -> float:
+        terms = [bound_p2p, size / origin_total, size / peer_rate, (size + relay_out) / peer_rate]
+        if limit:
+            terms.append(relay_out / limit)
+        return max(terms)
+
     bounds = {("direct", 0.0): expected_direct, ("flat", 0.0): bound_p2p,
-              ("fleetcast", 0.0): bound_fleetcast, ("flat", link): bound_flat_link,
-              ("fleetcast", link): bound_fleetcast}
+              ("fleetcast", 0.0): bound_fleetcast, ("fleetcast-relay", 0.0): bound_relay(0.0),
+              ("flat", link): bound_flat_link, ("fleetcast", link): bound_fleetcast,
+              ("fleetcast-relay", link): bound_relay(link)}
+    if RELAY:  # the plain FleetCast line would be the relay line too
+        bounds = {key: value for key, value in bounds.items() if key[0] != "fleetcast"}
     rows, cdf = [], {}
     for mode, limit in bounds:
         spec = fleet_spec(mode, n, peer_rate=peer_rate, origin_rate=origin_total / 3,
@@ -256,33 +314,44 @@ async def e2(out: Path, quick: bool) -> dict[str, Any]:
             "max_s_spec_scale": round(times[-1] * scale, 1),
             "origin_copies": round(rec.origin_bytes / total, 2),
             "cross_room_copies": round(run["cross_room"] / total, 2),
+            "relay_fallbacks": sum(rec.fallbacks.values()),
+            "fallback_reasons": fallback_text(rec.fallbacks),
             "formula_s": round(bounds[(mode, limit)], 2),
         }
         rows.append(row)
-        print(f"  E2 {mode:9} link {row['room_link_mibps']:g} MiB/s: p50 {row['p50_s']:.2f}s "
-              f"max {row['max_s']:.2f}s cross-room copies {row['cross_room_copies']:.2f}", flush=True)
+        print(f"  E2 {mode:15} link {row['room_link_mibps']:g} MiB/s: p50 {row['p50_s']:.2f}s "
+              f"max {row['max_s']:.2f}s origin copies {row['origin_copies']:.2f} cross-room copies "
+              f"{row['cross_room_copies']:.2f} fallbacks {row['fallback_reasons']}", flush=True)
         write_csv(out / f"e2_cdf_{mode}{'_link' if limit else ''}.csv",
                   [{"seconds": round(t, 4), "fraction_done": f} for t, f in cdf[(mode, limit)]])
     write_csv(out / "e2_fleet_finish.csv", rows)
     base = (f"Dữ liệu mô phỏng · {n} máy, 3 phòng · gói {size // MIB} MiB · kho gốc "
-            f"{origin_total // MIB} MiB/s · mỗi máy gửi {peer_rate // MIB} MiB/s · "
+            f"{origin_total // MIB} MiB/s cả kho (3 node) · mỗi máy gửi {peer_rate // MIB} MiB/s · "
             f"1 s mô phỏng ≈ {scale:.0f} s cấu hình đề")
+    modes = [m for m in fleet_modes() if (m, 0.0) in bounds]
+    references = [("tải thẳng (lý thuyết)", expected_direct), ("cận dưới P2P", bound_p2p)]
+    if "fleetcast" in modes:
+        references.append(("cận dưới FleetCast", bound_fleetcast))
+    references.append(("cận dưới relay", bound_relay(0.0)))
     charts.line_chart(
         out / "e2_fleet_finish_cdf.svg",
         "E2 · Thời gian cả đội nhận xong gói (CDF), mạng giữa phòng không giới hạn",
         base, "giây từ lúc phát", "tỉ lệ máy đã xong",
-        {NAMES[m]: cdf[(m, 0.0)] for m in NAMES}, step=True,
-        x_references=[("tải thẳng (lý thuyết)", expected_direct), ("cận dưới P2P", bound_p2p),
-                      ("cận dưới FleetCast", bound_fleetcast)],
-        fmt=lambda v: f"{v:.0%}", colors=[COLORS[m] for m in NAMES],
+        {NAMES[m]: cdf[(m, 0.0)] for m in modes}, step=True,
+        x_references=references,
+        fmt=lambda v: f"{v:.0%}", colors=[COLORS[m] for m in modes],
     )
-    limited = ("flat", "fleetcast")
+    limited = [m for m in ("flat", "fleetcast", "fleetcast-relay") if (m, link) in bounds]
+    link_refs = [("cận dưới P2P phẳng", bound_flat_link)]
+    if "fleetcast" in limited:
+        link_refs.append(("cận dưới FleetCast", bound_fleetcast))
+    link_refs.append(("cận dưới relay", bound_relay(link)))
     charts.line_chart(
         out / "e2_room_link_cdf.svg",
         f"E2 · CDF khi mỗi phòng chỉ gửi ra ngoài {link // MIB} MiB/s",
         base, "giây từ lúc phát", "tỉ lệ máy đã xong",
         {NAMES[m]: cdf[(m, link)] for m in limited}, step=True,
-        x_references=[("cận dưới P2P phẳng", bound_flat_link), ("cận dưới FleetCast", bound_fleetcast)],
+        x_references=link_refs,
         fmt=lambda v: f"{v:.0%}", colors=[COLORS[m] for m in limited],
     )
     charts.bar_chart(
@@ -294,14 +363,25 @@ async def e2(out: Path, quick: bool) -> dict[str, Any]:
         fmt=lambda v: f"{v:.1f}", colors=[COLORS[m] for m in limited],
     )
     notes = (
+        f"**`origin_rate` tính theo từng node kho gốc.** Spec của E2 đặt `origin_rate` = "
+        f"{origin_total / 3 / MIB:.2f} MiB/s cho **mỗi** node; kho có 3 node nên R_o trong mọi công "
+        f"thức dưới đây là của **cả kho** = {origin_total // MIB} MiB/s. R_p = {peer_rate // MIB} "
+        f"MiB/s là giới hạn gửi của mỗi máy, S = {size // MIB} MiB, N = {n} máy, G = {rooms} phòng, "
+        f"R_x = {link // MIB} MiB/s là đường ra của mỗi phòng khi có giới hạn.\n\n"
         "`formula_s`: tải thẳng = N·S/R_o; P2P = max(S/R_o, N·S/(R_o + N·R_p)); "
         "FleetCast = max(3S/R_o, cận P2P) vì kho gốc gửi 1 bản cho mỗi phòng; P2P phẳng có giới hạn "
-        "đường giữa phòng R_x = max(cận P2P, 3S/(R_o + 3R_x)). Các số đều là cận dưới, trừ tải thẳng."
+        "đường giữa phòng R_x = max(cận P2P, 3S/(R_o + 3R_x)); FleetCast relay = max(cận P2P, S/R_o, "
+        "S/R_p, (S + (G − 1)·S/G)/R_p, và khi có giới hạn (G − 1)·S/G/R_x): kho gửi 1 bản; mỗi máy "
+        "tải về S; trưởng nhóm là đường duy nhất vào phòng nên phải gửi S vào phòng, cộng "
+        "(G − 1)·S/G khối của phòng nhà cho các trưởng nhóm khác. Các số đều là cận dưới, trừ tải "
+        "thẳng. `relay_fallbacks`: số lần trưởng nhóm lấy khối của phòng khác thẳng từ kho gốc "
+        "(lý do ở cột `fallback_reasons` của CSV)."
     )
     return {
         "rows": rows,
         "table": md_table(rows, ["mode", "room_link_mibps", "p50_s", "max_s", "max_s_spec_scale",
-                                 "origin_copies", "cross_room_copies", "formula_s"]) + "\n\n" + notes,
+                                 "origin_copies", "cross_room_copies", "relay_fallbacks",
+                                 "formula_s"]) + "\n\n" + notes,
         "scale": scale,
     }
 
@@ -342,7 +422,8 @@ async def e3(out: Path, quick: bool) -> dict[str, Any]:
         rows.append({
             "changed_chunks": k, "package_bytes": v2.manifest["total_bytes"],
             "expected_per_machine": expected, "measured_per_machine": per_machine,
-            "origin_bytes": rec.origin_bytes - before_origin, "expected_origin": 3 * expected,
+            "origin_bytes": rec.origin_bytes - before_origin,
+            "expected_origin": (1 if RELAY else 3) * expected,
             "invariants_ok": ok,
         })
         print(f"  E3 k={k:3}: per machine {per_machine / 1024:.0f} KiB "
@@ -369,8 +450,9 @@ async def e3(out: Path, quick: bool) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------- E4 --
-def fault_spec():
-    return demo_spec(timing="fast", chunk_size=CHUNK, peer_rate=4 * MIB, origin_rate=4 * MIB)
+def fault_spec(relay: bool | None = None):
+    return demo_spec(timing="fast", chunk_size=CHUNK, peer_rate=4 * MIB, origin_rate=4 * MIB,
+                     relay=RELAY if relay is None else relay)
 
 
 async def e4(out: Path, quick: bool) -> dict[str, Any]:
@@ -443,6 +525,21 @@ async def e4(out: Path, quick: bool) -> dict[str, Any]:
         cluster.block_judge(False)
         mark["unblocked_at"] = time.time()
 
+    async def cut_room_link(cluster, mark):
+        """Relay pass only: the link between rooms B and C is cut until the release is
+        over. B and C must get each other's home chunks from the origin (fallback)."""
+        await asyncio.sleep(0.3)
+        t = time.time()
+        cluster.cut_rooms("B", "C")
+        await cluster.wait_for(lambda: all(p.active == 2 for p in cluster.peers.values()), 90,
+                               "release over a cut room link")
+        first = next((e for e in cluster.events() if e["ev"] == "relay_fallback"
+                      and e["ts"] / 1000 >= t and e["from_room"] in ("B", "C")
+                      and cluster.spec.group_of(e["node"]) in ("B", "C")), None)
+        if first:
+            mark["recovery_s"] = first["ts"] / 1000 - t  # until the first fallback B<->C
+        cluster.heal()
+
     faults = {
         "không lỗi": None,
         "giết leader Raft": raft_leader,
@@ -451,55 +548,88 @@ async def e4(out: Path, quick: bool) -> dict[str, Any]:
         "cô lập trưởng nhóm A": cut_room_leader,
         "chặn mạng giám khảo 3 s": block_judge,
     }
+    # The default pass, then the same faults with relay on plus a cut link between two
+    # rooms (with --relay only the relay pass runs).
+    passes = [(True, {**faults, "cắt đường giữa phòng B và C": cut_room_link})]
+    if not RELAY:
+        passes.insert(0, (False, faults))
     rows = []
-    for name, inject in faults.items():
-        cluster = await SimCluster(fault_spec(), seed=4).start()
-        await release_v1(cluster)
-        if inject is block_judge:
-            cluster.block_judge(True)
-        mark: dict[str, Any] = {}
-        t0 = time.time()
-        await cluster.publish(cluster.demo_package(2, size), notes="v2")
-        task = asyncio.ensure_future(inject(cluster, mark)) if inject else None
-        await traffic_until(cluster, lambda: all(p.active == 2 for p in cluster.peers.values()), 90)
-        done = time.time()
-        if task:
-            await task
-        ok = await checked_stop(cluster)
-        row = {
-            "fault": name,
-            "release_s": round(done - t0, 3),
-            "recovery_s": round(mark.get("recovery_s", 0.0), 3),
-            "one_room_leader": mark.get("one_leader", ""),
-            "stuck_in_trial_while_blocked": mark.get("stuck_in_trial", ""),
-            "after_unblock_s": round(done - mark["unblocked_at"], 3) if "unblocked_at" in mark else "",
-            "invariants_ok": ok,
-        }
-        if "unblocked_at" in mark:
-            row["recovery_s"] = row["after_unblock_s"]
-        rows.append(row)
-        print(f"  E4 {name:22}: release {row['release_s']:.2f}s recovery {row['recovery_s']:.2f}s "
-              f"invariants {'ok' if ok else 'VIOLATED'}", flush=True)
+    for relay, pass_faults in passes:
+        for name, inject in pass_faults.items():
+            cluster = await SimCluster(fault_spec(relay), seed=4).start()
+            await release_v1(cluster)
+            if inject is block_judge:
+                cluster.block_judge(True)
+            mark: dict[str, Any] = {}
+            t0 = time.time()
+            await cluster.publish(cluster.demo_package(2, size), notes="v2")
+            task = asyncio.ensure_future(inject(cluster, mark)) if inject else None
+            await traffic_until(cluster, lambda: all(p.active == 2 for p in cluster.peers.values()), 90)
+            done = time.time()
+            if task:
+                await task
+            peers = {p.id for p in cluster.spec.peers()}
+            during = [e for e in cluster.events() if e["ts"] / 1000 >= t0]
+            fallbacks = Counter(e["reason"] for e in during if e["ev"] == "relay_fallback")
+            ok = await checked_stop(cluster)
+            row = {
+                "fault": name,
+                "relay": relay,
+                "release_s": round(done - t0, 3),
+                "recovery_s": round(mark.get("recovery_s", 0.0), 3),
+                "one_room_leader": mark.get("one_leader", ""),
+                "stuck_in_trial_while_blocked": mark.get("stuck_in_trial", ""),
+                "after_unblock_s": round(done - mark["unblocked_at"], 3) if "unblocked_at" in mark else "",
+                "origin_mib": round(sum(e["bytes"] for e in during if e["ev"] == "chunk_served"
+                                        and e["to"] in peers) / MIB, 2),
+                "relay_fetches": sum(1 for e in during if e["ev"] == "relay_fetch"),
+                "relay_fallbacks": sum(fallbacks.values()),
+                "fallback_reasons": fallback_text(fallbacks),
+                "invariants_ok": ok,
+            }
+            if "unblocked_at" in mark:
+                row["recovery_s"] = row["after_unblock_s"]
+            rows.append(row)
+            print(f"  E4 {'relay ' if relay else ''}{name:28}: release {row['release_s']:.2f}s "
+                  f"recovery {row['recovery_s']:.2f}s origin {row['origin_mib']:.2f} MiB "
+                  f"fallbacks {row['fallback_reasons']} invariants {'ok' if ok else 'VIOLATED'}",
+                  flush=True)
     write_csv(out / "e4_faults.csv", rows)
     t = fault_spec().timing_profile()
 
     def vn(x: float) -> str:
         return f"{x:g}".replace(".", ",")
 
-    charts.bar_chart(
-        out / "e4_faults.svg",
-        "E4 · Chịu lỗi giữa lúc phát v2",
-        f"Dữ liệu mô phỏng · nhịp tim {vn(t.heartbeat)} s · nghi chết sau "
-        f"{vn(t.heartbeat * t.suspect_periods)} s · bầu Raft {vn(t.raft_election_min)}–"
-        f"{vn(t.raft_election_max)} s · máy gửi 4 MiB/s",
-        "giây",
-        [r["fault"] for r in rows],
-        {"Phát xong (từ lúc phát)": [r["release_s"] for r in rows],
-         "Hồi phục (từ lúc gây lỗi)": [r["recovery_s"] for r in rows]},
-        fmt=lambda v: f"{v:.2g}",
+    subtitle = (f"Dữ liệu mô phỏng · nhịp tim {vn(t.heartbeat)} s · nghi chết sau "
+                f"{vn(t.heartbeat * t.suspect_periods)} s · bầu Raft {vn(t.raft_election_min)}–"
+                f"{vn(t.raft_election_max)} s · máy gửi 4 MiB/s")
+    for relay, path, title in ((False, "e4_faults.svg", "E4 · Chịu lỗi giữa lúc phát v2"),
+                               (True, "e4_faults_relay.svg",
+                                "E4 · Chịu lỗi giữa lúc phát v2, chế độ relay")):
+        mine = [r for r in rows if r["relay"] == relay]
+        if not mine:
+            continue
+        charts.bar_chart(
+            out / path, title,
+            subtitle + (f" · relay_fallback {vn(t.relay_fallback)} s" if relay else ""),
+            "giây",
+            [r["fault"] for r in mine],
+            {"Phát xong (từ lúc phát)": [r["release_s"] for r in mine],
+             "Hồi phục (từ lúc gây lỗi)": [r["recovery_s"] for r in mine]},
+            fmt=lambda v: f"{v:.2g}",
+        )
+    notes = (
+        "`relay` = True: cùng các lỗi với chế độ relay bật, thêm lỗi cắt đường giữa phòng B và C "
+        "(chặn mọi cặp máy B–C tới khi phát xong; `recovery_s` của dòng này là thời gian từ lúc cắt "
+        "tới lần dự phòng về kho đầu tiên giữa B và C). `origin_mib` = MiB kho gốc gửi cho các máy "
+        "kể từ lúc phát v2 (v2 dùng lại phần lớn khối của v1). `relay_fetches` / `relay_fallbacks` "
+        "= số lần trưởng nhóm lấy khối từ trưởng nhóm phòng khác / phải lấy thẳng từ kho gốc "
+        "(lý do ở cột `fallback_reasons` của CSV)."
     )
-    return {"rows": rows, "table": md_table(rows, ["fault", "release_s", "recovery_s", "one_room_leader",
-                                                    "stuck_in_trial_while_blocked", "invariants_ok"])}
+    return {"rows": rows, "table": md_table(rows, ["fault", "relay", "release_s", "recovery_s",
+                                                    "one_room_leader", "stuck_in_trial_while_blocked",
+                                                    "origin_mib", "relay_fetches", "relay_fallbacks",
+                                                    "invariants_ok"]) + "\n\n" + notes}
 
 
 # ----------------------------------------------------------------------- E5 --
@@ -747,7 +877,9 @@ TITLES = {
 }
 
 
-def main(which: str = "all", out: str = "runs", quick: bool = False) -> int:
+def main(which: str = "all", out: str = "runs", quick: bool = False, relay: bool = False) -> int:
+    global RELAY
+    RELAY = relay
     names = list(EXPERIMENTS) if which.lower() == "all" else [w.strip().upper() for w in which.split(",")]
     directory = Path(out)
     directory.mkdir(parents=True, exist_ok=True)
@@ -773,6 +905,8 @@ def main(which: str = "all", out: str = "runs", quick: bool = False) -> int:
     results_path.write_text(json.dumps(results, indent=2, ensure_ascii=False, default=str),
                             encoding="utf-8")
     lines = ["# Kết quả thí nghiệm FleetCast", ""]
+    if relay:
+        lines += ["Chạy với `--relay`: mọi cụm FleetCast ở đây bật chế độ relay giữa các phòng.", ""]
     for name in EXPERIMENTS:
         if name not in results:
             continue

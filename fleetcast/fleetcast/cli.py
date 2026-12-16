@@ -2,6 +2,7 @@
 
     python -m fleetcast keygen --spec deploy/cluster.json --key-dir keys
     python -m fleetcast spec --style local --out cluster.json
+    python -m fleetcast spec --style local --relay --out cluster.json   # relay between rooms
     python -m fleetcast run --spec cluster.json --id origin-1 --data data --logs logs
     python -m fleetcast run --spec cluster.json --id all          # every role, one process
     python -m fleetcast demo-package --version 2 --out pkg/v2 --weights-mb 64
@@ -57,7 +58,8 @@ def cmd_spec(args: argparse.Namespace) -> int:
     rooms = tuple(args.rooms.split(","))
     spec = demo_spec(rooms=rooms, per_room=args.per_room, host_style=args.style,
                      base_port=args.base_port, timing=args.timing,
-                     chunk_size=int(args.chunk_mib * MIB), peer_rate=args.peer_rate)
+                     chunk_size=int(args.chunk_mib * MIB), peer_rate=args.peer_rate,
+                     relay=args.relay)
     spec.save(args.out)
     print(f"wrote {args.out}: {len(spec.all_nodes())} nodes")
     return 0
@@ -282,7 +284,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_experiment(args: argparse.Namespace) -> int:
     from fleetcast.experiments import main
 
-    return main(args.which, args.out, quick=args.quick)
+    return main(args.which, args.out, quick=args.quick, relay=args.relay)
 
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
@@ -310,6 +312,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timing", choices=["normal", "fast"], default="normal")
     p.add_argument("--chunk-mib", type=float, default=8)
     p.add_argument("--peer-rate", type=float, default=0.0, help="bytes/s upload limit per machine")
+    p.add_argument("--relay", action="store_true",
+                   help="relay chunks between room leaders: the origin sends ~1 copy in total")
     p.add_argument("--out", default="cluster.json")
     p.set_defaults(func=cmd_spec)
 
@@ -399,6 +403,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("which", nargs="?", default="all")
     p.add_argument("--out", default="runs")
     p.add_argument("--quick", action="store_true")
+    p.add_argument("--relay", action="store_true",
+                   help="every FleetCast cluster in the experiments runs in relay mode")
     p.set_defaults(func=cmd_experiment)
 
     p = sub.add_parser("dashboard", help="control dashboard (FastAPI + WebSocket)")

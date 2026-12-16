@@ -164,6 +164,16 @@ class SimCluster:
                 self.net.block(a, b)
         self.hlog.emit("partition", group=group, side=side, others=others)
 
+    def cut_rooms(self, a: str, b: str) -> None:
+        """Cut the link between two rooms: no machine of ``a`` can talk to one of ``b``
+        (each room still reaches the origin and the other rooms)."""
+        side = [m.id for m in self.spec.groups[a]]
+        others = [m.id for m in self.spec.groups[b]]
+        for x in side:
+            for y in others:
+                self.net.block(x, y)
+        self.hlog.emit("partition", group=f"{a}-{b}", rooms=[a, b], side=side, others=others)
+
     def heal(self) -> None:
         self.net.heal()
         self.hlog.emit("heal")

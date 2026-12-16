@@ -1,7 +1,7 @@
 """Tiny dependency-free SVG charts for the experiment report (static images).
 
-Light surface, the validated default categorical order (blue, orange, aqua;
-three slots at most per chart), 2px lines, hairline grid, one y-axis, legend
+Light surface, the validated default categorical order (blue, orange, aqua,
+then yellow; four slots at most per chart, lines and bars only), 2px lines, hairline grid, one y-axis, legend
 plus direct labels at line ends. Every chart is written next to its CSV, which
 is the table view.
 """
@@ -12,6 +12,10 @@ from html import escape
 from pathlib import Path
 
 SERIES = ["#257de0", "#f47230", "#00b894"]  # slots 1-3: validated for every chart form
+# Slot 4 (yellow) passes the adjacent-pair checks used by lines and bars only; it sits
+# below 3:1 on white, so every chart here also names each series at the line end or
+# prints the value on the bar (relief rule).
+SERIES4 = [*SERIES, "#f2a600"]
 INK, INK2, GRID, AXIS, SURFACE = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#ffffff"
 FONT = 'font-family="system-ui,-apple-system,Segoe UI,sans-serif"'
 
@@ -105,7 +109,7 @@ def line_chart(path: str | Path, title: str, subtitle: str, x_label: str, y_labe
                fmt=lambda v: f"{v:g}", x_fmt=lambda v: f"{v:g}",
                colors: list[str] | None = None) -> None:
     """``colors`` keeps one entity's color across charts (default: slots in order)."""
-    names = list(series)[:3]
+    names = list(series)[:4]  # at most four slots (lines and bars)
     colors = colors or SERIES
     xs = [x for name in names for x, _ in series[name]] + [v for _, v in x_references or []] or [0, 1]
     ys = [y for name in names for _, y in series[name]] + [v for _, v in references or []]
@@ -174,7 +178,7 @@ def line_chart(path: str | Path, title: str, subtitle: str, x_label: str, y_labe
 def bar_chart(path: str | Path, title: str, subtitle: str, y_label: str,
               groups: list[str], series: dict[str, list[float]], fmt=lambda v: f"{v:g}",
               colors: list[str] | None = None) -> None:
-    names = list(series)[:3]
+    names = list(series)[:4]  # at most four slots (lines and bars)
     colors = colors or SERIES
     top_value = max((v for name in names for v in series[name]), default=1)
     parts, top = _frame(title, subtitle, "", y_label, top_value, fmt)

@@ -70,7 +70,7 @@ Các mã lỗi ứng dụng:
 
 | Mã | Ai trả | Khi nào |
 | --- | --- | --- |
-| `NOT_LEADER` | `Origin/SubmitVerdict`, `Origin/GetState(confirmed=true)` | Node không phải leader Raft, hoặc là leader nhưng không xác nhận được với quá nửa (ReadIndex). `message` là gợi ý leader, nếu biết. `Origin/Submit` và `Origin/Beat` không ném lỗi này mà trả `ok=false` kèm gợi ý |
+| `NOT_LEADER` | `Origin/SubmitVerdict`, `Origin/GetState(confirmed=true)`; `Peer/GetChunk` khi bật `relay` | Node không phải leader Raft, hoặc là leader nhưng không xác nhận được với quá nửa (ReadIndex). `message` là gợi ý leader, nếu biết. `Origin/Submit` và `Origin/Beat` không ném lỗi này mà trả `ok=false` kèm gợi ý. Ở `Peer/GetChunk` (chỉ khi spec bật `relay`): máy của phòng khác xin khối mà không phải trưởng nhóm của phòng đó theo bản tóm tắt trạng thái của bên nhận (mục 7) |
 | `NO_STATE` | `Peer/GetGroupState` | Máy chưa có bản tóm tắt trạng thái nào |
 | `HASH_MISMATCH` | `Origin/PutChunk` | SHA-256 của dữ liệu khác tên khối |
 | `BAD_NAME` | `Origin/PutChunk` | Tên khối không phải chuỗi hex 64 ký tự |
@@ -153,9 +153,9 @@ Không có lệnh "quay lui". Quay lui là **phát một bản mới** có cùng
 | Phương thức | Việc |
 | --- | --- |
 | `Heartbeat` | Nhịp tim trong phòng, kèm `assign_index` và `leader` (lệnh chỉ định trưởng nhóm mới nhất máy biết), `incarnation`, `uploads` (số lượt gửi khối đang chạy) và `active_version`. Câu trả lời là nhịp tim của bên nhận |
-| `Push` | Trưởng nhóm đưa một khối vừa lấy từ kho gốc cho đúng **một** máy, theo vòng |
-| `Have` / `ListHave` | Báo ngay khối mới có (gom mỗi `have_flush`); lấy cả danh sách khi `incarnation` đổi hoặc khi một máy sống lại |
-| `GetChunk` | Lấy một khối từ máy cùng phòng |
+| `Push` | Trưởng nhóm đưa một khối vừa lấy từ kho gốc (hoặc, khi bật `relay`, từ trưởng nhóm phòng khác) cho đúng **một** máy, theo vòng |
+| `Have` / `ListHave` | Báo ngay khối mới có (gom mỗi `have_flush`); lấy cả danh sách khi `incarnation` đổi hoặc khi một máy sống lại. Khi bật `relay`, trưởng nhóm còn gửi `Have` cho trưởng nhóm các phòng khác (chỉ các khối có phòng nhà là phòng mình) và gọi `ListHave` của trưởng nhóm phòng nhà (mục 7) |
+| `GetChunk` | Lấy một khối từ máy cùng phòng. Khi bật `relay`: trưởng nhóm lấy từ trưởng nhóm phòng khác; máy thường của phòng khác bị từ chối (`NOT_LEADER`) |
 | `Notify` | Leader Raft đẩy trạng thái cho trưởng nhóm; trưởng nhóm chuyển tiếp cho các máy trong phòng, kèm `assign_index` của mình |
 | `GetGroupState` | Máy kéo trạng thái từ trưởng nhóm (anti-entropy). Trả `applied_index` là chỉ số Raft của bản tóm tắt trưởng nhóm đang có |
 | `Prepare` / `Decide` | Pha 1 và pha 2 của hàng rào sẵn sàng (mục 6). `Decide` trả `ok=true` khi máy đã áp dụng xong quyết định |
@@ -469,6 +469,7 @@ Thời gian (`fleetcast/config.py`, `Timing`), tính bằng giây:
 | `gateway_poll` | 0,25 | 0,05 | chu kỳ cổng đọc Raft có xác nhận và đọc trạng thái máy |
 | `judge_timeout` | 30 | 2 | hạn chờ cả lượt chấm, và hạn chờ mỗi câu hỏi chấm (ít nhất `4 × rpc_timeout`); không có kết luận thì validator thử lại sau `judge_timeout / 2` |
 | `leaderless_fallback` | 4,0 | 1,5 | không liên lạc được trưởng nhóm lâu như vậy thì máy được tự lấy từ kho gốc |
+| `relay_fallback` | 4,0 | 1,0 | chỉ khi bật `relay`: trưởng nhóm chờ trưởng nhóm phòng nhà báo có khối lâu như vậy (tính lại từ mỗi lần người đó báo khối mới) rồi tự lấy khối từ kho gốc |
 | `tpc_retry_backoff` | 2,0 | 0,5 | chờ sau khi huỷ hàng rào |
 | `have_flush` | 0,05 | 0,02 | gom tin "có khối" |
 | `assign_grace` | 3,0 | 0,6 | leader Raft mới chờ nhịp `Beat` bao lâu trước khi loại ai khỏi danh sách |
@@ -524,6 +525,7 @@ Cách làm hiện tại:
   - Chỉ trưởng nhóm tải từ kho gốc.
   - Máy không liên lạc được trưởng nhóm quá `leaderless_fallback` cũng được tải.
   - Hai cờ `flat` và `direct` của spec dùng cho các đường so sánh E1, E2.
+  - Cờ `relay` (mặc định tắt) đổi việc này cho trưởng nhóm, xem "Chế độ relay" bên dưới.
 
 **Chia khối trong phòng.**
 
@@ -552,6 +554,58 @@ Cách làm hiện tại:
   không dùng nguồn đó cho khối này trong `10 × rpc_timeout`.
 - Khi lấy từ kho gốc, máy đọc một bản. Node đầu tiên được hỏi là `int(hash[:8], 16) % 3`, sau đó
   lần lượt các node còn lại.
+
+**Chế độ relay giữa các phòng (tùy chọn, `ClusterSpec.relay`, CLI `spec --relay`,
+`experiment --relay`).** Mặc định tắt; khi tắt mọi thứ ở trên giữ nguyên. Bật lên thì kho gốc gửi
+khoảng **1 bản** cho cả đội thay vì 1 bản mỗi phòng, và mỗi khối vẫn vào mỗi phòng đúng 1 lần.
+Cờ không có tác dụng khi `flat` hoặc `direct` bật, hoặc khi chỉ có một phòng.
+
+- **Phòng nhà của khối.** `rooms = sorted(spec.groups)`, phòng nhà là
+  `rooms[int(hash[:8], 16) % len(rooms)]` (`ClusterSpec.home_room`). Mọi node tự tính ra cùng kết
+  quả từ spec: không có lệnh Raft mới, leader không giữ bảng nào.
+- **Đường đi của khối.**
+  - Máy thường: không đổi. Lấy khối trong phòng; trưởng nhóm vẫn đẩy mỗi khối mới vào phòng cho
+    đúng một máy (`Push`), kể cả khối lấy từ phòng khác.
+  - Trưởng nhóm, khối có phòng nhà là phòng mình: lấy từ kho gốc như cũ.
+  - Trưởng nhóm, khối của phòng khác: nếu có máy trong phòng đã giữ khối thì lấy trong phòng; nếu
+    không thì lấy từ **trưởng nhóm của phòng nhà** sau khi người đó báo có khối. Các trưởng nhóm biết
+    nhau qua `groups[*].leader` của bản tóm tắt trạng thái Raft (mục 5).
+  - Trưởng nhóm báo khối vừa có cho trưởng nhóm các phòng khác bằng `Peer/Have`, chỉ các khối có
+    phòng nhà là phòng mình, không chờ trả lời (đường giữa phòng bị cắt không làm chậm tin `Have`
+    trong phòng). Trưởng nhóm đang chờ khối của một phòng nhà gọi `Peer/ListHave` của trưởng nhóm
+    phòng đó ngay lần đầu, rồi mỗi `sync_interval` (anti-entropy giữa các trưởng nhóm). Không gửi
+    gì cho máy thường của phòng khác.
+  - Trưởng nhóm chỉ phục vụ `GetChunk` cho máy phòng khác nếu máy đó là trưởng nhóm của phòng nó
+    (theo bản tóm tắt trạng thái của bên nhận); máy khác nhận `NOT_LEADER`. Nhờ vậy mỗi khối đi
+    qua đường giữa hai phòng một lần cho mỗi phòng nhận, tổng cộng khoảng (G − 1) bản với G phòng.
+  - Ý này theo DS4 tr. 95–96: các siêu nút tự tổ chức thành một mạng ngang hàng với nhau.
+- **Đường dự phòng: tính đúng không phụ thuộc vào relay.** Trưởng nhóm lấy thẳng khối của phòng
+  khác từ kho gốc khi:
+  - phòng nhà chưa có trưởng nhóm trong bản tóm tắt (`no_leader`);
+  - trưởng nhóm phòng nhà không liên lạc được (`unreachable`): một `ListHave` tới người đó lỗi
+    mạng (`relay_unreachable`). Mọi yêu cầu khối đang chờ người đó bị huỷ ngay. Trạng thái này giữ
+    tới khi người đó trả lời lại một `Have` hoặc `ListHave` (`relay_reachable`);
+  - trưởng nhóm phòng nhà chưa báo có khối sau `relay_fallback` (`timeout`). Khoảng này tính từ lúc
+    trưởng nhóm bắt đầu chờ khối, và **tính lại mỗi khi trưởng nhóm phòng nhà báo một khối mới**:
+    người đó còn báo khối mới là còn đang tải phần của mình từ kho gốc, chỉ là chưa tới khối này.
+    Một trưởng nhóm phòng nhà im lặng `relay_fallback` thì mọi khối còn thiếu của phòng đó đi về
+    kho;
+  - một lần lấy từ trưởng nhóm phòng khác quá hạn, lỗi mạng, sai hash hoặc bị từ chối (`failed`):
+    xử lý như nguồn thường (hạ điểm nguồn, ghi `failed_until`), rồi lấy khối đó từ kho gốc. Hạn của
+    một lần lấy từ phòng khác là `chunk_timeout`, như khi lấy từ kho gốc, không phải hạn thích nghi
+    trong phòng: trưởng nhóm phòng nhà xếp hàng yêu cầu của cả phòng nó lẫn của các trưởng nhóm
+    khác, nên trả lời chậm là bình thường. Yêu cầu chờ quá hạn thích nghi, hoặc lỗi mạng
+    (`relay_fetch_failed`), làm trưởng nhóm hỏi `ListHave` để biết người kia chỉ chậm hay đã mất
+    liên lạc (khi đó là trường hợp `unreachable` ở trên). Bản đầu dùng hạn thích nghi trong phòng
+    (1 s ở `fast`): ở E2 nó huỷ 83 lần lấy từ phòng khác và làm kho gửi 1,75 bản thay vì 1.
+
+  Mỗi lần dự phòng ghi `relay_fallback` (`hash`, `from_room`, `reason`); mỗi lần lấy được từ phòng
+  khác ghi `relay_fetch` (`docs/log.md`). Không đổi gì ở Raft, hàng rào, cổng, bộ duyệt hay cờ
+  thu hồi, và không có bất biến mới: relay chỉ đổi đường đi của byte, I1–I8 giữ nguyên. Test:
+  `tests/test_relay.py`.
+- **Giới hạn.** Trưởng nhóm là đường duy nhất vào phòng và còn phải gửi phần khối của phòng mình
+  cho G − 1 trưởng nhóm khác, nên đường gửi của trưởng nhóm thành chỗ nghẽn (cận dưới ở E2). Trong
+  lúc chưa có trưởng nhóm mới, máy thường vẫn tự lấy từ kho sau `leaderless_fallback` như cũ (A8).
 
 ## 8. Cổng theo phiên bản (`fleetcast/gateway.py`)
 
@@ -917,6 +971,13 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.4**, chế độ relay giữa các phòng (K2), tùy chọn, mặc định tắt; không đổi dây gRPC, không đổi
+lệnh Raft: `ClusterSpec.relay`, `Timing.relay_fallback`, CLI `spec --relay` và `experiment --relay`;
+`Peer/Have`, `Peer/ListHave`, `Peer/GetChunk` dùng thêm giữa các trưởng nhóm; `Peer/GetChunk` trả
+`NOT_LEADER` cho máy thường của phòng khác khi bật relay; sự kiện `relay_fetch`, `relay_fallback`,
+`relay_unreachable`, `relay_reachable`; `SimCluster.cut_rooms` (cắt đường giữa hai phòng, sự kiện
+`partition` có thêm `rooms`). Mục 7.
 
 **v2.3**, demo thật trên Docker (không đổi dây gRPC, không đổi lệnh Raft): dashboard live có đủ lệnh
 người vận hành (tải lên, `/api/release/demo`, `approve`, `revoke`, `rollback`), lỗi `isolate` /

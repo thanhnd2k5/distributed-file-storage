@@ -84,6 +84,11 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `chunk_stored` | `hash`, `source` (id máy, `@origin` hoặc `@push`), `bytes`, `ok`, `actual` (hash thật của dữ liệu), `ms` (không có với `@push`) | I2 |
 | `chunk_rejected` | `hash`, `source`, `actual` | |
 | `chunk_deadline` | `hash`, `source`, `limit_s` (hạn thích nghi lúc huỷ): yêu cầu quá hạn, có nguồn khác nên bị huỷ | |
+| `relay_fetch` | `hash`, `from_room` (phòng nhà của khối), `source` (trưởng nhóm phòng nhà), `reason="home_room"`, `bytes`, `ms`. Chỉ có khi spec bật `relay`: trưởng nhóm vừa lấy xong một khối từ trưởng nhóm của phòng khác | |
+| `relay_fallback` | `hash`, `from_room` (phòng nhà của khối), `leader` (trưởng nhóm phòng nhà theo bản tóm tắt trạng thái, `""` nếu chưa có), `reason`: `no_leader` (phòng nhà chưa có trưởng nhóm), `unreachable` (không liên lạc được trưởng nhóm phòng nhà), `timeout` (trưởng nhóm phòng nhà chưa báo có khối sau `relay_fallback`), `failed` (lần lấy từ trưởng nhóm đó quá hạn, sai hash hoặc bị từ chối). Ghi lúc trưởng nhóm bắt đầu lấy khối đó thẳng từ kho gốc | |
+| `relay_fetch_failed` | `hash`, `source`, `from_room`, `error`: một `GetChunk` tới trưởng nhóm phòng khác lỗi mạng hoặc quá `chunk_timeout`; khối đó đi về kho (`relay_fallback` với `reason="failed"`) và trưởng nhóm hỏi `ListHave` của người kia | |
+| `relay_unreachable` | `leader`, `room`, `error`: một `ListHave` tới trưởng nhóm phòng khác lỗi mạng; các yêu cầu khối đang chờ người đó bị huỷ, và khối của phòng đó lấy từ kho gốc cho tới khi người đó trả lời lại | |
+| `relay_reachable` | `leader`, `room`: trưởng nhóm phòng khác trả lời lại (`Have` hoặc `ListHave`) | |
 | `version_complete` | `versions` | |
 | `app_load` | `version`, `role` (`active`, `trial` hoặc `prepare`) | I3, I5 |
 | `app_load_failed` | `version`, `role`, `error` | |
@@ -135,7 +140,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | --- | --- | --- |
 | `fault_set` | `delay_s`, `rate_bps`, `corrupt_next`, `block`, `unblock_all`. Node nào cũng có thể ghi | mốc gây lỗi cho I4 |
 | `node_killed` / `node_restarted` | `target` | I2/I3/I4 cuối lượt bỏ qua máy kết thúc ở trạng thái bị giết; mốc gây lỗi cho I4 |
-| `partition` | `group`, `side`, `others` | mốc gây lỗi cho I4 |
+| `partition` | `group`, `side`, `others`. Cắt đường giữa hai phòng (`SimCluster.cut_rooms`) ghi thêm `rooms` = [phòng, phòng], với `group` = `"B-C"` | mốc gây lỗi cho I4 |
 | `heal` | | mốc gây lỗi cho I4 |
 | `isolate` | `target`, `on` | node bị cắt khỏi mọi node khác (dashboard sim); mốc gây lỗi cho I4. Ở live, mỗi node ghi `fault_set` với `block` / `unblock_all` |
 

@@ -22,6 +22,14 @@
   only a committed version serves users. Older versions stay loaded so a
   request pinned to them by a gateway is still answered exactly.
 * Revocation flags: drop the version, never fetch, load or serve it again.
+* Optional relay mode (``ClusterSpec.relay``, design K2): each chunk has a home
+  room, ``rooms[int(hash[:8], 16) % len(rooms)]``. Only the home room's leader
+  fetches it from the origin; every other room leader fetches it from that
+  leader once it has announced it (``Peer/Have`` and ``Peer/ListHave`` sent
+  between room leaders only). The origin then sends about one copy in total.
+  A room leader falls back to the origin when the home room has no leader, the
+  home leader cannot be reached, or it announced nothing new for
+  ``relay_fallback`` while the chunk is still missing.
 """
 
 from __future__ import annotations
@@ -162,6 +170,14 @@ class Peer:
         self.last_state_ts = 0.0
         self.last_state_event: tuple | None = None
         self.stale_logged: set[tuple[str, int]] = set()
+        # relay mode (room leaders only): what the other rooms' leaders announced
+        self.relay = spec.relay_active()
+        self.relay_have: dict[str, set[str]] = {}
+        self.relay_heard: dict[str, float] = {}  # leader -> last time it announced a new chunk
+        self.relay_down: dict[str, str] = {}  # leader -> why it counts as unreachable
+        self.relay_wait: dict[str, float] = {}  # chunk -> when we started waiting for it
+        self.relay_probing: set[str] = set()
+        self.relay_probed: dict[str, float] = {}
 
     # ================================================================ basics ==
     def _now(self) -> float:
@@ -717,6 +733,14 @@ class Peer:
                 continue
             if now - self.inflight_since.get(digest, now) <= limit:
                 continue
+            if self.relay and self._other_room(source):
+                # Like the origin, a home room's leader queues requests from its whole room
+                # and from the other leaders: a slow answer is normal, so wait for
+                # chunk_timeout. Only ask (ListHave, a small message) whether it is still
+                # reachable; if not, every request to it is cancelled (_relay_mark_down).
+                if now - self.relay_probed.get(source, 0.0) > self.timing.sync_interval:
+                    self._relay_probe(source)
+                continue
             if not self._other_holder(digest, source, origin_ok):
                 continue
             self.selector.penalize(source)
@@ -740,6 +764,9 @@ class Peer:
         origin_ok = self._may_use_origin()
         candidates = []
         stranded = False  # a wanted chunk that no member we know of holds
+        relaying = self.relay and self.is_room_leader()
+        fallbacks: dict[str, tuple[str, str, str]] = {}  # chunk -> (home room, leader, reason)
+        waiting_on: set[str] = set()  # home leaders we wait for or count as unreachable
         for digest in self.wanted_chunks():
             if digest in self.inflight:
                 continue
@@ -751,12 +778,30 @@ class Peer:
             if self.spec.flat and self.failed_until.get((digest, ORIGIN), 0) <= now:
                 holders.append(ORIGIN)
             if not holders:
+                if relaying and self.spec.home_room(digest) != self.group:
+                    source, home, leader, reason = self._relay_choice(digest, now)
+                    if leader:
+                        waiting_on.add(leader)
+                    if source is None:
+                        continue  # the home room's leader is still fetching it: wait
+                    if source != ORIGIN:
+                        candidates.append((0, self.rng.random(), digest, [source]))
+                        continue
+                    if self.failed_until.get((digest, ORIGIN), 0) <= now:
+                        fallbacks[digest] = (home, leader, reason)
+                        candidates.append((0, self.rng.random(), digest, [ORIGIN]))
+                    continue
                 if origin_ok and self.failed_until.get((digest, ORIGIN), 0) <= now:
                     candidates.append((0, self.rng.random(), digest, [ORIGIN]))
                 elif not origin_ok:
                     stranded = True
                 continue
             candidates.append((len(holders), self.rng.random(), digest, holders))
+        for leader in waiting_on:
+            # Anti-entropy between room leaders: lost announcements, and whether a leader
+            # we count as unreachable answers again.
+            if now - self.relay_probed.get(leader, 0.0) > self.timing.sync_interval:
+                self._relay_probe(leader)
         if stranded and now - self.last_have_refresh > self.timing.sync_interval:
             # Missing chunks with no known holder: our view of who has what may be stale
             # (lost announcements). Pull the lists again (anti-entropy, DS4 §4.4.3).
@@ -772,18 +817,104 @@ class Peer:
             info = {
                 h: SourceInfo(
                     load=self.peer_load.get(h, 0),
-                    same_room=h != ORIGIN,
+                    same_room=h != ORIGIN and not self._other_room(h),
                     inflight=self.inflight_to.get(h, 0),
                     waiting_bps=self.spec.chunk_size / oldest[h] if oldest.get(h, 0) > 0 else 0.0,
                 )
                 for h in holders
             }
             source = holders[0] if len(holders) == 1 else self.selector.choose(holders, info)
+            if source == ORIGIN and digest in fallbacks:
+                home, leader, reason = fallbacks[digest]
+                self.log.emit("relay_fallback", hash=digest, from_room=home, leader=leader,
+                              reason=reason)
             self.inflight_to[source] = self.inflight_to.get(source, 0) + 1
             task = asyncio.ensure_future(self._fetch(digest, source))
             self.inflight[digest] = (source, task)
             self.inflight_since[digest] = now
             task.add_done_callback(lambda t, d=digest, src=source: self._fetch_done(d, src, t))
+
+    # ------------------------------------------------------ relay (K2) --
+    def _other_room(self, node_id: str) -> bool:
+        group = self.spec.group_of(node_id)
+        return bool(group) and group != self.group
+
+    def _room_leader(self, room: str) -> str:
+        """A room's leader as Raft recorded it in the state summary (``groups[*].leader``)."""
+        return (self.view.get("groups", {}).get(room) or {}).get("leader") or ""
+
+    def _relay_choice(self, digest: str, now: float) -> tuple[str | None, str, str, str]:
+        """Room leader, chunk homed in another room: (source, home room, its leader, reason).
+        source is the home leader, ORIGIN (fallback, with the reason) or None (wait)."""
+        home = self.spec.home_room(digest)
+        leader = self._room_leader(home)
+        if not leader or leader == self.id:
+            return ORIGIN, home, leader, "no_leader"
+        if leader in self.relay_down:
+            return ORIGIN, home, leader, "unreachable"
+        if digest in self.relay_have.get(leader, ()):
+            if self.failed_until.get((digest, leader), 0) <= now:
+                return leader, home, leader, ""
+            return ORIGIN, home, leader, "failed"  # timed out or bad hash from that leader
+        since = self.relay_wait.setdefault(digest, now)
+        # The window restarts whenever the home leader announces a new chunk: a leader
+        # still making progress is still fetching (it may just have many chunks to get).
+        if now - max(since, self.relay_heard.get(leader, 0.0)) > self.timing.relay_fallback:
+            return ORIGIN, home, leader, "timeout"
+        return None, home, leader, ""
+
+    def _relay_learn(self, leader: str, hashes) -> None:
+        known = self.relay_have.setdefault(leader, set())
+        new = set(hashes) - known
+        known.update(new)
+        if new:
+            self.relay_heard[leader] = self._now()
+        if self.relay_down.pop(leader, None) is not None:
+            self.log.emit("relay_reachable", leader=leader, room=self.spec.group_of(leader))
+        self.kick.set()
+
+    def _relay_mark_down(self, leader: str, why: str) -> None:
+        if leader not in self.relay_down:
+            self.relay_down[leader] = why
+            self.log.emit("relay_unreachable", leader=leader, room=self.spec.group_of(leader),
+                          error=why)
+            # Fail fast, as for a member that lost its heartbeat: requests to it would hang
+            # until chunk_timeout; cancel them so the chunks go to the origin now.
+            for digest, (source, task) in list(self.inflight.items()):
+                if source == leader:
+                    self.failed_until[(digest, leader)] = self._now() + self.timing.rpc_timeout * 4
+                    task.cancel()
+            self.kick.set()
+
+    def _relay_probe(self, leader: str) -> None:
+        if leader in self.relay_probing or not self.running:
+            return
+        self.relay_probing.add(leader)
+        self.relay_probed[leader] = self._now()
+        asyncio.ensure_future(self._relay_list(leader))
+
+    async def _relay_list(self, leader: str) -> None:
+        try:
+            reply = await self._call(leader, "Peer/ListHave", pb.Empty())
+        except (NetError, RemoteError) as exc:
+            self._relay_mark_down(leader, f"list_have: {str(exc)[:80]}")
+            return
+        finally:
+            self.relay_probing.discard(leader)
+        self._relay_learn(leader, reply.hashes)
+
+    def _relay_announce(self, batch: list[str]) -> None:
+        """Room leader: tell the other room leaders (only them) which of the chunks homed
+        in this room it just got. Not awaited: a cut room link must not delay the
+        announcements inside the room."""
+        mine = [d for d in batch if self.spec.home_room(d) == self.group]
+        if not mine:
+            return
+        message = pb.HaveMsg(sender=self.id, hashes=mine)
+        for room in self.spec.groups:
+            leader = self._room_leader(room)
+            if room != self.group and leader and leader != self.id:
+                asyncio.ensure_future(self._quiet(leader, "Peer/Have", message))
 
     async def _fetch_from_origin(self, digest: str) -> bytes:
         origins = list(self.spec.origin_ids())
@@ -815,6 +946,7 @@ class Peer:
         if self.blobs.has(digest) or not self._wanted(digest):
             return True  # duplicate, or revoked while in flight
         self.blobs.put(digest, data, verify=False)
+        self.relay_wait.pop(digest, None)
         finished = []
         for version, missing in self.missing.items():
             if digest in missing:
@@ -850,17 +982,29 @@ class Peer:
                 self.failed_until[(digest, source)] = self._now() + self.timing.rpc_timeout * 10
                 return
             self.selector.update(source, len(data) / elapsed)
-            if source != ORIGIN:
+            relayed = self.relay and self._other_room(source)
+            if source != ORIGIN and not relayed:
                 self.recent_fetch.append(elapsed)
-            if source == ORIGIN and self.is_room_leader() and not (self.spec.flat or self.spec.direct):
+            if relayed:
+                self.log.emit("relay_fetch", hash=digest, from_room=self.spec.group_of(source),
+                              source=source, reason="home_room", bytes=len(data),
+                              ms=round(elapsed * 1000, 1))
+            if (source == ORIGIN or relayed) and self.is_room_leader() and \
+                    not (self.spec.flat or self.spec.direct):
                 self._push_one(digest, data)
         except RemoteError as exc:
             if exc.code == "NOT_FOUND" and source in self.have:
                 self.have[source].discard(digest)
+            if exc.code == "NOT_FOUND" and source in self.relay_have:
+                self.relay_have[source].discard(digest)
             self.failed_until[(digest, source)] = self._now() + self.timing.rpc_timeout
-        except NetError:
+        except NetError as exc:
             self.selector.penalize(source)
             self.failed_until[(digest, source)] = self._now() + self.timing.rpc_timeout * 4
+            if self.relay and self._other_room(source):
+                self.log.emit("relay_fetch_failed", hash=digest, source=source,
+                              from_room=self.spec.group_of(source), error=str(exc)[:120])
+                self._relay_probe(source)  # dead or cut off, or only this request lost?
 
     def _push_one(self, digest: str, data: bytes) -> None:
         """Room leader: hand a chunk from the origin to one member, round robin."""
@@ -904,6 +1048,8 @@ class Peer:
                 continue
             batch, self.pending_have = self.pending_have, []
             message = pb.HaveMsg(sender=self.id, hashes=batch)
+            if self.relay and self.is_room_leader():
+                self._relay_announce(batch)
             targets = [m for m in self.others if self.alive(m)]
             await asyncio.gather(*(self._quiet(m, "Peer/Have", message) for m in targets))
 
@@ -911,12 +1057,18 @@ class Peer:
         if request.sender in self.have:
             self.have[request.sender].update(request.hashes)
             self.kick.set()
+        elif self.relay and self._other_room(request.sender):
+            self._relay_learn(request.sender, request.hashes)
         return pb.Ack(ok=True)
 
     async def rpc_list_have(self, request: pb.Empty) -> pb.HaveMsg:
         return pb.HaveMsg(sender=self.id, hashes=sorted(self.blobs.hashes()))
 
     async def rpc_get_chunk(self, request: pb.GetChunkRequest) -> pb.GetChunkReply:
+        if self.relay and self._other_room(request.requester) and \
+                self._room_leader(self.spec.group_of(request.requester)) != request.requester:
+            # Across rooms, chunks go from room leader to room leader only.
+            raise AppError("NOT_LEADER", f"{request.requester} is not a room leader")
         data = self.blobs.get(request.hash)
         if data is None:
             raise AppError("NOT_FOUND", request.hash)

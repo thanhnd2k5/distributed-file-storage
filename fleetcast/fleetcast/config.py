@@ -36,6 +36,9 @@ class Timing:
     gateway_lease: float = 1.0
     judge_timeout: float = 30.0
     leaderless_fallback: float = 4.0  # members may use the origin if leaderless this long
+    # Relay mode (ClusterSpec.relay): a room leader waits this long for the home room's
+    # leader to announce a chunk before it fetches the chunk from the origin itself.
+    relay_fallback: float = 4.0
     tpc_retry_backoff: float = 2.0
     have_flush: float = 0.05  # batch "I have chunk X" announcements
     chunk_deadline: float = 5.0  # a chunk request older than this is cancelled and asked elsewhere
@@ -63,6 +66,7 @@ FAST = Timing(
     gateway_lease=0.2,
     judge_timeout=2.0,
     leaderless_fallback=1.5,
+    relay_fallback=1.0,
     tpc_retry_backoff=0.5,
     have_flush=0.02,
     chunk_deadline=1.0,
@@ -131,6 +135,10 @@ class ClusterSpec:
     inter_room_rate: float = 0.0  # bytes/s each site may send to other sites (shared), 0 = none
     flat: bool = False  # E1 baseline: one swarm, every machine may use the origin
     direct: bool = False  # E1/E2 baseline: every machine downloads from the origin
+    # Optional: the origin sends about one copy for the whole fleet. Each chunk has a home
+    # room; only that room's leader fetches it from the origin, other room leaders fetch
+    # it from that leader (docs/contract.md section 7). Off = the default behaviour.
+    relay: bool = False
     peer_rate: float = 0.0  # bytes/s upload limit per machine (token bucket), 0 = none
     origin_rate: float = 0.0  # bytes/s upload limit per origin node, 0 = none
     timing_overrides: dict[str, float] = field(default_factory=dict)  # e.g. slower heartbeats for big swarms
@@ -181,6 +189,15 @@ class ClusterSpec:
                 if member.id == node_id:
                     return position
         raise KeyError(node_id)
+
+    def home_room(self, digest: str) -> str:
+        """Relay mode: the room whose leader fetches this chunk from the origin.
+        Every node computes the same answer from the spec, so nothing is stored."""
+        rooms = sorted(self.groups)
+        return rooms[int(digest[:8], 16) % len(rooms)]
+
+    def relay_active(self) -> bool:
+        return self.relay and not (self.flat or self.direct) and len(self.groups) > 1
 
     def app_hosts(self) -> list[NodeSpec]:
         return [node for node in self.peers() if node.app]

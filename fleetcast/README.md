@@ -47,6 +47,11 @@ Tài liệu:
   - So với P2P phẳng, FleetCast **không** thắng về byte từ kho hay thời gian xong khi đường giữa
     các phòng không bị giới hạn. Nó thắng ở **byte qua đường giữa các phòng**. E1 và E2 đo đúng
     số này và vẽ cận dưới của chính FleetCast.
+  - **Chế độ relay (tùy chọn, `spec --relay`):** mỗi khối có một phòng nhà tính từ hash; chỉ
+    trưởng nhóm phòng nhà lấy khối từ kho, các trưởng nhóm khác lấy từ người đó. Kho gửi khoảng
+    **1 bản** cho cả đội, đổi lại khoảng G − 1 bản đi giữa các phòng. Trên simulator chế độ này
+    **chậm hơn** chế độ mặc định (E2: 18,3 s so với 9,5 s), xem phần kết quả.
+    [`docs/contract.md` mục 7](docs/contract.md).
 - **Một chỗ chốt: đổi bản hai bước (mượn khung 2PC), quyết định ghi qua Raft.**
   1. Bản mới chạy thử ở phòng A; validator chấm nó.
   2. Phiếu duyệt có chữ ký được ghi vào Raft.
@@ -307,7 +312,7 @@ máy (`run --id all`) với llama.cpp thật và dashboard live; `docker compose
 | Lệnh | Việc |
 | --- | --- |
 | `keygen --key-dir D [--spec S]` | Tạo ba khóa Ed25519 (`origin.key`, `operator.key`, `validator.key` trong D) và ghi khóa công khai vào spec |
-| `spec --style docker\|local [--timing fast] [--chunk-mib N] [--peer-rate B] --out S` | Viết cluster spec: 3 kho gốc, phòng A/B/C × 4 máy, 2 cổng, validator |
+| `spec --style docker\|local [--timing fast] [--chunk-mib N] [--peer-rate B] [--relay] --out S` | Viết cluster spec: 3 kho gốc, phòng A/B/C × 4 máy, 2 cổng, validator. `--relay` bật chế độ chuyền khối giữa các phòng (kho gửi khoảng 1 bản cho cả đội; [`docs/contract.md` mục 7](docs/contract.md)) |
 | `run --spec S --id ID\|a,b\|all [--data D] [--logs L] [--bind H] [--key-file F] [--validator-key-file F]` | Chạy một hay nhiều node trên gRPC thật |
 | `demo-package --version N --out DIR [--weights-mb M] [--spec FILE]` | Viết gói demo vN; lớp trọng số căn theo `chunk_size` của spec (mặc định 8 MiB) |
 | `publish --spec S --dir DIR --version N [--label L] [--notes T] [--approve] [--operator-key F]` | Upload nối tiếp, đăng ký phiên bản có chữ ký người vận hành; `--approve` là duyệt tay có chữ ký |
@@ -318,20 +323,20 @@ máy (`run --id all`) với llama.cpp thật và dashboard live; `docker compose
 | `fault --spec S --target ID [--delay s] [--rate B] [--corrupt] [--judge-blocked 1\|-1] [--judge rules\|claude] [--block a,b] [--unblock]` | Gây lỗi trong tiến trình qua `Control/SetFault`. Mỗi lệnh đặt lại `delay` |
 | `check LOGDIR [--json] [--trial-group A] [--settle T]` | Bộ kiểm tra I1–I8; `--settle` là cửa sổ T giây của I4; mã thoát 1 nếu có vi phạm |
 | `judge-accuracy [--out DIR]` | E9: chấm 20 bản có nhãn bằng bộ luật offline |
-| `experiment [all\|E1,…] [--out runs] [--quick]` | Thí nghiệm E1–E9 trên simulator |
+| `experiment [all\|E1,…] [--out runs] [--quick] [--relay]` | Thí nghiệm E1–E9 trên simulator. `--relay`: mọi cụm FleetCast trong các thí nghiệm bật relay (không có `--relay`, E1, E2, E4 vẫn chạy thêm đường relay để so) |
 | `dashboard [--mode sim\|live] [--host] [--port] [--spec S] [--logs L]` | Màn hình điều khiển |
 
 Thí nghiệm:
 
 | # | Đo gì |
 | --- | --- |
-| E1 | Byte ra từ kho gốc và byte giữa các phòng khi số máy tăng (máy nhẹ) |
-| E2 | Thời gian cả đội xong (CDF), có và không giới hạn đường giữa phòng, kèm cận dưới P2P và cận dưới FleetCast |
+| E1 | Byte ra từ kho gốc và byte giữa các phòng khi số máy tăng (máy nhẹ): tải thẳng, P2P phẳng, FleetCast, FleetCast relay |
+| E2 | Thời gian cả đội xong (CDF), có và không giới hạn đường giữa phòng, kèm cận dưới P2P, FleetCast và FleetCast relay |
 | E3 | Byte phải tải khi v2 chỉ khác v1 một ít |
-| E4 | Chịu lỗi giữa lúc phát |
+| E4 | Chịu lỗi giữa lúc phát; thêm một lượt bật relay, có cả lỗi cắt đường giữa hai phòng |
 | E5 | Đổi đồng loạt qua cổng, giết leader giữa hàng rào |
 | E6 | Thu hồi và máy vắng mặt |
-| E7 | Bộ kiểm tra với 5 lỗi cài sẵn |
+| E7 | Bộ kiểm tra với 6 lỗi cài sẵn |
 | E8 | Chọn nguồn khi một máy bỗng chậm: `random`, `least_loaded`, `weighted`, `bandit` trên một phòng 12 máy |
 | E9 | Độ đúng của giám khảo trên bộ câu hỏi cố định |
 
@@ -466,22 +471,25 @@ mục 12.
 
 ## Kết quả thí nghiệm
 
-**Dữ liệu mô phỏng.** Toàn bộ số dưới đây đo trên SimNetwork trong một tiến trình (Windows 11,
-Python 3.11), với `python -m fleetcast experiment all --out runs`. Bảng đầy đủ và biểu đồ nằm ở
-[docs/results/summary.md](docs/results/summary.md). Docker và mạng thật chưa được đo.
+**Dữ liệu mô phỏng.** Toàn bộ số dưới đây đo trên SimNetwork trong một tiến trình, với
+`python -m fleetcast experiment all --out runs` (E9 dùng giám khảo offline `rules`), chạy lại sau
+khi có I7, I8, lease và chế độ relay. Máy đo: Intel Core i7-1355U (10 nhân, 12 luồng), RAM 15,7 GiB,
+Windows 11 Home 10.0.22631, Python 3.11.8; trong lúc đo máy còn chạy một dashboard `--mode sim`.
+Bảng đầy đủ, CSV và biểu đồ nằm ở [docs/results/](docs/results/summary.md). Docker và mạng thật
+chưa được đo.
 
 | Thí nghiệm | Kết quả chính |
 |---|---|
-| E1 · byte ra từ kho gốc (n = 12 / 24 / 48) | Tải thẳng gửi n bản. P2P phẳng gửi 5,6 / 10,5 / 20,2 bản. FleetCast luôn gửi 3 bản (1 bản mỗi phòng) và 0 byte khối giữa các phòng; P2P phẳng có 4,4 / 9,3 / 18,9 bản đi giữa phòng |
-| E2 · thời gian cả đội xong (30 máy, gói 8 MiB) | p50: tải thẳng 49,6 s, P2P phẳng 11,6 s, FleetCast 10,1 s. Khi mỗi phòng chỉ gửi ra 5 MiB/s: P2P phẳng 12,4 s, FleetCast 10,3 s |
+| E1 · byte ra từ kho gốc (n = 12 / 24 / 48) | Tải thẳng gửi n bản. P2P phẳng gửi 5,5 / 9,6 / 20,1 bản và có 4,8 / 9,9 / 18,9 bản đi giữa phòng. FleetCast luôn gửi 3 bản (1 bản mỗi phòng), 0 byte khối giữa phòng. **FleetCast relay** gửi 1,00 bản ở cả ba cỡ, 2,00 bản đi giữa phòng (đúng G − 1), 0 lần dự phòng; nhưng xong chậm hơn FleetCast: 2,12 / 3,49 / 6,44 s so với 1,75 / 2,92 / 4,42 s |
+| E2 · thời gian cả đội xong (30 máy, gói 8 MiB) | p50: tải thẳng 47,4 s, P2P phẳng 11,2 s, FleetCast 9,5 s, **FleetCast relay 18,3 s** (kho 1,00 bản, 2,00 bản giữa phòng, 0 lần dự phòng). Khi mỗi phòng chỉ gửi ra 5 MiB/s: P2P phẳng 11,6 s, FleetCast 9,5 s, relay 18,3 s (kho 1,02 bản, 2 lần dự phòng vì `timeout`). Cận dưới: FleetCast 2,4 s, relay 2,67 s |
 | E3 · v2 chỉ khác vài khối | Byte đo được bằng đúng byte tính trước ở mọi k (0 → 64 khối đổi) |
-| E4 · lỗi giữa lúc phát | 6 trường hợp (không lỗi; giết leader Raft; giết trưởng nhóm; cắt đôi nhóm; cô lập trưởng nhóm; chặn giám khảo 3 s) đều giữ đủ I1–I6 (đo trước khi có I7, I8; chưa chạy lại). Phát xong sau 3,2–4,7 s, hồi phục sau 0,3–0,9 s |
-| E5 · đổi v1 → v2 qua cổng, giết leader giữa 2PC | 359 câu trả lời: 0 lùi bản, 0 câu v2 trước khi chốt. Leader mới (nhiệm kỳ 2) chốt giao dịch |
-| E6 · thu hồi v3 | Giám khảo đánh trượt v3 ở cổng bắt buộc. 0 câu trả lời v3 tới người dùng. Cờ thu hồi có sau 1,9 s. C2 tắt máy lúc đó, khi bật lại xoá 18 khối chỉ v3 dùng trong 0,03 s |
-| E7 · 5 lỗi cài sẵn | Cả 5 bị bộ kiểm tra bắt (I1, I2, I3, I5, I6). Khi tắt lỗi, cả 5 lần chạy đều sạch. Lỗi thứ 6, `stale_gateway` (I7), thêm sau: chỉ chạy trong `tests/test_checker.py`, chưa chạy lại E7 |
-| E8 · một máy bỗng chậm (12 máy) | Cả nhóm xong sau: ngẫu nhiên 20 s, ít tải nhất 13,5 s, trọng số cố định 13,4 s, bandit 13,1 s |
-| E9 · giám khảo trên 20 bản có nhãn | `rules` đúng 19/20 (1 bản tốt bị đánh trượt oan: bản viết số bằng chữ). `claude` (Haiku 5.5, đo thật) đúng 20/20 |
-| E9 · container (12 bản) và bộ ảnh (8 bản) | Container: `rules` 10/12, `claude` 12/12. Ảnh: `rules` 4/8 (lọt cả 4 ảnh sai), `claude` 8/8 (sau 2 lần sửa prompt/schema, xem trên) |
+| E4 · lỗi giữa lúc phát | Chế độ mặc định: 6 trường hợp (không lỗi; giết leader Raft; giết trưởng nhóm; cắt đôi nhóm; cô lập trưởng nhóm; chặn giám khảo 3 s) đều giữ đủ I1–I8; phát xong sau 3,4–4,8 s, hồi phục sau 0,27–0,96 s. Relay: cùng 6 lỗi cộng cắt đường giữa phòng B và C, cả 7 giữ đủ I1–I8; phát xong sau 4,6–5,7 s (không lỗi: 5,65 s so với 3,53 s mặc định), kho gửi 3,25 MiB thay vì 9,76 MiB. Giết trưởng nhóm B: 19 lần dự phòng (`unreachable`), kho gửi 5,19 MiB. Cắt đường B–C: 40 lần dự phòng (`unreachable`), lần đầu 0,76 s sau khi cắt, kho gửi 5,63 MiB, phát xong sau 5,6 s |
+| E5 · đổi v1 → v2 qua cổng, giết leader giữa 2PC | 189 câu trả lời: 0 lùi bản, 0 câu v2 trước khi chốt. Leader mới (nhiệm kỳ 2) chốt giao dịch |
+| E6 · thu hồi v3 | Giám khảo đánh trượt v3 ở cổng bắt buộc. 0 câu trả lời v3 tới người dùng. Cờ thu hồi có sau 1,6 s. C2 tắt máy lúc đó, khi bật lại xoá 18 khối chỉ v3 dùng trong 0,03 s |
+| E7 · 6 lỗi cài sẵn | Cả 6 bị bộ kiểm tra bắt (I1, I2, I3, I5, I6 và I7 với `stale_gateway`). Khi tắt lỗi, cả 6 lần chạy và câu chuyện v1→v2→v3 đều sạch |
+| E8 · một máy bỗng chậm (12 máy) | Cả nhóm xong sau (trung bình 3 lần): ngẫu nhiên 19,0 s, ít tải nhất 14,4 s, trọng số cố định 14,1 s, bandit 13,9 s |
+| E9 · giám khảo trên 20 bản có nhãn | `rules` đúng 19/20 (1 bản tốt bị đánh trượt oan: bản viết số bằng chữ). `claude` (Haiku 5.5, đo thật, không chạy lại) đúng 20/20 |
+| E9 · container (12 bản) và bộ ảnh (8 bản) | Container: `rules` 10/12, `claude` 12/12. Ảnh: `rules` 4/8 (lọt cả 4 ảnh sai), `claude` 8/8 (sau 2 lần sửa prompt/schema, xem trên). Số `claude` là lần đo trước, không chạy lại |
 
 Đọc số cho đúng:
 
@@ -490,12 +498,30 @@ Python 3.11), với `python -m fleetcast experiment all --out runs`. Bảng đ�
   khảo luôn đúng.
 
 - Ưu thế của FleetCast so với P2P phẳng nằm ở **byte**: kho gốc chỉ gửi 3 bản, và không có khối nào
-  đi giữa các phòng. Về **thời gian**, FleetCast chỉ nhanh hơn P2P phẳng khoảng 13–17 %.
+  đi giữa các phòng. Về **thời gian**, FleetCast chỉ nhanh hơn P2P phẳng khoảng 15–18 %.
+- **Relay chậm hơn chế độ mặc định ở mọi phép đo thời gian**: E1 chậm hơn 20 % / 20 % / 46 %
+  (n = 12 / 24 / 48), E2 chậm gần gấp đôi (18,3 s so với 9,5 s, có hay không giới hạn đường giữa
+  phòng), E4 không lỗi 5,65 s so với 3,53 s. Cận dưới chỉ chênh 11 % (2,67 s so với 2,4 s), nên phần
+  chậm không do băng thông mà do **hàng đợi gửi của trưởng nhóm phòng nhà**: hàng đợi đó là FIFO,
+  chung cho yêu cầu của 9 máy trong phòng nó (mỗi máy tới 8 yêu cầu) và của các trưởng nhóm khác.
+  Đo riêng với cấu hình E2: một lần lấy khối từ phòng khác mất trung vị 1,28 s (p90 1,38 s); trưởng
+  nhóm chỉ có 8 lượt tải song song, nên nhận khối của phòng khác chỉ khoảng 0,4 MiB/s và xong
+  cả gói sau 16,4–17,0 s; máy trong phòng chờ theo (một lần lấy trong phòng mất trung vị 1,2 s,
+  so với 0,08 s ở chế độ mặc định). Cho trưởng nhóm phòng nhà phục vụ trưởng nhóm khác trước sẽ
+  bớt chỗ nghẽn này, nhưng nằm ngoài thiết kế đã chốt nên chưa làm. Relay đổi thời gian lấy byte:
+  kho gửi 1 bản thay vì 3.
+- Bản relay đầu tiên dùng hạn chờ thích nghi trong phòng (1 s ở `fast`) cho cả lần lấy từ phòng
+  khác. Ở E2 nó huỷ 83 lần lấy như vậy (cộng 13 lần `timeout`), kho gửi 1,75 bản và cả đội xong
+  sau 21,5 s; với n = 48 ở E1 có 21 lần dự phòng. Nay lần lấy từ phòng khác chờ tới
+  `chunk_timeout` như khi lấy từ kho; quá hạn thích nghi chỉ làm trưởng nhóm hỏi `ListHave` xem
+  người kia còn liên lạc được không. Số trong bảng là của bản đã sửa.
 - Cả hai cách P2P đều chậm hơn nhiều so với cận dưới lý thuyết (1,5 s và 2,4 s ở E2). Phần chênh
   chủ yếu đến từ chi phí của trình mô phỏng (một vòng sự kiện Python chạy 30 máy), không phải
   từ băng thông.
 - `max_s_spec_scale` trong bảng đầy đủ quy đổi thời gian mô phỏng sang cấu hình đề (1 s mô phỏng
-  ≈ 32 s). Đó là phép quy đổi, không phải số đo trên máy thật.
+  ≈ 32 s).
+- `origin_rate` trong spec là giới hạn của **từng node** kho gốc. E1 đặt 4 MiB/s mỗi node (cả kho
+  12 MiB/s), E2 đặt 3,33 MiB/s mỗi node (cả kho R_o = 10 MiB/s); công thức dùng số của cả kho. Đó là phép quy đổi, không phải số đo trên máy thật.
 - E9 với Claude là số đo thật qua API, các thí nghiệm khác là mô phỏng.
 - Có một lần chạy E1 bị `REJECTED` ở P2P phẳng với n = 48. Nguyên nhân: một node kho gốc đang bận
   nên trả lời `HasChunks` trễ, và leader từ chối ngay. Đã sửa bằng cách hỏi lại node im lặng (test
