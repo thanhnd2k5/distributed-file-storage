@@ -39,6 +39,7 @@ TIERS: dict[str, list[str]] = {
         "fleetcast/config.py", "fleetcast/cluster.py", "fleetcast/scenarios.py", "fleetcast/app.py",
         "fleetcast/evalset.py", "fleetcast/selection.py", "fleetcast/blobstore.py", "fleetcast/crypto.py",
         "fleetcast/eventlog.py", "fleetcast/util.py", "fleetcast/runtime.py", "fleetcast/cli.py",
+        "fleetcast/chatbot.py", "fleetcast/monitor.py", "fleetcast/telebot.py",
         "fleetcast/net/*.py",
     ],
     "dashboard": ["fleetcast/dashboard/*.py", "docs/demo.md", "docs/demo-live.md"],
@@ -48,7 +49,8 @@ TIERS: dict[str, list[str]] = {
         "fleetcast/container.py", "fleetcast/imageset.py", "fleetcast/fileset.py", "fleetcast/png.py",
         "fleetcast/descriptor.py", "fleetcast/upload.py", "fleetcast/demo_data.py",
         "fleetcast/experiments.py", "fleetcast/charts.py", "fleetcast/judge_eval.py",
-        "tests/*.py", "deploy/compose.yml", "deploy/Dockerfile", "deploy/.env.example",
+        "tests/*.py", "deploy/compose.yml", "deploy/compose.demo.yml", "deploy/Dockerfile",
+        "deploy/.env.example", "scripts/demo_live.py", "scripts/make_demo_package.py",
         "pyproject.toml", "requirements.txt",
     ],
 }
