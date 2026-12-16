@@ -28,19 +28,22 @@ const FALLBACK_QUESTIONS = [
   "Số tổng đài hỗ trợ là gì?",
 ];
 
-/* Friendly words per gateway error code (the code itself goes to the technical footnote). */
+/* What the customer reads per gateway error code: what happened and what to do next
+   (the code itself goes to the technical footnote). `call` is the hotline sentence, or "". */
 const ERROR_TEXT = {
-  ORIGIN_UNREACHABLE: "Hệ thống đang bận, vui lòng thử lại sau giây lát.",
-  BEHIND_SESSION: "Hệ thống đang cập nhật, vui lòng thử lại sau giây lát.",
-  NO_READY_MACHINE: "Hệ thống đang cập nhật, vui lòng thử lại sau giây lát.",
-  APP_TIMEOUT: "Trợ lý mất quá lâu để soạn câu trả lời nên đã dừng. Vui lòng hỏi lại.",
-  NO_VERSION: "Trợ lý chưa sẵn sàng. Vui lòng quay lại sau ít phút.",
-  NO_GATEWAY: "Trợ lý tạm thời gián đoạn. Vui lòng thử lại sau ít phút.",
-  UNREACHABLE: "Trợ lý tạm thời gián đoạn. Vui lòng thử lại sau giây lát.",
-  NETWORK: "Không kết nối được. Kiểm tra mạng rồi thử lại.",
-  TIMEOUT: "Trợ lý trả lời quá lâu. Vui lòng thử lại.",
-  HTTP: "Trợ lý tạm thời gián đoạn. Vui lòng thử lại sau giây lát.",
+  ORIGIN_UNREACHABLE: () => "Trợ lý tạm mất liên lạc với hệ thống nên chưa trả lời được. Bấm Thử lại sau vài giây.",
+  BEHIND_SESSION: () => "Trợ lý đang chuyển sang thông tin mới nhất nên chưa trả lời được. Bấm Thử lại sau vài giây.",
+  NO_READY_MACHINE: () => "Trợ lý đang được cập nhật, chưa sẵn sàng trả lời. Bấm Thử lại sau vài giây.",
+  APP_TIMEOUT: () => "Trợ lý soạn câu trả lời quá lâu nên đã dừng giữa chừng. Bấm Thử lại để hỏi lại.",
+  NO_VERSION: (call) => `Trợ lý chưa mở cửa. Bạn quay lại sau ít phút${call ? `, hoặc ${call}` : ""}.`,
+  NO_GATEWAY: (call) => `Trợ lý đang tạm ngưng. Bấm Thử lại sau ít phút${call ? `, hoặc ${call}` : ""}.`,
+  UNREACHABLE: (call) => `Không liên lạc được với trợ lý. Bấm Thử lại sau vài giây${call ? `, hoặc ${call}` : ""}.`,
+  NETWORK: () => "Không kết nối được với trợ lý. Kiểm tra mạng của bạn rồi bấm Thử lại.",
+  TIMEOUT: () => "Đã chờ hơn một phút mà chưa có câu trả lời. Bấm Thử lại.",
+  HTTP: (call) => `Trợ lý tạm thời gián đoạn. Bấm Thử lại sau vài giây${call ? `, hoặc ${call}` : ""}.`,
 };
+let hotline = "";
+const errorText = (code) => (ERROR_TEXT[code] || ERROR_TEXT.HTTP)(hotline ? `gọi tổng đài ${hotline}` : "");
 
 const $ = (id) => document.getElementById(id);
 const ui = {
@@ -48,8 +51,8 @@ const ui = {
   form: $("composer"), input: $("input"), send: $("send"), newChat: $("new-chat"),
   tech: $("opt-tech"), auto: $("opt-auto"), every: $("opt-every"), stats: $("stats"),
   presence: $("presence"), presenceText: $("presence-text"),
-  brandName: $("brand-name"), brandSub: $("brand-sub"), brandMark: $("brand-mark"),
-  introMark: $("intro-mark"), introTitle: $("intro-title"), introSub: $("intro-sub"),
+  brandName: $("brand-name"), brandSub: $("brand-sub"),
+  introTitle: $("intro-title"), introSub: $("intro-sub"),
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -118,11 +121,11 @@ function readBrand(src) {
   if (typeof src !== "object") return null;
   const name = src.name || src.company || src.brand || src.title;
   if (!name && !Array.isArray(src.questions) && !Array.isArray(src.suggestions)) return null;
-  const reach = src.hotline ? `Trợ lý trả lời ngay. Tổng đài ${src.hotline}${src.hours ? `, ${src.hours}` : ""}.` : "";
+  const reach = src.hotline ? `Trợ lý trả lời ngay, còn tổng đài ${src.hotline} mở ${src.hours || "mọi lúc"}.` : "";
   return {
     name: name ? String(name) : "",
     full: src.full || "",
-    short: src.short || src.initials || src.mark || "",
+    hotline: src.hotline ? String(src.hotline) : "",
     tagline: src.tagline || src.sub || src.slogan || reach || "",
     greeting: src.greeting || src.welcome || "",
     questions: src.questions || src.suggestions || null,
@@ -148,22 +151,30 @@ async function getJSON(path) {
 }
 
 async function loadBrand() {
-  let brand = brandFromFrame(await getJSON("/api/state"));
+  const frame = await getJSON("/api/state");
+  // A Raft log never goes backwards: if this browser's session saw a higher index than the
+  // fleet has applied, the cluster was rebuilt from empty data. The old session cookie would
+  // make every gateway answer BEHIND_SESSION, so start a new conversation instead.
+  const applied = Number(frame && frame.raft && frame.raft.applied);
+  if (Number.isFinite(applied) && applied > 0 && (state.minIndex || 0) > applied) {
+    state = freshState();
+    save();
+    renderAll();
+  }
+  let brand = brandFromFrame(frame);
   if (!brand) brand = brandFromFrame({ chat: await getJSON("/api/chat/info") });
   if (!brand) return;
   applyBrand(brand);
 }
 
 function applyBrand(b) {
+  if (b.hotline) hotline = b.hotline;
   if (b.name) {
     ui.brandName.textContent = b.name;
     document.title = `Hỗ trợ khách hàng ${b.name}`;
     if (b.full) ui.brandName.title = String(b.full);
-    const letter = String(b.short || b.name).trim().replace(/^[^\p{L}\p{N}]+/u, "").slice(0, b.short ? 2 : 1).toUpperCase() || "H";
-    ui.brandMark.textContent = letter;
-    ui.introMark.textContent = letter;
     ui.brandSub.textContent = "Hỗ trợ khách hàng";
-    if (!busy) renderAll();
+    ui.introTitle.textContent = `Chào bạn, ${b.name} có thể giúp gì?`;
   }
   if (b.tagline) ui.introSub.textContent = String(b.tagline);
   if (b.greeting) ui.introTitle.textContent = String(b.greeting);
@@ -185,6 +196,7 @@ const GLYPHS = {
   check: '<circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.3 2.4 2.4 4.6-4.9"/>',
   alert: '<path d="M10.3 4.2 2.8 17.5a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4M12 17h.01"/>',
   back: '<path d="M4 12a8 8 0 1 0 2.34-5.66L4 8.5"/><path d="M4 4v4.5h4.5"/>',
+  retry: '<path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5"/><path d="M20 4v4.5h-4.5"/>',
 };
 function glyph(name) {
   const s = document.createElementNS(SVG_NS, "svg");
@@ -202,18 +214,19 @@ function glyph(name) {
 /** One labelled field of the technical footnote: small label, value in bold. */
 const field = (label, value, cls = "") => h("span", { class: `tf${cls ? " " + cls : ""}` }, label ? h("span", null, label) : null, h("b", null, value));
 
+/** The footnote under an answer (shown with "Chi tiết kỹ thuật"): where it came from. */
 function techLine(m) {
   if (m.who === "me") return null;
   if (m.error) {
     const tried = (m.tried || []).map((x) => x.gateway).filter(Boolean);
-    return h("span", { class: "tech", title: (m.tried || []).map((x) => `${x.gateway}: ${x.code}${x.message ? ", " + x.message : ""}`).join("\n") || null },
+    return h("div", { class: "stub", title: (m.tried || []).map((x) => `${x.gateway}: ${x.code}${x.message ? ", " + x.message : ""}`).join("\n") || null },
       field("Lỗi", m.code || "?", "tf--bad"),
       tried.length ? field("Đã thử", tried.join(", ")) : null,
       isNum(m.ms) ? field("Thời gian", secs(m.ms)) : null);
   }
   const fail = (m.tried || []).filter((x) => x && x.gateway);
-  return h("span", { class: "tech", title: fail.length ? fail.map((x) => `${x.gateway}: ${x.code}`).join("\n") : null },
-    h("span", { class: "tf tf--ver" }, h("span", { class: "tech-dot", style: `background:${versionColor(m.version)}` }), h("b", null, `v${m.version}`)),
+  return h("div", { class: "stub", title: fail.length ? fail.map((x) => `${x.gateway}: ${x.code}`).join("\n") : null },
+    h("span", { class: "tf tf--ver" }, h("span", null, "Phiên bản"), h("span", { class: "vdot", style: `background:${versionColor(m.version)}` }), h("b", null, `v${m.version}`)),
     field("Máy", m.served_by || "?"),
     field("Cổng", m.gateway || "?"),
     fail.length ? field("Bỏ qua", fail.map((x) => `${x.gateway} ${x.code === "ORIGIN_UNREACHABLE" ? "bận" : x.code === "APP_TIMEOUT" ? "quá chậm" : "lỗi"}`).join(", "), "tf--warn") : null,
@@ -224,9 +237,9 @@ function techLine(m) {
 
 function renderMsg(m, isNew) {
   if (m.who === "div") {
-    return h("li", { class: `divider${isNew ? " is-new" : ""}`, role: "separator" },
+    return h("li", { class: `divider${isNew ? " is-new" : ""}`, role: "separator", style: `--vc:${versionColor(m.version)}` },
       h("span", { class: "divider-in" },
-        h("span", { class: "tech-dot", style: `background:${versionColor(m.version)}` }),
+        h("span", { class: "vdot", style: `background:${versionColor(m.version)}` }),
         m.first ? h("span", null, "Trả lời bằng phiên bản ", h("b", null, `v${m.version}`))
           : h("span", null, "Từ đây trả lời bằng phiên bản ", h("b", null, `v${m.version}`))));
   }
@@ -234,12 +247,12 @@ function renderMsg(m, isNew) {
   const meta = h("div", { class: "msg-meta" },
     me && m.auto ? h("span", { class: "auto-tag" }, "Khách tự hỏi") : null,
     h("time", { datetime: new Date(m.t).toISOString() }, clock(m.t)),
-    techLine(m),
-    m.error && !m.retried ? h("button", { class: "retry", type: "button", onclick: () => retry(m) }, "Thử lại") : null);
-  const col = h("div", { class: "msg-col" }, h("div", { class: "bubble" }, m.text), meta);
-  return h("li", { class: `msg ${me ? "msg--me" : "msg--bot"}${m.error ? " is-error" : ""}${isNew ? " is-new" : ""}` },
-    me ? null : h("span", { class: "mark mark--sm msg-av", "aria-hidden": "true" }, ui.brandMark.textContent),
-    col);
+    m.error && !m.retried ? h("button", { class: "retry", type: "button", onclick: () => retry(m) }, glyph("retry"), "Thử lại") : null);
+  const body = m.error
+    ? h("div", { class: "bubble" }, h("span", { class: "err-text" }, glyph("alert"), h("span", null, m.text)))
+    : h("div", { class: "bubble" }, m.text);
+  const col = h("div", { class: "msg-col" }, me ? body : h("div", { class: "card" }, body, techLine(m)), meta);
+  return h("li", { class: `msg ${me ? "msg--me" : "msg--bot"}${m.error ? " is-error" : ""}${isNew ? " is-new" : ""}` }, col);
 }
 
 function nearBottom() {
@@ -317,16 +330,15 @@ function showTyping(on) {
   }
   if (!on) return;
   const started = performance.now();
-  const wait = h("span", { class: "tech wait-note" });
+  const wait = h("span", { class: "wait-note" });
   typingRow = h("li", { class: "msg msg--bot is-new", "aria-label": "Trợ lý đang trả lời" },
-    h("span", { class: "mark mark--sm msg-av", "aria-hidden": "true" }, ui.brandMark.textContent),
     h("div", { class: "msg-col" },
-      h("div", { class: "bubble" }, h("span", { class: "typing", "aria-hidden": "true" }, h("i"), h("i"), h("i"))),
+      h("div", { class: "card" }, h("div", { class: "bubble" }, h("span", { class: "typing", "aria-hidden": "true" }, h("i"), h("i"), h("i")))),
       h("div", { class: "msg-meta" }, wait)));
   ui.msgs.append(typingRow);
   typingTimer = setInterval(() => {
     const ms = performance.now() - started;
-    wait.textContent = ms > 1500 ? `Đang chờ trả lời, ${Math.floor(ms / 1000)} s` : "";
+    wait.textContent = ms > 1500 ? `Đang soạn câu trả lời, ${Math.floor(ms / 1000)} giây` : "";
   }, 500);
   scrollDown(true);
 }
@@ -395,7 +407,7 @@ async function ask(text, auto = false, mine = null) {
     const code = String(err.code || "HTTP");
     if (code === "ORIGIN_UNREACHABLE" || code === "BEHIND_SESSION" || code === "NO_READY_MACHINE" || code === "APP_TIMEOUT") state.stats.busy = (state.stats.busy || 0) + 1;
     append({
-      id: uid(), who: "bot", error: true, code, text: ERROR_TEXT[code] || ERROR_TEXT.HTTP, t: now, ms: r && r.ms,
+      id: uid(), who: "bot", error: true, code, text: errorText(code), t: now, ms: r && r.ms,
       tried: (r && Array.isArray(r.tried) ? r.tried : []), q,
     });
     setPresence(code === "NETWORK" ? "off" : "busy");
