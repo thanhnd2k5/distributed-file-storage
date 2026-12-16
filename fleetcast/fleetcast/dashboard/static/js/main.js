@@ -23,7 +23,7 @@ const ROUTES = new Map([
   ["bandwidth", "Băng thông"],
   ["logs", "Nhật ký"],
 ]);
-const DEFAULT_ROUTE = "overview";
+const DEFAULT_ROUTE = "admin";
 
 const $ = (id) => document.getElementById(id);
 const viewHost = $("view");

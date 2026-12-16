@@ -2,27 +2,38 @@
 
 ## E1 · Byte ra từ kho gốc và byte giữa các phòng khi số máy tăng
 
-| mode | machines | origin_copies | expected_origin_copies | cross_room_copies | expected_cross_room_copies | relay_fallbacks | finish_s |
-|---|---|---|---|---|---|---|---|
-| direct | 12 | 12 | 12 | 0 | 0 | 0 | 4.04 |
-| flat | 12 | 5.49 | >=1 | 4.75 | 4.3 | 0 | 2.42 |
-| fleetcast | 12 | 3 | 3 | 0 | 0 | 0 | 1.75 |
-| fleetcast-relay | 12 | 1 | 1 | 2 | 2 | 0 | 2.12 |
-| direct | 24 | 24 | 24 | 0 | 0 | 0 | 7.56 |
-| flat | 24 | 9.61 | >=1 | 9.9 | 9.6 | 0 | 3.56 |
-| fleetcast | 24 | 3 | 3 | 0 | 0 | 0 | 2.92 |
-| fleetcast-relay | 24 | 1 | 1 | 2 | 2 | 0 | 3.49 |
-| direct | 48 | 48 | 48 | 0 | 0 | 0 | 15 |
-| flat | 48 | 20.1 | >=1 | 18.9 | 18.6 | 0 | 8.35 |
-| fleetcast | 48 | 3 | 3 | 0 | 0 | 0 | 4.42 |
-| fleetcast-relay | 48 | 1 | 1 | 2 | 2 | 0 | 6.44 |
+| mode | machines | origin_copies | expected_origin_copies | cross_room_copies | expected_cross_room_copies | relay_fallbacks | finish_s | origin_held | origin_sent_mib | not_found |
+|---|---|---|---|---|---|---|---|---|---|---|
+| direct | 12 | 12 | 12 | 0 | 0 | 0 | 3.01 | 22/24/24 | 6.80/9.75/7.50 | 0 |
+| flat | 12 | 5.43 | >=1 | 4.31 | 4.4 | 0 | 1.65 | 22/24/24 | 2.82/4.56/3.50 | 0 |
+| fleetcast | 12 | 3 | 3 | 0 | 0 | 0 | 1.75 | 22/24/24 | 1.70/2.44/1.88 | 0 |
+| fleetcast-relay | 12 | 1 | 1 | 2 | 2 | 0 | 1.99 | 22/24/24 | 0.57/0.81/0.63 | 0 |
+| direct | 24 | 24 | 24 | 0 | 0 | 0 | 5.38 | 22/24/24 | 13.60/19.50/15.00 | 0 |
+| flat | 24 | 8.31 | >=1 | 10.8 | 10.5 | 0 | 2.46 | 22/24/24 | 4.27/7.44/4.94 | 0 |
+| fleetcast | 24 | 3 | 3 | 0 | 0 | 0 | 2.58 | 22/24/24 | 1.70/2.44/1.88 | 0 |
+| fleetcast-relay | 24 | 1 | 1 | 2 | 2 | 0 | 3.03 | 22/24/24 | 0.57/0.81/0.63 | 0 |
+| direct | 48 | 48 | 48 | 0 | 0 | 0 | 10.4 | 22/24/24 | 27.19/39.00/30.01 | 0 |
+| flat | 48 | 16.2 | >=1 | 21.7 | 21.2 | 0 | 4.67 | 22/24/24 | 7.68/15.31/9.50 | 0 |
+| fleetcast | 48 | 3 | 3 | 0 | 0 | 0 | 4.11 | 22/24/24 | 1.70/2.44/1.88 | 0 |
+| fleetcast-relay | 48 | 1 | 1 | 2 | 2 | 0 | 5.81 | 22/24/24 | 0.57/0.81/0.63 | 0 |
 
-Ước lượng: tải thẳng = n bản từ kho gốc, 0 giữa phòng; FleetCast = 3 bản từ kho gốc (1/phòng), 0 giữa phòng; FleetCast relay = 1 bản từ kho gốc, G − 1 = 2 bản giữa phòng (mỗi khối vào mỗi phòng khác đúng 1 lần, từ trưởng nhóm phòng nhà); P2P phẳng = ít nhất 1 bản từ kho gốc, và nếu chọn nguồn đều thì khoảng 2/3 × (n − bản từ kho gốc) bản đi giữa phòng. `origin_copies` = byte kho gốc gửi cho các máy / cỡ gói. `cross_room_copies` chỉ tính khối dữ liệu; `cross_room_all_bytes` (trong CSV) gồm cả tin điều khiển. `relay_fallbacks` = số lần trưởng nhóm phải lấy khối của phòng khác thẳng từ kho gốc (lý do trong cột `fallback_reasons` của CSV). `origin_rate` trong spec là giới hạn của **từng node** kho gốc (4 MiB/s); cả kho 3 node là 12 MiB/s.
+Ước lượng: tải thẳng = n bản từ kho gốc, 0 giữa phòng; FleetCast = 3 bản từ kho gốc (1/phòng), 0 giữa phòng; FleetCast relay = 1 bản từ kho gốc, G − 1 = 2 bản giữa phòng (mỗi khối vào mỗi phòng khác đúng 1 lần, từ trưởng nhóm phòng nhà); P2P phẳng = ít nhất 1 bản từ kho gốc, và nếu chọn nguồn đều thì khoảng 2/3 × (n − bản từ kho gốc) bản đi giữa phòng. `origin_copies` = byte kho gốc gửi cho các máy / cỡ gói. `cross_room_copies` chỉ tính khối dữ liệu; `cross_room_all_bytes` (trong CSV) gồm cả tin điều khiển. `relay_fallbacks` = số lần trưởng nhóm phải lấy khối của phòng khác thẳng từ kho gốc (lý do trong cột `fallback_reasons` của CSV). `origin_rate` trong spec là giới hạn của **từng node** kho gốc (4 MiB/s); cả kho 3 node là 12 MiB/s. `origin_held` = số khối của gói mỗi node kho (origin-1/2/3) giữ ngay sau khi tải lên; `origin_sent_mib` = MiB mỗi node kho gửi cho các máy; `not_found` = số lần `Origin/GetChunk` hỏi trúng node không có khối.
+
+Trước và sau khi đặt khối theo node nhà (`origin_order`, docs/upgrades.md mục 2 dòng 20), cùng seed và
+cùng cấu hình. Trước: [`e1_origin_egress_before.csv`](e1_origin_egress_before.csv). Byte mỗi node kho
+gửi cho các máy (origin-1 / origin-2 / origin-3); số khối mỗi node giữ không phụ thuộc số máy.
+
+| mode | n | khối giữ, trước | khối giữ, sau | byte gửi, trước | byte gửi, sau | `NOT_FOUND` trước → sau | finish_s trước → sau |
+|---|---|---|---|---|---|---|---|
+| direct | 48 | 35/35/0 | 22/24/24 | 59 978 880 / 40 894 464 / 0 | 28 511 280 / 40 894 464 / 31 467 600 | 528 → 0 | 15,0 → 10,4 |
+| flat | 48 | 35/35/0 | 22/24/24 | 32 493 429 / 12 713 984 / 0 | 8 053 550 / 16 056 320 / 9 964 697 | 384 → 0 | 10,5 → 4,68 |
+| fleetcast | 12, 24, 48 | 35/35/0 | 22/24/24 | 3 748 680 / 2 555 904 / 0 | 1 781 955 / 2 555 904 / 1 966 725 | 33 → 0 | 5,37 → 4,11 (n = 48) |
+| fleetcast-relay | 12, 24, 48 | 35/35/0 | 22/24/24 | 1 249 560 / 851 968 / 0 | 593 985 / 851 968 / 655 575 | 11 → 0 | 5,54 → 5,81 (n = 48) |
 
 ![E1](e1_cross_room.svg)
 ![E1](e1_origin_egress.svg)
 
-_72.2 s, full_
+_56.3 s, full_
 
 ## E2 · Thời gian cả đội xong (CDF), có và không giới hạn đường giữa phòng
 

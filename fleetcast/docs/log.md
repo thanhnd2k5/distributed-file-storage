@@ -117,6 +117,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `user_reply` | `request_id`, `version`, `served_by`, `group`, `raft_index` (chỉ số đã ghim), `session`, `min_index`, `arrived` (giờ máy, ms, lúc yêu cầu tới cổng) | I1, I3, I5, I7 |
 | `mixed_blocked` | `request_id`, `wanted`, `got`. Câu trả lời sai bản bị chặn, không tới người dùng | |
 | `shadow_reply` | `request_id`, `version`, `served_by` | |
+| `app_timeout` | `request_id`, `version`, `hosts` (máy có bản đó sẵn sàng nhưng quá hạn hoặc lỗi lúc trả lời): trả `APP_TIMEOUT` thay vì `NO_READY_MACHINE` | |
 
 ### Validator (`validator.py`)
 
@@ -126,10 +127,16 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `judge_blocked` | `blocked` | mốc gây lỗi cho I4 |
 | `judge_switched` | `judge` | |
 | `pair_collected` | `version`, `count`: một cặp lưu lượng nhân đôi, chỉ đếm | |
+| `eval_asked` | `version`, `case`, `n` (số thứ tự câu trong bộ, từ 1), `total`, `host` (máy phòng thử được hỏi), `question`, `expected` (câu trả lời mẫu, giá điền từ `prices.json` của gói). Ghi mỗi lần gửi một câu (hỏi lại máy khác thì ghi lại) | |
+| `eval_answered` | `version`, `case`, `n`, `host`, `answer` (tối đa 600 ký tự), `ms`, `hard_ok`, `hard_reason` (kiểm cứng của riêng câu này, vd. `sai giá`) | |
+| `eval_judged` | `version`, `case`, `n`, `ok`, `reason`, `judge_kind`: dấu của giám khảo cho một câu. Giám khảo chấm cả bộ trong một lượt, nên các dòng này ghi liền nhau ngay trước `judge_verdict`; câu đã trượt kiểm cứng không có dòng này | |
 | `eval_answers` | `version`, `answered`, `total`, `stopped` (bộ câu `fail_fast` ngừng hỏi ở lỗi kiểm cứng đầu tiên) | |
 | `eval_set_invalid` | `version`, `error`: gói không có bộ câu hỏi hợp lệ; kết luận là `fail` với `decided_by="eval_set"` | |
-| `judge_start` | `version`, `cases`, `judge` | |
-| `judge_verdict` | `version`, `verdict`, `reason`, `judge`, `score`, `passed`, `total`, `decided_by` (`hard_checks` hoặc `judge`) | |
+| `judge_start` | `version`, `cases`, `judge`, `judge_kind` (`rules`, `claude`, `sim`, …) | |
+| `judge_verdict` | `version`, `verdict`, `reason`, `judge`, `score`, `passed`, `total`, `decided_by` (`hard_checks` hoặc `judge`), `judge_kind` | |
+| `hold_set` | `on`: bật/tắt "dừng sau giám khảo" | |
+| `verdict_held` | `version`, `verdict`, `passed`, `total`: phán quyết đã chấm, đang chờ người vận hành; chưa gửi Raft | |
+| `verdict_released` | `version`, `verdict`, `by` (`operator` = bấm Tiếp, `hold_off` = tắt chế độ dừng, `gone` = bản đã rời phòng thử nên không gửi gì) | |
 | `judge_unavailable` | `version`, `error`, `judge` | |
 | `verdict_submitted` | `version`, `verdict`, `baseline`, `detail` | |
 | `verdict_rejected` | `version`, `detail` (ví dụ phiếu chấm so với bản không còn là bản hiện hành) | |
@@ -144,6 +151,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `partition` | `group`, `side`, `others`. Cắt đường giữa hai phòng (`SimCluster.cut_rooms`) ghi thêm `rooms` = [phòng, phòng], với `group` = `"B-C"` | mốc gây lỗi cho I4 |
 | `heal` | | mốc gây lỗi cho I4 |
 | `isolate` | `target`, `on` | node bị cắt khỏi mọi node khác (dashboard sim); mốc gây lỗi cho I4. Ở live, mỗi node ghi `fault_set` với `block` / `unblock_all` |
+| `pace` | `limit_bps` (`null` = bỏ) | giới hạn băng thông của cả 12 máy (dashboard sim, node `harness`). Ở live, mỗi máy ghi `fault_set` với `rate_bps`. Không phải mốc gây lỗi |
 
 - Hai sự kiện `node_killed` và `node_restarted` chỉ có trong simulator. Trên Docker không ai ghi
   chúng; xem mục 4.

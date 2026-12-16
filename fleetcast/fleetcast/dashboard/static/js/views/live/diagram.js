@@ -142,7 +142,7 @@ injectCSS("diagram", `
 .dg-legend .dg-lg-line.is-ctl { border-top-style: dashed; }
 .dg-legend svg { flex: none; }
 @media (prefers-reduced-motion: reduce) {
-  .dg-fp, .dg-pill, .dg-tile > svg.fc-tile { transition: none; }
+  html:not([data-motion="full"]) :is(.dg-fp, .dg-pill, .dg-tile > svg.fc-tile) { transition: none; }
 }
 `);
 

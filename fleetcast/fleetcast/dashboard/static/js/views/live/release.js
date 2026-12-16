@@ -54,7 +54,8 @@ export function remember(v, info, index = 0) {
 function notesFor(f, v, index) {
   const list = Array.isArray(f.releases) ? f.releases : [];
   const fromFrame = list.find((r) => r && Number(r.version) === v);
-  const up = f.upload && f.upload.last;
+  const staging = f.upload_staging || (f.upload && "last" in f.upload ? f.upload : null);
+  const up = staging && staging.last;
   const fromUpload = up && up.version === v && (!up.raft_index || !index || up.raft_index === index) ? up : null;
   const mine = notes[`${v}@${index}`] || notes[`${v}@?`] || null;
   if (mine && !notes[`${v}@${index}`] && index) {  // pin a fresh publish to its Raft index
@@ -354,4 +355,88 @@ export async function act(name, body, okText, what) {
     toast(r.error, "critical");
   }
   return r;
+}
+
+/* ------------------------------------------------- package upload and pacing */
+
+/**
+ * The presenter's pace ("Chạy chậm để trình bày"), applied to every machine's upload rate: 1 MB/s on the
+ * simulator; 2 MB/s on the real fleet, where 8 MiB chunks at 1 MB/s come close to the readiness barrier's
+ * 20 s no-progress window (backend note).
+ */
+export const SLOW_BPS = 1048576;
+export const slowBps = (f) => (f && f.mode === "live" ? 2 * SLOW_BPS : SLOW_BPS);
+
+/** frame.pace / frame.hold with safe defaults. */
+export function paceOf(f) {
+  const p = (f && f.pace) || {};
+  return { limit: Number(p.limit_bps) > 0 ? Number(p.limit_bps) : 0, known: !!(f && "pace" in f) };
+}
+export function holdOf(f) {
+  const h = (f && f.hold) || {};
+  const w = h.waiting && typeof h.waiting === "object" ? h.waiting : null;
+  return { on: !!h.on, waiting: w, known: !!(f && "hold" in f) };
+}
+
+/** The package upload's progress into the origins (contract shape), or null. */
+export function uploadProgress(f) {
+  const u = f && f.upload;
+  return u && typeof u === "object" && "stage" in u ? u : null;
+}
+
+/** POST /api/action/pace {limit_bps}. */
+export function setPace(limit) {
+  const mb = limit ? Math.round((limit / SLOW_BPS) * 10) / 10 : 0;
+  return act("pace", { limit_bps: limit || null }, limit ? `Đã bật chạy chậm, ${mb} MB/s mỗi máy` : "Đã tắt chạy chậm", "chạy chậm");
+}
+/** POST /api/action/hold {on}. */
+export function setHold(on) {
+  return act("hold", { on: !!on }, on ? "Đã bật dừng sau giám khảo" : "Đã tắt dừng sau giám khảo", "dừng sau giám khảo");
+}
+/** POST /api/action/continue: release a held verdict. */
+export function continueHeld(w) {
+  const v = w && w.version ? `v${w.version}` : "bản đang dừng";
+  return act("continue", {}, `Đã cho ${v} đi tiếp`, "đi tiếp");
+}
+
+/** The one sentence for a held verdict: { title, pass, sub }. */
+export function heldWords(w) {
+  if (!w) return null;
+  const pass = w.verdict === "pass";
+  const score = Number.isFinite(Number(w.total)) && Number(w.total) > 0 ? ` ${w.passed}/${w.total}` : "";
+  return {
+    pass,
+    title: `Giám khảo chấm v${w.version} ${pass ? "đạt" : "trượt"}${score}`,
+    sub: pass ? "Hệ thống đang dừng để trình bày. Bấm Tiếp để chia khối cho cả đội máy."
+      : "Hệ thống đang dừng để trình bày. Bấm Tiếp để thu hồi bản này.",
+  };
+}
+
+/**
+ * POST /api/upload/package (multipart: file, notes) with upload progress.
+ * onProgress(sent, total) while the browser sends; resolves { ok, status, data, error }.
+ */
+export function uploadPackage(file, notes, onProgress) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload/package");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total); };
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch { data = null; }
+      const ok = xhr.status >= 200 && xhr.status < 300 && !(data && data.ok === false);
+      let error = "";
+      if (!ok) {
+        const e = data && data.error;
+        error = (e && (e.message || e.code)) || detailOf(data, xhr.status);
+        if (xhr.status === 404 || xhr.status === 405) error = "Máy chủ chưa hỗ trợ tải gói .zip (POST /api/upload/package).";
+      }
+      resolve({ ok, status: xhr.status, data, error });
+    };
+    xhr.onerror = () => resolve({ ok: false, status: 0, data: null, error: "Không gửi được tới máy chủ" });
+    const form = new FormData();
+    form.append("file", file, file.name);
+    if (notes) form.append("notes", notes);
+    xhr.send(form);
+  });
 }

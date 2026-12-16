@@ -310,4 +310,6 @@ message FaultRequest {
   string judge = 5;        // validator only: switch judge live ("rules" | "claude"), "" = keep
   repeated string block = 6;  // drop all traffic between this node and these nodes (in code)
   bool unblock_all = 7;       // remove every block set on this node
+  int32 hold = 8;             // validator only: 1 = hold verdicts after the judge, -1 = do not hold
+  bool release_verdict = 9;   // validator only: send the held verdict now ("Tiếp")
 }

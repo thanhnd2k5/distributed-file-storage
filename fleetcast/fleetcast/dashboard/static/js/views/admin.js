@@ -6,17 +6,27 @@
  *             Tải lên → Thử ở phòng A → Giám khảo → Rào sẵn sàng → Hiện hành (or → Thu hồi in red)
  *           each stage tagged with the component kind doing the work (same icon/colour as "Hệ thống");
  *           with nothing in flight it shows how the last release ended
- *           Tải file lên (js/views/upload.js mounted inside, when that publish option is chosen)
+ *           Gói vừa tải lên (js/views/live/split.js): the dropped package cut into numbered chunks that fly
+ *             to the origins, then "Đã ghi vào Raft #N"
+ *           Kiểm định (js/views/live/validation.js): the judge's questions and A4's answers one by one
  *           Các phiên bản: every version; a row expands into its lane, the judge's reason and every check
- *   right   Phát hành bản mới: prepared releases (POST /api/release/demo {variant}) or your own files
+ *           A held verdict ("Dừng sau giám khảo") shows a large "Tiếp" bar above everything
+ *   right   Phát hành bản mới: drop a package .zip (POST /api/upload/package), or one of the prepared
+ *             releases (POST /api/release/demo {variant}) as a secondary option
+ *           Trình bày: "Chạy chậm để trình bày" (POST /api/action/pace) and "Dừng sau giám khảo" (…/hold)
  *           Sự cố: isolate a machine / the Raft leader / a gateway, heal all, judge kind, block the judge
  *
  * Risky actions confirm inline in two steps (the button turns red, "Huỷ" next to it; Esc cancels).
  * Everything on screen comes from the live frame; actions only POST and toast, the frame does the rest.
  * Toasts repeat the button's verb: "Phát hành v4" → "Đã phát hành v4".
  */
-import { el, icon, setText, syncList, injectCSS, versionColor, toast } from "../core.js";
-import { releases, inFlight, current, fleetOn, remember, act, postJSON, laneOf, STAGE_WORD, KIND_WORD, IN_FLIGHT } from "./live/release.js";
+import { el, icon, setText, syncList, injectCSS, versionColor, toast, fmt } from "../core.js";
+import {
+  releases, inFlight, current, fleetOn, remember, act, postJSON, laneOf, STAGE_WORD, KIND_WORD, IN_FLIGHT,
+  paceOf, holdOf, setPace, setHold, uploadPackage, slowBps,
+} from "./live/release.js";
+import { createValidation, createHoldBar } from "./live/validation.js";
+import { createSplit } from "./live/split.js";
 
 injectCSS("admin", `
 .v-admin { container-type: inline-size; }
@@ -26,12 +36,15 @@ injectCSS("admin", `
 @container (max-width: 1080px) {
   .v-admin .ad-grid { grid-template-columns: minmax(0, 1fr); }
   .v-admin .ad-col { display: contents; }
+  .v-admin .hb { order: 0; }
   .v-admin .ad-cur { order: 1; }
-  .v-admin .ad-lane-card { order: 2; }
-  .v-admin .ad-pub { order: 3; }
-  .v-admin .ad-upcard { order: 4; }
-  .v-admin .ad-faults { order: 5; }
-  .v-admin .ad-tablecard { order: 6; }
+  .v-admin .ad-pub { order: 2; }
+  .v-admin .sp { order: 3; }
+  .v-admin .ad-lane-card { order: 4; }
+  .v-admin .ad-valcard { order: 5; }
+  .v-admin .ad-present { order: 6; }
+  .v-admin .ad-faults { order: 7; }
+  .v-admin .ad-tablecard { order: 8; }
 }
 .v-admin .card-title { font-size: var(--fs-base); line-height: var(--lh-lg); }
 
@@ -142,14 +155,50 @@ injectCSS("admin", `
 .v-admin .ad-opt-x.is-critical { color: var(--critical-ink); }
 .v-admin .ad-opt-s { grid-column: 2; font-size: var(--fs-sm); line-height: var(--lh-sm); color: var(--text-2); }
 .v-admin .ad-pub .field { display: flex; }
-.v-admin .ad-go { height: 40px; font-size: var(--fs-base); font-weight: 600; width: 100%; }
-.v-admin .ad-go svg { width: 18px; height: 18px; }
 .v-admin .ad-hint { font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-2); }
 .v-admin .ad-hint.is-busy { color: var(--text); }
-.v-admin .ad-upcard .ad-upload { padding: 0; gap: 0; min-height: 0; max-width: none; margin: 0; }
-.v-admin .ad-upload > .view-header, .v-admin .ad-upload .up-res { display: none; }
-.v-admin .ad-upload .up-grid { grid-template-columns: minmax(0, 1fr); }
-.v-admin .ad-upload .up-form { border: 0; background: transparent; }
+.v-admin .ad-drop {
+  display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 22px 16px 18px; text-align: center;
+  border: 2px dashed var(--border-strong); border-radius: var(--r-card); background: var(--raised); cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+}
+.v-admin .ad-drop:hover { border-color: var(--border-hover); }
+.v-admin .ad-drop.is-over { border-color: var(--cat-people); background: color-mix(in srgb, var(--cat-people) 8%, var(--panel)); }
+.v-admin .ad-drop.is-off { cursor: not-allowed; opacity: 0.6; }
+.v-admin .ad-drop-ic { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 10px; color: var(--on-cat); background: var(--cat-people); }
+.v-admin .ad-drop-ic svg { width: 24px; height: 24px; }
+.v-admin .ad-drop-t { font-size: var(--fs-base); line-height: var(--lh-lg); font-weight: 600; }
+.v-admin .ad-drop-s { font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-2); max-width: 34ch; }
+.v-admin .ad-drop .btn { margin-top: 2px; }
+.v-admin .ad-more { border-top: 1px solid var(--grid); padding-top: 10px; }
+.v-admin .ad-more > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; list-style: none; font-size: var(--fs-md); line-height: var(--lh-md); font-weight: 600; color: var(--text-2); }
+.v-admin .ad-more > summary::-webkit-details-marker { display: none; }
+.v-admin .ad-more > summary svg { width: 14px; height: 14px; transition: transform var(--dur) var(--ease); }
+.v-admin .ad-more[open] > summary svg { transform: rotate(90deg); }
+.v-admin .ad-more-body { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; }
+.v-admin .ad-go2 { height: 36px; font-size: var(--fs-base); font-weight: 500; width: 100%; }
+
+/* ---- presenting */
+.v-admin .ad-sw { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 14px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--grid); cursor: pointer; }
+.v-admin .ad-sw:first-child { padding-top: 0; }
+.v-admin .ad-sw:last-child { border-bottom: 0; padding-bottom: 0; }
+.v-admin .ad-sw-t { font-size: var(--fs-base); line-height: var(--lh-lg); font-weight: 600; }
+.v-admin .ad-sw-s { grid-column: 1; font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-2); }
+.v-admin .ad-sw .switch { grid-column: 2; grid-row: 1 / span 2; }
+.v-admin .switch {
+  position: relative; width: 44px; height: 26px; flex: none; border: 0; padding: 0; border-radius: 13px; cursor: pointer;
+  background: var(--raised-2); box-shadow: inset 0 0 0 1px var(--border-strong); transition: background-color var(--dur) var(--ease);
+}
+.v-admin .switch::after {
+  content: ""; position: absolute; left: 3px; top: 3px; width: 20px; height: 20px; border-radius: 50%;
+  background: var(--panel); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); transition: transform var(--dur) var(--ease);
+}
+.v-admin .switch[aria-checked="true"] { background: var(--primary); box-shadow: none; }
+.v-admin .switch[aria-checked="true"]::after { transform: translateX(18px); background: var(--on-primary); }
+.v-admin .switch[disabled] { opacity: 0.45; cursor: not-allowed; }
+
+/* ---- validation */
+.v-admin .ad-valcard .vd-list { max-height: 520px; }
 
 /* ---- incidents */
 .v-admin .ad-fstate { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-left: auto; min-width: 0; }
@@ -222,7 +271,6 @@ const OPTIONS = [
   { id: "good", title: "Cập nhật trợ lý", sub: "Bản tốt, trả lời đầy đủ hơn", expect: "Dự kiến đạt", tone: "good" },
   { id: "price", title: "Đổi bảng giá", sub: "Giá mới cho các gói dịch vụ", expect: "Dự kiến đạt", tone: "good" },
   { id: "bad", title: "Bản lỗi", sub: "Mô hình hỏng, phải dừng ở phòng thử", expect: "Dự kiến trượt", tone: "critical" },
-  { id: "upload", title: "Tải file lên", sub: "Mô hình, container, ảnh hoặc tệp của bạn", expect: "", tone: "" },
 ];
 const JUDGE_NAME = { rules: "Luật", sim: "Giả lập", claude: "Claude" };
 const KIND_CAT = { operator: "people", customer: "people", origin: "storage", room: "compute", app: "app", judge: "gate", validator: "gate", machine: "compute", gateway: "network" };
@@ -230,7 +278,7 @@ const KIND_FALLBACK = { operator: "upload", customer: "user", origin: "database"
 const ARM_MS = 6000;
 
 /* Survives tab switches. */
-const memory = { open: "", option: "good", notes: "", lastFlight: null, toasted: {}, laneActive: "" };
+const memory = { open: "", option: "good", notes: "", lastFlight: null, toasted: {}, laneActive: "", more: false, pkg: null };
 
 /*
  * Component glyphs come from js/views/live/icons.js (shared with "Hệ thống": nodeIcon = filled category tile,
@@ -273,7 +321,7 @@ export function mount(container, ctx = {}) {
   let busy = "";          // the action running now
   let armed = { key: "", timer: 0 };
   let focusKey = "";      // focus this control after the next paint (two-step confirm)
-  let upload = null;      // mounted upload view (Tải file lên)
+  let uploading = false;  // a package is on its way to the server
   const show = (node, on) => { if (node.hidden === on) node.hidden = !on; };
 
   /* ---- two-step confirm: the first click arms (red "Xác nhận …" + "Huỷ"), the second runs */
@@ -364,21 +412,61 @@ export function mount(container, ctx = {}) {
   notesInput.value = memory.notes;
   const notesField = el("label", { class: "field" }, el("span", { class: "field-label" }, "Ghi chú phát hành"), notesInput);
   const goText = el("span", null, "Phát hành");
-  const goBtn = el("button", { class: "btn btn--primary ad-go", type: "button", onclick: () => publishDemo() }, icon("send", 18), goText);
-  const toUpload = el("button", { class: "btn ad-go", type: "button", onclick: () => { upCard.scrollIntoView({ block: "start", behavior: "smooth" }); upCard.querySelector("input, button")?.focus({ preventScroll: true }); } }, icon("upload", 18), "Đến khung tải file");
+  const goBtn = el("button", { class: "btn ad-go2", type: "button", onclick: () => publishDemo() }, icon("send", 16), goText);
   const goHint = el("div", { class: "ad-hint" });
+  const fileInput = el("input", { type: "file", accept: ".zip,application/zip", hidden: true, onchange: () => { const f = fileInput.files && fileInput.files[0]; fileInput.value = ""; if (f) sendPackage(f); } });
+  const pickBtn = el("button", { class: "btn btn--primary", type: "button", onclick: (e) => { e.stopPropagation(); pick(); } }, icon("upload", 16), "Chọn tệp .zip");
+  const dropT = el("div", { class: "ad-drop-t" }, "Kéo thả gói phiên bản mới (.zip)");
+  const dropS = el("div", { class: "ad-drop-s" }, "Gói có thể gồm model/weights.bin, data/prices.json, model/prompt.txt, eval/cases.json; tệp không có lấy từ bản hiện hành.");
+  const drop = el("div", {
+    class: "ad-drop", role: "group", "aria-label": "Thả gói .zip vào đây",
+    onclick: () => pick(),
+    ondragover: (e) => { e.preventDefault(); if (!dropOff()) drop.classList.add("is-over"); },
+    ondragleave: () => drop.classList.remove("is-over"),
+    ondrop: (e) => {
+      e.preventDefault();
+      drop.classList.remove("is-over");
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) sendPackage(f);
+    },
+  }, el("span", { class: "ad-drop-ic", "aria-hidden": "true" }, icon("upload", 24)), dropT, dropS, pickBtn, fileInput);
+  const more = el("details", { class: "ad-more", ontoggle: () => { memory.more = more.open; } },
+    el("summary", null, icon("chevronRight", 14), "Hoặc dùng bản dựng sẵn"),
+    el("div", { class: "ad-more-body" },
+      el("div", { class: "ad-opts", role: "radiogroup", "aria-label": "Bản sẽ phát hành" }, optBtns), goBtn));
+  more.open = memory.more;
   const pubCard = el("section", { class: "card ad-pub", "aria-label": "Phát hành bản mới" },
     el("div", { class: "card-title" }, "Phát hành bản mới"),
-    el("div", { class: "card-body ad-pub-body" },
-      el("div", { class: "ad-opts", role: "radiogroup", "aria-label": "Bản sẽ phát hành" }, optBtns),
-      notesField, goBtn, toUpload, goHint));
+    el("div", { class: "card-body ad-pub-body" }, drop, notesField, goHint, more));
 
-  const uploadPane = el("div", { class: "view v-upload ad-upload" });
-  const upCard = el("section", { class: "card ad-upcard", "aria-label": "Tải file lên", hidden: true },
-    el("div", { class: "card-title" }, "Tải file lên",
-      el("div", { class: "card-actions" },
-        el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng khung tải file", onclick: () => setOption("good") }, icon("x", 14)))),
-    el("div", { class: "card-body" }, uploadPane));
+  /* ---- presenting */
+  const swPace = el("button", { class: "switch", type: "button", role: "switch", "aria-checked": "false", "aria-labelledby": "ad-sw-pace" });
+  const swHold = el("button", { class: "switch", type: "button", role: "switch", "aria-checked": "false", "aria-labelledby": "ad-sw-hold" });
+  const paceSub = el("span", { class: "ad-sw-s" });
+  const holdSub = el("span", { class: "ad-sw-s" });
+  const swRow = (sw, id, title, sub, onFlip) => {
+    sw.addEventListener("click", (e) => { e.stopPropagation(); onFlip(); });
+    return el("div", { class: "ad-sw", onclick: () => { if (!sw.disabled) onFlip(); } }, el("span", { class: "ad-sw-t", id }, title), sub, sw);
+  };
+  const presentCard = el("section", { class: "card ad-present", "aria-label": "Trình bày" },
+    el("div", { class: "card-title" }, "Trình bày"),
+    el("div", { class: "card-body" },
+      swRow(swPace, "ad-sw-pace", "Chạy chậm để trình bày", paceSub, () => {
+        if (!live || busy) return;
+        const on = paceOf(live).limit > 0;
+        run("pace", () => setPace(on ? null : slowBps(live)));
+      }),
+      swRow(swHold, "ad-sw-hold", "Dừng sau giám khảo", holdSub, () => {
+        if (!live || busy) return;
+        run("hold", () => setHold(!holdOf(live).on));
+      })));
+
+  /* ---- hold bar, package split, validation */
+  const holdBar = createHoldBar();
+  const split = createSplit({ onClose: () => { memory.pkg = null; } });
+  if (memory.pkg) split.restore(memory.pkg.name, memory.pkg.reply);
+  const valView = createValidation();
+  const valCard = el("section", { class: "card card--flush ad-valcard", hidden: true, "aria-label": "Kiểm định" }, valView.root);
 
   /* ---- releases table */
   const tbody = el("tbody");
@@ -422,8 +510,8 @@ export function mount(container, ctx = {}) {
     el("div", { class: "card-title" }, "Sự cố", fState), faultBody);
 
   container.append(el("div", { class: "ad-grid" },
-    el("div", { class: "ad-col" }, curCard, laneCard, upCard, tableCard),
-    el("div", { class: "ad-col" }, pubCard, faultCard)));
+    el("div", { class: "ad-col" }, holdBar.root, curCard, split.root, laneCard, valCard, tableCard),
+    el("div", { class: "ad-col" }, pubCard, presentCard, faultCard)));
 
   iconsReady.then((ok) => {
     if (!ok || !alive) return;
@@ -439,7 +527,7 @@ export function mount(container, ctx = {}) {
   }
 
   async function publishDemo() {
-    if (busy || memory.option === "upload") return;
+    if (busy || uploading) return;
     const variant = memory.option;
     const body = { variant };
     if (memory.notes.trim()) body.notes = memory.notes.trim();
@@ -456,7 +544,7 @@ export function mount(container, ctx = {}) {
       notesInput.value = "";
       toast(v ? `Đã phát hành v${v}` : "Đã phát hành", "good");
     } else if (r.status === 404 || r.status === 405) {
-      toast("Máy chủ chưa có bản dựng sẵn (POST /api/release/demo). Chọn Tải file lên.", "warning");
+      toast("Máy chủ chưa có bản dựng sẵn (POST /api/release/demo). Hãy tải gói .zip.", "warning");
     } else {
       toast(r.error, "critical");
     }
@@ -478,49 +566,76 @@ export function mount(container, ctx = {}) {
     memory.option = OPTIONS.some((o) => o.id === id) ? id : "good";
     paintPublish();
   }
-  function unmountUpload() {
-    if (!upload) return;
-    try { upload.view.unmount(); } catch (err) { console.error("[fleetcast] upload unmount:", err); }
-    upload = null;
-    uploadPane.replaceChildren();
+  const dropOff = () => uploading || !live || !!inFlight(list);
+  function pick() {
+    if (dropOff()) return;
+    fileInput.click();
   }
-  async function mountUpload() {
-    if (upload) return;
-    upload = { view: { update() {}, unmount() {} }, loading: true };
-    const token = upload;
-    try {
-      const mod = await import("./upload.js");
-      if (upload !== token || !alive) return;
-      token.view = mod.mount(uploadPane, { title: "Tải lên", params: new URLSearchParams(), navigate: ctx.navigate, getFrame: ctx.getFrame }) || token.view;
-      token.loading = false;
-      if (live) token.view.update(live);
-    } catch (err) {
-      console.error("[fleetcast] upload view:", err);
-      uploadPane.replaceChildren(el("div", { class: "ad-hint" }, "Không mở được phần tải file. Dùng màn hình Tải lên."));
+
+  async function sendPackage(file) {
+    if (uploading) return;
+    if (!live) { toast("Chưa kết nối tới máy chủ", "warning"); return; }
+    const fl = inFlight(list);
+    if (fl) { toast(`${fl.label} đang phát hành. Mỗi lúc chỉ một bản, chờ bản này xong rồi tải gói mới.`, "warning"); return; }
+    if (!/\.zip$/i.test(file.name)) { toast(`${file.name} không phải tệp .zip`, "warning"); return; }
+    uploading = true;
+    const notes = memory.notes.trim();
+    memory.pkg = null;
+    split.begin(file);
+    paintPublish();
+    const r = await uploadPackage(file, notes, (done, total) => split.sending(done, total));
+    uploading = false;
+    if (!alive) return;
+    if (r.ok) {
+      const d = r.data || {};
+      const v = Number(d.version) || 0;
+      remember(v, { notes: notes || d.notes || `Gói ${file.name}`, kind: d.kind || "", variant: "package" }, Number(d.raft_index) || 0);
+      memory.notes = "";
+      notesInput.value = "";
+      memory.pkg = { name: file.name, reply: d };
+      split.result(d);
+      if (live) split.update(live);
+      toast(v ? `Đã tải lên v${v}: ${d.new_chunks ?? "?"} khối mới, ${fmt.bytes(Number(d.new_bytes))}` : "Đã tải gói lên", "good");
+    } else {
+      split.fail(r.error);
+      toast(r.error, "critical");
     }
+    repaint();
   }
 
   function paintPublish() {
-    const isUp = memory.option === "upload";
     for (const b of optBtns) {
       const on = b._id === memory.option;
       b.setAttribute("aria-checked", String(on));
       b.tabIndex = on ? 0 : -1;
     }
-    show(upCard, isUp);
-    if (isUp) mountUpload();
-    else unmountUpload();
-    show(notesField, !isUp);
-    show(goBtn, !isUp);
-    show(toUpload, isUp);
     const fl = inFlight(list);
     const next = Math.max(0, ...list.map((r) => r.v)) + 1;
-    goBtn.disabled = !!fl || busy === "publish" || !live;
-    setText(goText, busy === "publish" ? "Đang phát hành…" : `Phát hành v${next}`);
+    goBtn.disabled = !!fl || busy === "publish" || uploading || !live;
+    setText(goText, busy === "publish" ? "Đang phát hành…" : `Phát hành bản dựng sẵn v${next}`);
+    const off = dropOff();
+    drop.classList.toggle("is-off", off);
+    drop.setAttribute("aria-disabled", String(off));
+    pickBtn.disabled = off;
+    setText(dropT, uploading ? "Đang gửi gói lên máy chủ…" : "Kéo thả gói phiên bản mới (.zip)");
     goHint.classList.toggle("is-busy", !!fl);
-    setText(goHint, isUp ? "Chọn tệp và gửi ở khung Tải file lên. Bản mới đi qua đúng các bước như bản dựng sẵn."
-      : fl ? `${fl.label} đang phát hành. Mỗi lúc chỉ một bản, chờ bản này xong.`
-        : "Bản mới chạy thử ở phòng thử trước. Giám khảo chấm đạt thì mới lên cả 12 máy.");
+    setText(goHint, fl ? `${fl.label} đang phát hành. Mỗi lúc chỉ một bản, chờ bản này xong.`
+      : "Bản mới chạy thử ở phòng thử trước. Giám khảo chấm đạt thì mới lên cả 12 máy.");
+  }
+
+  function paintPresent(f) {
+    const pace = paceOf(f);
+    const hold = holdOf(f);
+    swPace.setAttribute("aria-checked", String(pace.limit > 0));
+    swHold.setAttribute("aria-checked", String(hold.on));
+    swPace.disabled = !pace.known || busy === "pace";
+    swHold.disabled = !hold.known || busy === "hold";
+    setText(paceSub, !pace.known ? "Máy chủ chưa hỗ trợ" : pace.limit > 0
+      ? `Mỗi máy gửi tối đa ${fmt.num(pace.limit / 1048576, pace.limit % 1048576 ? 1 : 0)} MB/s, đủ chậm để theo dõi từng khối`
+      : "Tắt: các máy gửi khối hết tốc độ");
+    setText(holdSub, !hold.known ? "Máy chủ chưa hỗ trợ" : hold.on
+      ? "Chấm xong, hệ thống chờ bạn bấm Tiếp"
+      : "Tắt: chấm xong là đi tiếp ngay");
   }
 
   /* ---- painting */
@@ -862,6 +977,11 @@ export function mount(container, ctx = {}) {
     paintCurrent(f);
     paintFlight(f);
     paintPublish();
+    paintPresent(f);
+    holdBar.update(f);
+    split.update(f);
+    valView.update(f);
+    show(valCard, !!f.validation);
     paintTable(f);
     paintFaults(f);
   }
@@ -874,16 +994,12 @@ export function mount(container, ctx = {}) {
     update(frame) {
       if (!alive || !frame) return;
       live = frame;
-      if (upload && upload.view && !upload.loading) {
-        try { upload.view.update(frame); } catch (err) { console.error("[fleetcast] upload update:", err); }
-      }
       repaint();
     },
     unmount() {
       alive = false;
       disarm();
       if (raf) cancelAnimationFrame(raf);
-      unmountUpload();
     },
   };
 }

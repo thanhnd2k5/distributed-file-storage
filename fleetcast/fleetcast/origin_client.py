@@ -20,6 +20,25 @@ class OriginUnavailable(Exception):
     pass
 
 
+def origin_order(digest: str, origin_ids: list[str]) -> list[str]:
+    """The origin nodes in the order to write and to read chunk ``digest``.
+
+    The list rotated to start at ``int(digest[:8], 16) % len(origin_ids)``; its first two
+    (W = 2) are the chunk's home nodes. The upload puts the chunk there (a dead home
+    node's copy falls to the next one), readers ask in this order and the repair copies back
+    to a home node first. Every caller must pass the same list in the same order, the spec's
+    (``ClusterSpec.origin_ids()``), so all of them compute the same home nodes.
+    """
+    ids = list(origin_ids)
+    if not ids:
+        return ids
+    try:
+        start = int(digest[:8], 16) % len(ids)
+    except ValueError:  # not a hex chunk name: keep the list as it is
+        start = 0
+    return ids[start:] + ids[:start]
+
+
 class OriginClient:
     def __init__(self, me: str, net: Network, origin_ids: list[str], timing: Timing):
         self.me = me
@@ -90,6 +109,21 @@ class OriginClient:
             except (NetError, RemoteError) as exc:
                 last = exc
         raise OriginUnavailable(f"no origin answered {method}: {last}")
+
+    async def get_chunk(self, digest: str, timeout: float | None = None) -> bytes:
+        """One chunk from the origin, asking its nodes in ``origin_order`` (home nodes first).
+        The caller re-hashes the data."""
+        timeout = timeout or self.timing.rpc_timeout
+        request = pb.GetChunkRequest(hash=digest, requester=self.me)
+        last: Exception | None = None
+        for node in origin_order(digest, self.origins):
+            try:
+                reply = await self.net.call(self.me, node, "Origin/GetChunk", request, timeout)
+            except (NetError, RemoteError) as exc:
+                last = exc
+                continue
+            return reply.data
+        raise OriginUnavailable(f"no origin node has {digest[:12]}: {last}")
 
     async def get_state(self, confirmed: bool = False) -> pb.StateReply:
         """Any origin node's applied state, or (confirmed) a ReadIndex read at the leader."""

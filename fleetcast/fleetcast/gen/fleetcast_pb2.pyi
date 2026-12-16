@@ -395,7 +395,7 @@ class ValidatorStatus(_message.Message):
     def __init__(self, status_json: _Optional[str] = ...) -> None: ...
 
 class FaultRequest(_message.Message):
-    __slots__ = ("delay_s", "rate_bps", "corrupt_next", "judge_blocked", "judge", "block", "unblock_all")
+    __slots__ = ("delay_s", "rate_bps", "corrupt_next", "judge_blocked", "judge", "block", "unblock_all", "hold", "release_verdict")
     DELAY_S_FIELD_NUMBER: _ClassVar[int]
     RATE_BPS_FIELD_NUMBER: _ClassVar[int]
     CORRUPT_NEXT_FIELD_NUMBER: _ClassVar[int]
@@ -403,6 +403,8 @@ class FaultRequest(_message.Message):
     JUDGE_FIELD_NUMBER: _ClassVar[int]
     BLOCK_FIELD_NUMBER: _ClassVar[int]
     UNBLOCK_ALL_FIELD_NUMBER: _ClassVar[int]
+    HOLD_FIELD_NUMBER: _ClassVar[int]
+    RELEASE_VERDICT_FIELD_NUMBER: _ClassVar[int]
     delay_s: float
     rate_bps: float
     corrupt_next: bool
@@ -410,4 +412,6 @@ class FaultRequest(_message.Message):
     judge: str
     block: _containers.RepeatedScalarFieldContainer[str]
     unblock_all: bool
-    def __init__(self, delay_s: _Optional[float] = ..., rate_bps: _Optional[float] = ..., corrupt_next: _Optional[bool] = ..., judge_blocked: _Optional[int] = ..., judge: _Optional[str] = ..., block: _Optional[_Iterable[str]] = ..., unblock_all: _Optional[bool] = ...) -> None: ...
+    hold: int
+    release_verdict: bool
+    def __init__(self, delay_s: _Optional[float] = ..., rate_bps: _Optional[float] = ..., corrupt_next: _Optional[bool] = ..., judge_blocked: _Optional[int] = ..., judge: _Optional[str] = ..., block: _Optional[_Iterable[str]] = ..., unblock_all: _Optional[bool] = ..., hold: _Optional[int] = ..., release_verdict: _Optional[bool] = ...) -> None: ...

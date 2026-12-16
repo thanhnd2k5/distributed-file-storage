@@ -33,6 +33,7 @@ const ERROR_TEXT = {
   ORIGIN_UNREACHABLE: "Hệ thống đang bận, vui lòng thử lại sau giây lát.",
   BEHIND_SESSION: "Hệ thống đang cập nhật, vui lòng thử lại sau giây lát.",
   NO_READY_MACHINE: "Hệ thống đang cập nhật, vui lòng thử lại sau giây lát.",
+  APP_TIMEOUT: "Trợ lý mất quá lâu để soạn câu trả lời nên đã dừng. Vui lòng hỏi lại.",
   NO_VERSION: "Trợ lý chưa sẵn sàng. Vui lòng quay lại sau ít phút.",
   NO_GATEWAY: "Trợ lý tạm thời gián đoạn. Vui lòng thử lại sau ít phút.",
   UNREACHABLE: "Trợ lý tạm thời gián đoạn. Vui lòng thử lại sau giây lát.",
@@ -215,7 +216,7 @@ function techLine(m) {
     h("span", { class: "tf tf--ver" }, h("span", { class: "tech-dot", style: `background:${versionColor(m.version)}` }), h("b", null, `v${m.version}`)),
     field("Máy", m.served_by || "?"),
     field("Cổng", m.gateway || "?"),
-    fail.length ? field("Bỏ qua", fail.map((x) => `${x.gateway} ${x.code === "ORIGIN_UNREACHABLE" ? "bận" : "lỗi"}`).join(", "), "tf--warn") : null,
+    fail.length ? field("Bỏ qua", fail.map((x) => `${x.gateway} ${x.code === "ORIGIN_UNREACHABLE" ? "bận" : x.code === "APP_TIMEOUT" ? "quá chậm" : "lỗi"}`).join(", "), "tf--warn") : null,
     field("Thời gian", secs(m.ms)),
     m.raft_index ? field("Raft", `#${m.raft_index}`) : null,
     m.back ? h("span", { class: "flag" }, glyph("back"), "Cũ hơn bản đã thấy") : null);
@@ -392,7 +393,7 @@ async function ask(text, auto = false, mine = null) {
   } else {
     const err = (r && r.error) || { code: "HTTP" };
     const code = String(err.code || "HTTP");
-    if (code === "ORIGIN_UNREACHABLE" || code === "BEHIND_SESSION" || code === "NO_READY_MACHINE") state.stats.busy = (state.stats.busy || 0) + 1;
+    if (code === "ORIGIN_UNREACHABLE" || code === "BEHIND_SESSION" || code === "NO_READY_MACHINE" || code === "APP_TIMEOUT") state.stats.busy = (state.stats.busy || 0) + 1;
     append({
       id: uid(), who: "bot", error: true, code, text: ERROR_TEXT[code] || ERROR_TEXT.HTTP, t: now, ms: r && r.ms,
       tried: (r && Array.isArray(r.tried) ? r.tried : []), q,

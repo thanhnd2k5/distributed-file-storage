@@ -143,6 +143,23 @@ Thêm vài chi tiết:
 | `GetChunk` | trưởng nhóm, validator, hoặc máy khi không có trưởng nhóm | Đọc một bản. Ghi sự kiện `chunk_served`, dùng để đếm byte ra từ kho gốc |
 | `HasChunks` | publisher, leader khi kiểm W = 2 và khi chép bù | Trả mảng bool cho biết có hay không có từng khối. Hỏi cũng là ghim (mục 10) |
 
+**Đặt khối theo node nhà** (`origin_client.origin_order`). Với khối `h` và danh sách node kho
+`spec.origin_ids()` (đúng thứ tự trong spec, ở mọi nơi), thứ tự của khối là danh sách đó xoay để bắt
+đầu từ vị trí `int(h[:8], 16) % 3`. Hai node đầu là **node nhà** của khối.
+
+- **Ghi** (`publisher.upload_chunks`): gửi theo thứ tự đó, bỏ node không trả lời `HasChunks` và node
+  đã có khối, dừng khi đủ W = 2. Cả 3 node sống thì khối nằm đúng trên 2 node nhà, nên mỗi node giữ
+  khoảng 2/3 số khối. Node nhà chết thì bản đó rơi sang node thứ ba.
+- **Đọc** (`Peer._fetch_from_origin`, `OriginClient.get_chunk` dùng cho validator và cho dashboard
+  qua `publisher.read_package_file`): hỏi theo cùng thứ tự. Cả 3 node sống thì một lần `GetChunk`
+  là đủ, không gặp `NOT_FOUND`.
+- **Chép bù** (`OriginNode._repair`): chép vào node nhà còn thiếu trước; đọc từ chính leader nếu nó
+  có khối, nếu không thì từ node giữ khối đứng đầu trong thứ tự.
+- Khối đã nằm sai chỗ từ trước (gói tải lên trước luật này) không bị chuyển đi. Nó vẫn đọc được:
+  người đọc hỏi tiếp node sau khi gặp `NOT_FOUND`.
+- Dashboard bỏ node kho đang bị cô lập khỏi danh sách (`reachable_origins`). Còn 2 node thì mọi khối
+  lên cả 2 node, nên việc đặt khối không đổi; chỉ thứ tự đọc của dashboard có thể tốn thêm một lần hỏi.
+
 **Lệnh của người vận hành** (`OriginNode._operator`). Leader kiểm chữ ký bằng
 `operator_public_key` *trước khi* ghi vào Raft. Mỗi lệnh mang `cmd_id = "op-" + 32 ký tự đầu của
 chữ ký`, nên lệnh gửi lại hai lần chỉ được áp dụng một lần.
@@ -189,7 +206,7 @@ Không có lệnh "quay lui". Quay lui là **phát một bản mới** có cùng
 | Phương thức | Việc |
 | --- | --- |
 | `SubmitPair` | Cổng gửi một cặp (câu trả lời bản đang chạy, câu trả lời bản thử) từ lưu lượng nhân đôi. Validator chỉ đếm và kiểm sơ bộ (rỗng, hỏng chữ); **không** gửi cho giám khảo |
-| `Status` | JSON gồm `judge`, `judge_kind`, `judges`, `remote`, `blocked`, `signs`, `pairs`, `shadow`, `eval` (tiến độ chấm từng bản: `stage`, `answered`, `total`, `results`, `kind`, `checks`), `decided` (mỗi bản thêm `kind`, `checks`), `errors`. `checks` = `[{id, title, pass, why, by}]`, `pass` là `null` khi mục chưa chấm, `by` là `hard_checks` hoặc `judge` (mục 11). Với gói không phải mô hình, `stage` đi `reading → judging → judged → decided`; `answered/total` là số mục đã chấm / tổng số mục |
+| `Status` | JSON gồm `hold: {on, waiting: null\|{version, verdict, passed, total, reason}}`, `judge`, `judge_kind`, `judges`, `remote`, `blocked`, `signs`, `pairs`, `shadow`, `eval` (tiến độ chấm từng bản: `stage`, `answered`, `total`, `results`, `kind`, `checks`), `decided` (mỗi bản thêm `kind`, `checks`), `errors`. `checks` = `[{id, title, pass, why, by}]`, `pass` là `null` khi mục chưa chấm, `by` là `hard_checks` hoặc `judge` (mục 11). Với gói không phải mô hình, `stage` đi `reading → judging → judged → decided`; `answered/total` là số mục đã chấm / tổng số mục |
 
 ### Control: node nào cũng có (`fleetcast/net/base.py`)
 
@@ -202,6 +219,8 @@ Không có lệnh "quay lui". Quay lui là **phát một bản mới** có cùng
 | `corrupt_next` | Lật một byte trong khối kế tiếp node gửi đi qua `GetChunk` |
 | `judge_blocked` | Chỉ validator: `1` là chặn mạng tới giám khảo, `-1` là bỏ chặn. Chỉ có tác dụng với giám khảo cần mạng; bộ luật offline không bị ảnh hưởng |
 | `judge` | Chỉ validator: đổi giám khảo ngay khi đang chạy (`rules`, `claude`, `sim`). Rỗng là giữ nguyên; tên lạ trả `ok=false` và giữ giám khảo cũ |
+| `hold` | Chỉ validator: `1` là "dừng sau giám khảo" (phán quyết đã chấm chờ, chưa gửi Raft), `-1` là thôi; tắt khi đang có phán quyết chờ thì gửi nó ngay. `0` là giữ nguyên. Không ghi `fault_set` (ghi `hold_set`) |
+| `release_verdict` | Chỉ validator: gửi phán quyết đang chờ ("Tiếp"). `ok=false` khi không có gì chờ |
 | `block` | Danh sách node bị cắt khỏi node này (bảng chặn, mục 1) |
 | `unblock_all` | Gỡ mọi cặp chặn có node này |
 
@@ -673,8 +692,14 @@ Với mỗi `Ask`:
 5. **Gửi** `Peer/Serve(version, raft_index)`.
    - Câu trả lời mang bản khác thì **không giao** cho người dùng: cổng ghi `mixed_blocked` rồi thử
      máy khác.
-   - Hết máy thì chờ một `heartbeat` và thử lại một lượt; vẫn không được thì trả
-     `NO_READY_MACHINE`.
+   - Hết máy thì chờ một `heartbeat` và thử lại một lượt; vẫn không được thì trả một trong hai mã:
+     - `APP_TIMEOUT` ("máy chạy trợ lý trả lời quá chậm"): ít nhất một máy có bản đó sẵn sàng đã
+       nhận câu hỏi rồi quá hạn (`rpc_timeout` × 4) hoặc lỗi trong lúc trả lời (lỗi mạng kiểu
+       `timeout`/`DEADLINE_EXCEEDED`/`INTERNAL`, hay mã lỗi ứng dụng khác các mã "chưa sẵn sàng").
+       Cổng ghi `app_timeout`;
+     - `NO_READY_MACHINE`: không máy nào có bản đó đang chạy cho khách (không có trong danh sách
+       sẵn sàng, hoặc mọi máy trả `NOT_ACTIVE`, `WRONG_VERSION`, `REVOKED`, `QUARANTINED`,
+       `NO_APP`, hoặc không tới được).
 6. **Giao** câu trả lời. Cổng ghi `user_reply`, gồm `session`, `min_index` và `raft_index`. Câu
    trả lời có `raft_index` để client gửi lại làm cookie.
 7. **Nhân đôi.** Có bản thử còn sống, yêu cầu không ép phòng, và rút ngẫu nhiên trúng
@@ -767,7 +792,8 @@ chỉ số mới.
 - **Khoảng chờ trước khi xoá.** Kho gốc chỉ xoá khối đã là rác liên tục trong `8 × sync_interval`,
   và chỉ khi đã theo kịp log (`caught_up`).
 - **Chép bù định kỳ.** Mỗi vòng dọn, leader hỏi `HasChunks` hai node còn lại. Khối còn giữ mà có
-  trên ít hơn 2 node thì được chép thêm một bản, tối đa 16 khối mỗi vòng (`chunk_repair`).
+  trên ít hơn 2 node thì được chép thêm một bản, vào node nhà còn thiếu trước (mục 2, "Đặt khối theo
+  node nhà"), tối đa 16 khối mỗi vòng (`chunk_repair`).
 - **W = 2 trước khi chốt manifest.** Leader chỉ ghi `create_version` khi mọi khối đã có trên ít
   nhất 2/3 node.
 - **Máy** giữ thêm bản đang chạy, các bản đã vote yes và các bản mới hơn bản hiện hành.
@@ -966,6 +992,47 @@ hơn, nên gói được tự chọn.
 - Khung cũng thêm `raft.versions[].kind`, `scene.head` và `scene.log[].head` (tiêu đề ngắn của
   mỗi bước kể chuyện, tối đa ~45 ký tự).
 
+**Demo tải gói .zip** (v2.6; cả sim lẫn live)
+
+| Route | Thân | Trả |
+| --- | --- | --- |
+| `POST /api/upload/package` | multipart: `file` (.zip), tuỳ chọn `notes`, `approve` (`1`: người vận hành duyệt luôn, bỏ qua giám khảo; dùng cho `demo_live.py reset --pro`). Cũng nhận thân là byte .zip thô (`Content-Type: application/zip`, `notes`/`approve` ở query) | `{ok: true, version, previous, notes, changes, files: [{path, bytes, source: "zip"\|"current", chunks: [{index, hash, bytes, reused}]}], chunk_size, total_bytes, new_chunks, reused_chunks, new_bytes, sent_chunks, raft_index, judge, approved, at}`. Lỗi: `{ok: false, error: {code, message}}` (tiếng Việt), 400 / 409 / 413 |
+| `GET /api/release/current` | | `{version, chunk_size, kind, files: [{path, bytes, sha256, chunks}], text: {đường dẫn: nội dung}}`: file nhỏ (`prompt.txt`, `prices.json`, `cases.json`, `layers.json`) của bản hiện hành, đọc lại qua kho gốc. `scripts/make_demo_package.py` dựng gói kế tiếp trên đó |
+| `POST /api/action/pace` | `{limit_bps: số \| null}` | Giới hạn băng thông tải lên của **cả 12 máy** (`SetFault.rate_bps`; `null` bỏ giới hạn, sim về tốc độ gốc). `{ok, action, pace: {limit_bps}, unreachable: [id]}`. 400 khi ngoài 16 KB/s – 10 GB/s. Live: máy khởi động lại được đặt lại giới hạn |
+| `POST /api/action/hold` | `{on: bool}` | "Dừng sau giám khảo" (validator, `SetFault.hold`). `{ok, action, hold: {on}}` |
+| `POST /api/action/continue` | `{}` | Gửi phán quyết đang chờ tới leader Raft. `{ok, action, released: {version, verdict, passed, total}}`; 409 khi không có gì chờ |
+
+- Thành viên được nhận: `model/prompt.txt`, `data/prices.json`, `eval/cases.json`,
+  `model/weights.bin`, `model/layers.json`. File khác → 400 `UNKNOWN_MEMBER` kèm danh sách tên hợp
+  lệ; file rác của hệ điều hành (`__MACOSX/`, `.DS_Store`, `Thumbs.db`) bị bỏ qua; một thư mục bọc
+  ngoài duy nhất (`v2/data/prices.json`) được chấp nhận. Thành viên thiếu lấy từ bản hiện hành
+  (đọc qua kho gốc, mọi khối băm lại); đội máy chưa có bản nào thì gói phải có `prompt.txt`,
+  `prices.json`, `cases.json` (`MISSING`).
+- An toàn: thân yêu cầu tối đa 516 MiB, tràn ra file tạm (`tempfile`) khi quá 32 MiB; không giải
+  nén ra đĩa, thành viên đọc vào bộ nhớ có đếm byte thật (tối đa 512 MiB, bất kể header zip ghi
+  gì). Tên tuyệt đối, có `..`, `\`, ký tự ổ đĩa → `UNSAFE_PATH`; trùng tên → `DUPLICATE`; đặt
+  mật khẩu → `ENCRYPTED`.
+- Kiểm nội dung: `prices.json` phải có đúng `basic`, `pro`, `team`, mỗi giá là số nguyên đồng từ
+  1.000 tới 100.000.000 (`BAD_PRICES`); `cases.json` qua `parse_eval_set` (`BAD_EVAL`);
+  `prompt.txt` UTF-8 (`BAD_PROMPT`); `layers.json` là `{"layers": [...]}` (`BAD_LAYERS`).
+- Mã lỗi khác: `NOT_ZIP`, `BAD_ZIP`, `EMPTY_ZIP`, `TOO_BIG` (413), `BAD_FORM`, `NO_FILE`, `BUSY`,
+  `IN_FLIGHT`, `FLEET_NOT_READY`, `READ_CURRENT`, `PUBLISH_FAILED` (409).
+- `notes` trống thì dashboard tự viết ghi chú từ phần thật sự đổi (giá cũ → mới, lớp adapter
+  tinh chỉnh lại, số khối trọng số đổi): giám khảo so câu trả lời với ghi chú này.
+- `index` = vị trí trong danh sách `chunks` của manifest bản đó (đếm từ 0, thứ tự đội máy dùng).
+  `reused` = khối đã có trong manifest của bản hiện hành: các máy đang giữ nó, không ai gửi lại.
+
+**Trường mới của khung trạng thái (v2.6)**
+
+| Trường | Nội dung |
+| --- | --- |
+| `upload` | `null \| {version, stage, done, total}`: gói .zip đi vào kho gốc. `stage`: `received` (zip hợp lệ; `total` = số thành viên), `chunked` (đã cắt khối; `total` = số khối mới), `to_origin` (`done/total` khối đã nằm trên W = 2 node kho), `written` (manifest đã ghi qua Raft). Giữ 120 s sau `written`; lỗi thì về `null`. **Trước v2.6 `upload` là vùng chờ của tab tải từng file; nay vùng chờ đó ở `upload_staging: {staged, kind, last}`** |
+| `release_chunks` | `null \| {version, files: [{path, bytes, first, count}], chunks: [{index, hash, bytes, file, reused}], have: {máy: [index]}, origin_have: [index]}` của bản mới nhất chưa xong (gói đang tải lên, hoặc đang `uploaded/trial/approved/committing`), hoặc bản vừa xong (`current`/`dead`) trong 120 s. `have` dựng từ `chunk_stored` cộng các khối của bản máy đang chạy (`active`). `origin_have`: khối có ở kho gốc (đã tải lên hoặc `reused`). `first/count`: các chỉ số mà file đó đem vào (một khối trùng ở file trước thuộc về file trước) |
+| `flows[]` | Thêm `hash`, `chunk` (chỉ số trong manifest của bản `version`, tức bản đầu tiên có khối đó; `null` khi chưa biết), `file` |
+| `validation` | `null \| {version, judge, total, items: [{n, question, answer, expected, hard: {ok, reason}\|null, judge: {ok, reason}\|null, state: "asking"\|"answered"\|"judged", host}], verdict: null\|{verdict, passed, total, reason}}` của bản gần nhất ở phòng thử, dựng từ `eval_asked`, `eval_answered`, `eval_judged`, `judge_verdict`. `judge` là loại giám khảo (`claude`, `rules`, `sim`). Giám khảo chấm mọi câu trong một lượt gọi, nên các mục sang `judged` cùng lúc; câu trượt kiểm cứng không tới giám khảo (`judge: null`, `state: "judged"` khi có kết luận) |
+| `pace` | `{limit_bps: số \| null}` |
+| `hold` | `{on, waiting: null \| {version, verdict, passed, total}}` (lấy từ `Validator/Status`) |
+
 ## Trích dẫn
 
 Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
@@ -987,6 +1054,21 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.7**, đặt khối theo node nhà (mục 2): upload, mọi chỗ đọc khối từ kho và chép bù dùng chung
+`origin_order` (danh sách node kho xoay theo `int(hash[:8], 16) % 3`; hai node đầu là node nhà).
+Không đổi dây gRPC, lệnh Raft, hàng rào, cổng, bộ duyệt, cờ thu hồi; không thêm bất biến. Không
+chuyển khối cũ. Node chạy bản cũ và bản mới vẫn làm việc với nhau (chỉ có thể tốn thêm một lần hỏi
+`GetChunk`). E1 ghi thêm số khối mỗi node kho giữ, byte mỗi node kho gửi và số lần `NOT_FOUND`.
+
+**v2.6**, demo tải gói .zip: `FaultRequest.hold = 8`, `release_verdict = 9` (validator giữ phán quyết
+sau giám khảo tới khi người vận hành bấm "Tiếp"; phán quyết chỉ được đề xuất cho Raft lúc đó, nên
+đổi leader Raft trong lúc chờ không làm mất hay nhân đôi nó); mã lỗi `APP_TIMEOUT` của
+`Gateway/Ask` (mục 8), `NO_READY_MACHINE` chỉ còn nghĩa "không máy nào có bản đó"; máy giãn hạn
+chờ khối theo giới hạn băng thông của chính nó (`chunk_size / rate_bps`, xem `Peer._link_floor`);
+sự kiện `eval_asked`, `eval_answered`, `eval_judged`, `hold_set`, `verdict_held`,
+`verdict_released`, `app_timeout`, `pace`; route và trường khung ở mục 12. Mọi node phải chạy cùng
+phiên bản (trường mới trong `FaultRequest`).
 
 **v2.5**, sửa sau lượt chạy đủ 20 container trên Docker: `VoteRequest.pre_vote = 5` (bầu thăm dò,
 mục 2); hạn chờ bầu rút lại khi một lần bầu kết thúc; ReadIndex so bằng số thứ tự gửi; sự kiện

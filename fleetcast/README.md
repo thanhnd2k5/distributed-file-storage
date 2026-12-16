@@ -176,7 +176,7 @@ Băng thông, Nhật ký. Trang tĩnh (ES module thuần, không CDN, không bư
 
 | Test | Kết quả |
 | --- | --- |
-| `python -m pytest -q tests/` (toàn bộ 103 test) | 103 đạt (sau pre-vote, sửa ReadIndex và nạp lại app khi khởi động lại; trước đó 100 đạt sau relay) |
+| `python -m pytest -q tests/` (toàn bộ 117 test) | 117 đạt (sau demo upload thật và luật đặt khối theo node nhà; trước đó 103 đạt) |
 
 Docker: đủ 20 container (19 FleetCast + llama.cpp) chạy trên Docker Desktop 2 CPU / 3,8 GB, kịch bản
 `scripts/demo_live.py flow` (bản tốt, bản lỗi bị thu hồi, đổi giá có cô lập leader Raft, khách hỏi
@@ -483,7 +483,7 @@ chưa được đo.
 
 | Thí nghiệm | Kết quả chính |
 |---|---|
-| E1 · byte ra từ kho gốc (n = 12 / 24 / 48) | Tải thẳng gửi n bản. P2P phẳng gửi 5,5 / 9,6 / 20,1 bản và có 4,8 / 9,9 / 18,9 bản đi giữa phòng. FleetCast luôn gửi 3 bản (1 bản mỗi phòng), 0 byte khối giữa phòng. **FleetCast relay** gửi 1,00 bản ở cả ba cỡ, 2,00 bản đi giữa phòng (đúng G − 1), 0 lần dự phòng; nhưng xong chậm hơn FleetCast: 2,12 / 3,49 / 6,44 s so với 1,75 / 2,92 / 4,42 s |
+| E1 · byte ra từ kho gốc (n = 12 / 24 / 48) | Tải thẳng gửi n bản. P2P phẳng gửi 5,4 / 8,3 / 16,2 bản và có 4,3 / 10,8 / 21,7 bản đi giữa phòng. FleetCast luôn gửi 3 bản (1 bản mỗi phòng), 0 byte khối giữa phòng. **FleetCast relay** gửi 1,00 bản ở cả ba cỡ, 2,00 bản đi giữa phòng (đúng G − 1), 0 lần dự phòng; nhưng xong chậm hơn FleetCast: 1,99 / 3,03 / 5,81 s so với 1,75 / 2,58 / 4,11 s. Từ v2.7 mỗi khối nằm ở 2 "node nhà" của nó: 3 kho gốc giữ 22 / 24 / 24 trên 35 khối (trước đó 35 / 35 / 0) và 0 lần đọc bị `NOT_FOUND` (trước đó 33 ở n = 12) |
 | E2 · thời gian cả đội xong (30 máy, gói 8 MiB) | p50: tải thẳng 47,4 s, P2P phẳng 11,2 s, FleetCast 9,5 s, **FleetCast relay 18,3 s** (kho 1,00 bản, 2,00 bản giữa phòng, 0 lần dự phòng). Khi mỗi phòng chỉ gửi ra 5 MiB/s: P2P phẳng 11,6 s, FleetCast 9,5 s, relay 18,3 s (kho 1,02 bản, 2 lần dự phòng vì `timeout`). Cận dưới: FleetCast 2,4 s, relay 2,67 s |
 | E3 · v2 chỉ khác vài khối | Byte đo được bằng đúng byte tính trước ở mọi k (0 → 64 khối đổi) |
 | E4 · lỗi giữa lúc phát | Chế độ mặc định: 6 trường hợp (không lỗi; giết leader Raft; giết trưởng nhóm; cắt đôi nhóm; cô lập trưởng nhóm; chặn giám khảo 3 s) đều giữ đủ I1–I8; phát xong sau 3,4–4,8 s, hồi phục sau 0,27–0,96 s. Relay: cùng 6 lỗi cộng cắt đường giữa phòng B và C, cả 7 giữ đủ I1–I8; phát xong sau 4,6–5,7 s (không lỗi: 5,65 s so với 3,53 s mặc định), kho gửi 3,25 MiB thay vì 9,76 MiB. Giết trưởng nhóm B: 19 lần dự phòng (`unreachable`), kho gửi 5,19 MiB. Cắt đường B–C: 40 lần dự phòng (`unreachable`), lần đầu 0,76 s sau khi cắt, kho gửi 5,63 MiB, phát xong sau 5,6 s |
@@ -502,7 +502,7 @@ chưa được đo.
 
 - Ưu thế của FleetCast so với P2P phẳng nằm ở **byte**: kho gốc chỉ gửi 3 bản, và không có khối nào
   đi giữa các phòng. Về **thời gian**, FleetCast chỉ nhanh hơn P2P phẳng khoảng 15–18 %.
-- **Relay chậm hơn chế độ mặc định ở mọi phép đo thời gian**: E1 chậm hơn 20 % / 20 % / 46 %
+- **Relay chậm hơn chế độ mặc định ở mọi phép đo thời gian**: E1 chậm hơn 14 % / 18 % / 42 %
   (n = 12 / 24 / 48), E2 chậm gần gấp đôi (18,3 s so với 9,5 s, có hay không giới hạn đường giữa
   phòng), E4 không lỗi 5,65 s so với 3,53 s. Cận dưới chỉ chênh 11 % (2,67 s so với 2,4 s), nên phần
   chậm không do băng thông mà do **hàng đợi gửi của trưởng nhóm phòng nhà**: hàng đợi đó là FIFO,

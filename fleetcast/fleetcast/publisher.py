@@ -4,6 +4,9 @@ Resumable upload (from DFS V2): the publisher first asks every origin node
 which chunks it already holds, then sends each missing chunk until it is on
 2 of the 3 nodes (W = 2). If the upload breaks halfway, running it again only
 sends what is still missing; a chunk that is already present is never re-sent.
+Each chunk goes to its two home nodes (``origin_order``: the origin list rotated by
+the chunk's hash), so the three nodes hold about 2/3 of the chunks each; a home
+node that does not answer is skipped and the chunk falls to the next node.
 Finally the operator signs the manifest with its own key (design review N4) and
 the Raft leader checks the signature and W = 2 before it writes the version.
 
@@ -15,13 +18,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from fleetcast.config import Timing
 from fleetcast.crypto import Signer
 from fleetcast.net.base import NetError, Network, RemoteError, pb
-from fleetcast.origin_client import OriginClient
+from fleetcast.origin_client import OriginClient, origin_order
 from fleetcast.package import Package
 from fleetcast.state import parse_summary
 
@@ -37,9 +41,12 @@ class PublishResult:
     raft_index: int
 
 
+Progress = Callable[[int, int], None]  # (chunks placed on W origin nodes, chunks to place)
+
+
 async def upload_chunks(
     net: Network, me: str, origins: list[str], package: Package, timing: Timing,
-    parallel: int = 4,
+    parallel: int = 4, progress: Progress | None = None,
 ) -> tuple[int, int, int]:
     hashes = package.hashes
     holders: dict[str, set[str]] = {digest: set() for digest in hashes}
@@ -61,14 +68,20 @@ async def upload_chunks(
     sent_chunks = 0
     sent_bytes = 0
     limit = asyncio.Semaphore(parallel)
+    to_place = len(hashes) - skipped
+    placed = 0
+    if progress is not None:
+        progress(0, to_place)
 
     async def place(digest: str) -> None:
-        nonlocal sent_chunks, sent_bytes
-        targets = [node for node in reachable if node not in holders[digest]]
+        nonlocal sent_chunks, sent_bytes, placed
+        # Home nodes first; skip a node that did not answer HasChunks or already holds it.
+        targets = [node for node in origin_order(digest, origins)
+                   if node in reachable and node not in holders[digest]]
         data = None
         for node in targets:
             if len(holders[digest]) >= W:
-                return
+                break
             data = data if data is not None else package.chunk(digest)
             async with limit:
                 try:
@@ -81,6 +94,9 @@ async def upload_chunks(
             sent_bytes += len(data)
         if len(holders[digest]) < W:
             raise RuntimeError(f"chunk {digest[:12]} reached only {len(holders[digest])} nodes")
+        placed += 1
+        if progress is not None:
+            progress(placed, to_place)
 
     await asyncio.gather(*(place(d) for d in hashes if len(holders[d]) < W))
     return sent_chunks, sent_bytes, skipped
@@ -88,9 +104,10 @@ async def upload_chunks(
 
 async def publish(
     net: Network, me: str, origins: list[str], package: Package, timing: Timing,
-    operator: Signer, approve: bool = False, notes: str = "",
+    operator: Signer, approve: bool = False, notes: str = "", progress: Progress | None = None,
 ) -> PublishResult:
-    sent_chunks, sent_bytes, skipped = await upload_chunks(net, me, origins, package, timing)
+    sent_chunks, sent_bytes, skipped = await upload_chunks(net, me, origins, package, timing,
+                                                           progress=progress)
     client = OriginClient(me, net, origins, timing)
     manifest: dict[str, Any] = dict(package.manifest)
     if notes:
@@ -158,12 +175,10 @@ async def read_package_file(net: Network, me: str, origins: list[str], timing: T
     client = OriginClient(me, net, origins, timing)
     parts = []
     for digest in entry["chunks"]:
-        reply = await client.call_any("Origin/GetChunk",
-                                      pb.GetChunkRequest(hash=digest, requester=me),
-                                      timing.rpc_timeout * 4)
-        if sha256_hex(reply.data) != digest:
+        data = await client.get_chunk(digest, timing.rpc_timeout * 4)
+        if sha256_hex(data) != digest:
             raise ValueError(f"chunk {digest[:12]} of {path} failed its hash check")
-        parts.append(reply.data)
+        parts.append(data)
     data = b"".join(parts)
     if sha256_hex(data) != entry["sha256"]:
         raise ValueError(f"{path} does not match its manifest hash")

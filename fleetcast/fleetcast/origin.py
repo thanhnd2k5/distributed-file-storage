@@ -41,6 +41,7 @@ from fleetcast.net.base import (
     control_handlers,
     pb,
 )
+from fleetcast.origin_client import origin_order
 from fleetcast.raft import CommandRejected, NotLeader, RaftNode, RaftStorage
 from fleetcast.state import FleetState, Keys
 from fleetcast.util import canonical_json, is_hash, sha256_hex, sha256_hex_async
@@ -241,7 +242,11 @@ class OriginNode:
                     pass
 
     async def _repair(self) -> None:
-        """Periodic re-replication: every retained chunk on at least 2 origin nodes."""
+        """Periodic re-replication: every retained chunk on at least 2 origin nodes.
+
+        The copy goes to a missing home node first (``origin_order``) and is read from this
+        node if it holds the chunk, else from the first holder in ``origin_order``.
+        """
         wanted = sorted(self.state.retained_chunks())
         if not wanted:
             return
@@ -260,16 +265,18 @@ class OriginNode:
                 continue
             if len(holders) >= 2 or len(presence) < 2:
                 continue
-            target = next(node for node in presence if node not in holders)
-            data = self.blobs.get(digest) if holders[0] == self.id else None
+            order = [node for node in origin_order(digest, self.spec.origin_ids()) if node in presence]
+            target = next(node for node in order if node not in holders)  # a home node first
+            source = self.id if self.id in holders else next(n for n in order if n in holders)
+            data = self.blobs.get(digest) if source == self.id else None
             if data is None:
                 reply = await self._quiet_call(
-                    holders[0], "Origin/GetChunk", pb.GetChunkRequest(hash=digest, requester=self.id)
+                    source, "Origin/GetChunk", pb.GetChunkRequest(hash=digest, requester=self.id)
                 )
                 data = reply.data if reply is not None else None
             if data is None or await sha256_hex_async(data) != digest:
                 continue
-            self.log.emit("chunk_repair_copy", hash=digest, src=holders[0], to=target, bytes=len(data))
+            self.log.emit("chunk_repair_copy", hash=digest, src=source, to=target, bytes=len(data))
             if target == self.id:
                 self.blobs.put(digest, data, verify=False)
             elif await self._quiet_call(

@@ -11,11 +11,18 @@
  *   legend    version dots, tile categories, flow colours
  *   strip     the current release in one line and the invariant lights I1–I8
  *   drawer    click a node: that node's own timeline (from the frame's event strip, kept while on screen)
+ *   views     "Kiến trúc" (the diagram) or "Chia khối" (js/views/live/chunks.js: rooms as rings, numbered chunk
+ *             tiles travelling, machine × chunk matrix); while chunks of the release in flight are moving the
+ *             screen follows them automatically unless the presenter picked a view
+ *   judge     the validator's questions, A4's answers and the judge's marks (js/views/live/validation.js) in a
+ *             side panel while a release is being judged; a held verdict puts a "Tiếp" button in the banner
  */
 import { el, icon, setText, injectCSS, versionColor, VERSION_OTHER, prefersReducedMotion } from "../core.js";
 import { STORY, pullStory, topologyFromFrame, kindWord } from "./demo/model.js";
 import { createDiagram, legend } from "./live/diagram.js";
-import { releases, inFlight, storyLine } from "./live/release.js";
+import { releases, inFlight, storyLine, holdOf, heldWords, continueHeld, uploadProgress } from "./live/release.js";
+import { createChunkView } from "./live/chunks.js";
+import { createValidation } from "./live/validation.js";
 
 injectCSS("system", `
 .v-system { max-width: none; height: 100%; min-height: 0; gap: 10px; padding: 12px 16px 12px; }
@@ -27,7 +34,22 @@ injectCSS("system", `
 }
 .v-system .sy-banner .status-dot { flex: none; width: 10px; height: 10px; }
 .v-system .sy-mode { font-size: var(--fs-sm); color: var(--text-3); white-space: nowrap; }
-.v-system .sy-main { position: relative; flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+.v-system .sy-body { flex: 1 1 0; min-height: 0; display: flex; gap: 12px; }
+.v-system .sy-main { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.v-system .sy-seg > button { height: 30px; padding: 0 12px; font-size: var(--fs-md); }
+.v-system .sy-go { height: 34px; padding: 0 16px; font-size: var(--fs-base); font-weight: 600; gap: 8px; flex: none; }
+.v-system .sy-go svg { width: 16px; height: 16px; }
+.v-system .sy-val {
+  flex: 0 0 min(400px, 38%); min-height: 0; display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-card);
+}
+.v-system .sy-val .vd { flex: 1 1 0; }
+.v-system .sy-val-head { flex: none; display: flex; justify-content: flex-end; padding: 6px 6px 0; margin-bottom: -38px; position: relative; z-index: 1; }
+@media (max-width: 900px) {
+  .v-system .sy-body { flex-direction: column; overflow-y: auto; }
+  .v-system .sy-main { flex: none; min-height: 420px; }
+  .v-system .sy-val { flex: none; max-height: 70vh; }
+}
 .v-system .sy-legend { padding: 0 2px; }
 
 /* bottom strip */
@@ -92,7 +114,10 @@ const CHAT_GAP_MS = 4000;
 const STORY_NOISE = new Set(["ack", "commit", "room"]);
 
 /* Per-node timelines survive tab switches (until the page reloads). */
-const memory = { timelines: new Map(), seen: new Set(), seenOrder: [], presenter: false, firstSeen: new Map() };
+const memory = {
+  timelines: new Map(), seen: new Set(), seenOrder: [], presenter: false, firstSeen: new Map(),
+  view: "auto", pickedFor: "", movingUntil: 0, valClosed: 0, heldSeen: 0,
+};
 
 const LOADED_AT = Date.now();
 
@@ -329,6 +354,17 @@ function bannerOf(f) {
 
   if (!list.length && !cur) return { tone: "", text: `${pre}Chưa có phiên bản nào. Phát hành bản đầu tiên ở màn hình Quản trị phát hành.` };
   if (!leader) return { tone: "warning", text: `${pre}Kho gốc đang bầu leader mới. Cổng vẫn trả lời bằng ${cur ? `v${cur}` : "bản cũ"}.` };
+  const hold = holdOf(f);
+  if (hold.waiting) {
+    const w = heldWords(hold.waiting);
+    return { tone: w.pass ? "good" : "critical", text: `${pre}${w.title}. Hệ thống đang dừng để trình bày.`, held: true };
+  }
+  const up = uploadProgress(f);
+  if (up && up.stage && up.stage !== "written") {
+    const word = { received: "đã tới máy chủ, đang cắt thành khối", chunked: "đã cắt thành khối", to_origin: "đang được gửi lên kho gốc" }[up.stage] || "đang tải lên";
+    const tail = up.stage === "to_origin" && up.total ? `: ${up.done}/${up.total}` : "";
+    return { tone: "accent", text: `${pre}Gói v${up.version} ${word}${tail}.` };
+  }
   if (fl) {
     const v = `v${fl.v}`;
     const ev = fl.eval;
@@ -384,7 +420,23 @@ export function mount(container, ctx = {}) {
   const banner = el("div", { class: "sy-banner", role: "status", "aria-live": "polite" }, bannerDot, bannerText);
   const mode = el("span", { class: "sy-mode" });
   const presBtn = el("button", { class: "btn btn--ghost btn--sm", type: "button", onclick: () => setPresenter(!memory.presenter) });
-  container.append(el("header", { class: "sy-head" }, el("h1", ctx.title || "Hệ thống"), banner, mode, presBtn));
+  let goBusy = false;
+  const goBtn = el("button", {
+    class: "btn btn--primary sy-go", type: "button", hidden: true,
+    onclick: async () => {
+      if (goBusy || !live) return;
+      goBusy = true;
+      goBtn.disabled = true;
+      try { await continueHeld(holdOf(live).waiting); } finally { goBusy = false; goBtn.disabled = false; }
+    },
+  }, icon("play", 16), "Tiếp");
+  banner.append(goBtn);
+  const segBtns = [["arch", "Kiến trúc"], ["chunks", "Chia khối"]].map(([id, word]) => el("button", {
+    type: "button", "aria-pressed": "false", "data-view": id,
+    onclick: () => { memory.view = id; memory.pickedFor = currentRelease(); paint(); },
+  }, word));
+  const seg = el("div", { class: "seg sy-seg", role: "group", "aria-label": "Cách xem" }, segBtns);
+  container.append(el("header", { class: "sy-head" }, el("h1", ctx.title || "Hệ thống"), banner, seg, mode, presBtn));
 
   /* ---- diagram + drawer */
   const drTitle = el("div", { class: "sy-dr-title" });
@@ -398,14 +450,22 @@ export function mount(container, ctx = {}) {
     drNow, drEmpty, drList);
   const main = el("div", { class: "sy-main" });
   const diagram = createDiagram(main, { onNode: (id) => openDrawer(drawerId === id ? "" : id) });
+  const chunkView = createChunkView(main);
   main.append(drawer);
+  const valView = createValidation({ compact: true });
+  const valClose = el("button", {
+    class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Ẩn khung kiểm định",
+    onclick: () => { memory.valClosed = valVersion(); paint(); },
+  }, icon("x", 14));
+  const valPanel = el("aside", { class: "sy-val", hidden: true, "aria-label": "Kiểm định" }, el("div", { class: "sy-val-head" }, valClose), valView.root);
+  const body = el("div", { class: "sy-body" }, main, valPanel);
   const legendRow = el("div", { class: "dg-legend sy-legend", "aria-label": "Chú giải" });
 
   /* ---- strip */
   const line = el("div", { class: "sy-line", "aria-live": "polite" });
   const inv = el("div", { class: "sy-inv", "aria-label": "Bất biến" });
   const foot = el("footer", { class: "sy-foot" }, line, inv);
-  container.append(main, legendRow, foot);
+  container.append(body, legendRow, foot);
 
   function setPresenter(on) {
     memory.presenter = !!on;
@@ -687,8 +747,69 @@ export function mount(container, ctx = {}) {
     raf = requestAnimationFrame(() => { raf = 0; if (alive && live) paintNow(); });
   }
 
+  /* ---- which view: the presenter's pick, else follow the chunks while they move */
+  function currentRelease() {
+    const fl = live ? inFlight(releases(live)) : null;
+    return fl ? `${fl.v}@${fl.index}` : "";
+  }
+  function chunksMoving(f) {
+    const rc = f.release_chunks;
+    if (!rc) return false;
+    const v = Number(rc.version);
+    const up = uploadProgress(f);
+    if (up && Number(up.version) === v && up.stage !== "written") return true;
+    const fl = inFlight(releases(f));
+    if (!fl || fl.v !== v) return false;
+    const n = (rc.chunks || []).length;
+    const have = rc.have || {};
+    return (f.peers || []).some((p) => p.alive && ((have[p.id] || []).length < n));
+  }
+  function viewOf(f) {
+    if (memory.view !== "auto" && memory.pickedFor && memory.pickedFor !== currentRelease() && currentRelease()) {
+      memory.view = "auto";  // a new release: follow it again
+    }
+    if (memory.view !== "auto") return memory.view;
+    const now = Date.now();
+    if (chunksMoving(f) || performance.now() - chunkView.lastFlowAt < 2500) memory.movingUntil = now + 15000;
+    return now < (memory.movingUntil || 0) ? "chunks" : "arch";
+  }
+  function valVersion() {
+    const val = live && live.validation;
+    return val ? Number(val.version) || 0 : 0;
+  }
+  function valWanted(f) {
+    const val = f.validation;
+    if (!val || !(val.items || []).length) return false;
+    const v = Number(val.version) || 0;
+    if (memory.valClosed === v) return false;
+    const recent = val.verdict ? fresh(`verdict:${v}`, 15000) : false;  // from the moment the verdict first showed
+    if (holdOf(f).waiting) { memory.heldSeen = v; return true; }
+    if (memory.heldSeen === v) return false;  // the presenter pressed Tiếp: make room for the chunks
+    return !val.verdict || recent;
+  }
+  let shownView = "";
+  function paintView(f) {
+    const view = viewOf(f);
+    for (const b of segBtns) b.setAttribute("aria-pressed", String(b.dataset.view === view));
+    if (view !== shownView) {
+      shownView = view;
+      diagram.root.hidden = view !== "arch";
+      chunkView.setActive(view === "chunks");
+      show(legendRow, view === "arch");
+      if (view !== "arch" && drawerId) openDrawer("");
+    }
+    chunkView.update(f);
+    const wantVal = valWanted(f);
+    show(valPanel, wantVal);
+    if (wantVal || valPanel._was) valView.update(f);
+    valPanel._was = wantVal;
+    const held = !!holdOf(f).waiting;
+    show(goBtn, held);
+  }
+
   function paintNow() {
     const f = live;
+    paintView(f);
     const t = topologyFromFrame(f);
     if (t.origins.length || t.rooms.length) {
       if (diagram.setTopology(t)) { playing = null; queue.length = 0; legendRow._k = ""; }
@@ -881,6 +1002,7 @@ export function mount(container, ctx = {}) {
       document.documentElement.classList.remove(PRESENTER);
       if (STORY.onChange === onStory) STORY.onChange = null;
       diagram.destroy();
+      chunkView.destroy();
     },
   };
 }

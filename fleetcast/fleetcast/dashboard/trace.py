@@ -439,9 +439,18 @@ class SceneTrace:
         self._add(self._lane(target), "slow", target, f"{'Làm chậm' if on else 'Bỏ làm chậm'} {target}",
                   fault=bool(on), ids=[target])
 
+    def _ev_pace(self, node: str, e: dict[str, Any]) -> None:
+        limit = e.get("limit_bps")
+        text = (f"Giới hạn băng thông: mỗi máy gửi tối đa {limit / 1048576:g} MB/s" if limit
+                else "Bỏ giới hạn băng thông của các máy")
+        self._add("fleet", "pace", node, text)
+
     def _ev_fault_set(self, node: str, e: dict[str, Any]) -> None:
         if (e.get("block") or e.get("unblock_all")) and "target" not in e:
             return  # a node's own block-table update (live isolate/heal): told by isolate / heal
+        if "target" not in e and e.get("rate_bps") and not e.get("corrupt_next") \
+                and float(e.get("delay_s", -1)) < 0:
+            return  # a machine's own rate cap (live "pace"): told once by the dashboard's pace
         target = e.get("target", "")
         if "stall" in e:
             text = f"{'Làm kẹt' if e.get('stall') else 'Gỡ kẹt'} {target}"
@@ -487,6 +496,18 @@ class SceneTrace:
         self._add("judge", "verdict_rejected", node,
                   f"Raft từ chối phán quyết {_vs(e.get('version'))}: {e.get('detail')}",
                   version=e.get("version"), ids=[node])
+
+    def _ev_verdict_held(self, node: str, e: dict[str, Any]) -> None:
+        word = "ĐẠT" if e.get("verdict") == "pass" else "TRƯỢT"
+        self._add("judge", "verdict_held", node,
+                  f"Dừng sau giám khảo: phán quyết {word} của {_vs(e.get('version'))} chờ người vận hành",
+                  version=e.get("version"), verdict=e.get("verdict"), ids=[node])
+
+    def _ev_verdict_released(self, node: str, e: dict[str, Any]) -> None:
+        why = {"operator": "người vận hành bấm Tiếp", "hold_off": "tắt Dừng sau giám khảo",
+               "gone": "bản đã rời phòng thử"}.get(str(e.get("by")), str(e.get("by")))
+        self._add("judge", "verdict_released", node,
+                  f"Thả phán quyết {_vs(e.get('version'))} ({why})", version=e.get("version"), ids=[node])
 
     def _ev_judge_blocked(self, node: str, e: dict[str, Any]) -> None:
         self._add("judge", "judge_blocked", node,

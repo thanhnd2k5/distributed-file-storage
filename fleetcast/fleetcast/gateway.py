@@ -39,6 +39,23 @@ from fleetcast.origin_client import OriginClient, OriginUnavailable
 from fleetcast.state import parse_summary
 from fleetcast.util import now_ms
 
+# Refusals that mean "this machine does not run that version for users now": the version is not
+# ready there. Any other failure of a host that had the version ready (a timeout, a crash of the
+# assistant, an unknown error) means the assistant itself did not answer.
+NOT_READY = frozenset({"NO_APP", "REVOKED", "WRONG_VERSION", "QUARANTINED", "NOT_ACTIVE"})
+# NetError texts of a call that reached the host and then failed or ran out of time (sim and gRPC);
+# "is down", "blocked", UNAVAILABLE: the host was not reachable at all.
+ANSWER_FAILED = ("timeout", "DEADLINE_EXCEEDED", "INTERNAL", "UNKNOWN", "died while handling",
+                 "died before replying")
+
+
+def answer_failed(exc: Exception) -> bool:
+    """Did this Peer/Serve failure happen while the host was answering?"""
+    if isinstance(exc, RemoteError):
+        return exc.code not in NOT_READY
+    text = str(exc)
+    return any(text.startswith(m) or m in text for m in ANSWER_FAILED)
+
 
 class Gateway:
     def __init__(self, spec: ClusterSpec, node_id: str, net: Network, sink: LogSink,
@@ -202,13 +219,16 @@ class Gateway:
             raise AppError("NO_VERSION", "no current version yet")
         serve = pb.ServeRequest(request_id=request_id, question=request.question,
                                 version=version, raft_index=pinned)
+        failed: list[str] = []  # hosts that had the version ready but did not answer
         for attempt in range(2):
             for host in self.ready_hosts(version, request.group):
                 try:
                     reply = await self.net.call(
                         self.id, host, "Peer/Serve", serve, self.timing.rpc_timeout * 4
                     )
-                except (NetError, RemoteError):
+                except (NetError, RemoteError) as exc:
+                    if answer_failed(exc):
+                        failed.append(host)
                     continue
                 if reply.version != version:
                     self.log.emit("mixed_blocked", request_id=request_id, wanted=version,
@@ -229,6 +249,12 @@ class Gateway:
                                    served_by=host, raft_index=pinned)
             if attempt == 0:
                 await asyncio.sleep(self.timing.heartbeat)  # a host may be switching right now
+        if failed:
+            # Some host runs v<version> for users, but none answered in time: that is a slow (or
+            # crashed) assistant, not a release in progress.
+            self.log.emit("app_timeout", request_id=request_id, version=version,
+                          hosts=sorted(set(failed)))
+            raise AppError("APP_TIMEOUT", "máy chạy trợ lý trả lời quá chậm")
         raise AppError("NO_READY_MACHINE", f"no machine has v{version} active")
 
     async def _shadow(self, request_id: str, question: str, version: int, answer: str) -> None:

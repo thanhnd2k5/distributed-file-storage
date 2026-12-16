@@ -67,7 +67,27 @@ class Recorder:
         self.stored_from: list[tuple[float, str, str]] = []  # (ts, node, source)
         self.relay_fetches = 0
         self.fallbacks: Counter[str] = Counter()  # relay_fallback events by reason
+        # Per origin node: bytes it sent to the machines, Origin/GetChunk calls it got, and how
+        # many of those it answered NOT_FOUND (the reader then asks the next node).
+        self.origin_ids = list(cluster.spec.origin_ids())
+        self.served_by: Counter[str] = Counter()
+        self.origin_gets: Counter[str] = Counter()
+        self.not_found: Counter[str] = Counter()
         cluster.sink.subscribers.append(self.on_event)
+        inner = cluster.net.call
+
+        async def counted_call(src, dst, method, request, timeout):
+            if method != "Origin/GetChunk" or dst not in self.origin_ids:
+                return await inner(src, dst, method, request, timeout)
+            self.origin_gets[dst] += 1
+            try:
+                return await inner(src, dst, method, request, timeout)
+            except RemoteError as exc:
+                if exc.code == "NOT_FOUND":
+                    self.not_found[dst] += 1
+                raise
+
+        cluster.net.call = counted_call
 
     def on_event(self, event: dict[str, Any]) -> None:
         kind = event["ev"]
@@ -76,6 +96,7 @@ class Recorder:
                 self.complete.setdefault(int(version), {}).setdefault(event["node"], event["ts"] / 1000)
         elif kind == "chunk_served" and event["to"] in self.peers:  # not origin-to-origin repair
             self.origin_bytes += event["bytes"]
+            self.served_by[event["node"]] += event["bytes"]
         elif kind == "relay_fetch":
             self.relay_fetches += 1
         elif kind == "relay_fallback":
@@ -181,10 +202,14 @@ async def release_once(cluster: SimCluster, size: int, timeout: float) -> dict[s
     data0, all0 = net.cross_room_data_bytes, net.cross_room_bytes
     t0 = time.time()
     await cluster.publish(package, approve=True)
+    # Where the upload placed the chunks (before any repair copy could run).
+    held = {o: sum(cluster.origins[o].blobs.has(d) for d in package.hashes)
+            for o in cluster.spec.origin_ids() if o in cluster.origins}
     await wait_complete(cluster, 1, timeout)
     return {"t0": t0, "total": package.manifest["total_bytes"],
             "cross_room": net.cross_room_data_bytes - data0,
-            "cross_room_all": net.cross_room_bytes - all0}
+            "cross_room_all": net.cross_room_bytes - all0,
+            "chunks": len(package.hashes), "held": held}
 
 
 # ----------------------------------------------------------------------- E1 --
@@ -223,10 +248,19 @@ async def e1(out: Path, quick: bool) -> dict[str, Any]:
                 "relay_fallbacks": sum(rec.fallbacks.values()),
                 "fallback_reasons": fallback_text(rec.fallbacks),
                 "finish_s": round(finish, 3),
+                "chunks": run["chunks"],
+                **{f"held_{o}": run["held"].get(o, 0) for o in rec.origin_ids},
+                **{f"sent_bytes_{o}": rec.served_by[o] for o in rec.origin_ids},
+                **{f"getchunk_{o}": rec.origin_gets[o] for o in rec.origin_ids},
+                "not_found": sum(rec.not_found.values()),
+                "origin_held": "/".join(str(run["held"].get(o, 0)) for o in rec.origin_ids),
+                "origin_sent_mib": "/".join(f"{rec.served_by[o] / MIB:.2f}" for o in rec.origin_ids),
             })
             print(f"  E1 {mode:15} n={n:2}: origin copies {copies:5.2f}, cross-room copies "
                   f"{run['cross_room'] / total:5.2f}, fallbacks {fallback_text(rec.fallbacks)}, "
-                  f"finish {finish:.2f}s", flush=True)
+                  f"finish {finish:.2f}s, held {rows[-1]['origin_held']} of {run['chunks']}, "
+                  f"sent MiB {rows[-1]['origin_sent_mib']}, NOT_FOUND {rows[-1]['not_found']}",
+                  flush=True)
     write_csv(out / "e1_origin_egress.csv", rows)
     subtitle = (f"Dữ liệu mô phỏng · gói {size // MIB} MiB · 3 phòng A, B, C · "
                 f"mỗi máy gửi {peer_rate // MIB} MiB/s, kho gốc {3 * origin_rate / MIB:.0f} MiB/s "
@@ -258,11 +292,14 @@ async def e1(out: Path, quick: bool) -> dict[str, Any]:
         "`relay_fallbacks` = số lần trưởng nhóm phải lấy khối của phòng khác thẳng từ kho gốc "
         "(lý do trong cột `fallback_reasons` của CSV). `origin_rate` trong spec là giới hạn của "
         f"**từng node** kho gốc ({origin_rate / MIB:g} MiB/s); cả kho 3 node là "
-        f"{3 * origin_rate / MIB:g} MiB/s."
+        f"{3 * origin_rate / MIB:g} MiB/s. `origin_held` = số khối của gói mỗi node kho "
+        "(origin-1/2/3) giữ ngay sau khi tải lên; `origin_sent_mib` = MiB mỗi node kho gửi cho các "
+        "máy; `not_found` = số lần `Origin/GetChunk` hỏi trúng node không có khối."
     )
     return {"rows": rows, "table": md_table(rows, [
         "mode", "machines", "origin_copies", "expected_origin_copies", "cross_room_copies",
-        "expected_cross_room_copies", "relay_fallbacks", "finish_s"]) + "\n\n" + notes}
+        "expected_cross_room_copies", "relay_fallbacks", "finish_s", "origin_held",
+        "origin_sent_mib", "not_found"]) + "\n\n" + notes}
 
 
 # ----------------------------------------------------------------------- E2 --

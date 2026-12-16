@@ -3,6 +3,7 @@
     python scripts/demo_live.py up       # keys (first time), build, start 20 containers + llama
     python scripts/demo_live.py status   # leader, current version, releases, invariants
     python scripts/demo_live.py reset    # clean state in seconds: heal, judge rules, nothing in flight
+    python scripts/demo_live.py reset --pro 200000   # ... and a current version whose Pro = 200.000
     python scripts/demo_live.py flow     # end-to-end run through the HTTP API (rules judge)
     python scripts/demo_live.py down     # stop the stack (volumes are kept)
 
@@ -13,6 +14,7 @@ It never deletes volumes.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
@@ -22,6 +24,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,10 +138,55 @@ def cmd_status() -> int:
     return 0
 
 
-def cmd_reset() -> int:
+def upload_zip(files: dict[str, bytes], notes: str, approve: bool) -> dict:
+    """POST /api/upload/package as a browser does (multipart field ``file``)."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    boundary = uuid.uuid4().hex
+    parts = [(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="reset.zip"\r\n'
+              "Content-Type: application/zip\r\n\r\n").encode() + buffer.getvalue() + b"\r\n"]
+    for name, value in (("notes", notes), ("approve", "1" if approve else "0")):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                     f"{value}\r\n".encode())
+    body = b"".join(parts) + f"--{boundary}--\r\n".encode()
+    request = urllib.request.Request(URL + "/api/upload/package", data=body, method="POST",
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"POST /api/upload/package -> {exc.code}: {detail}") from None
+
+
+def set_pro(pro: int) -> None:
+    """Make the current version quote ``pro`` đồng for Pro: a price-only release, approved by the
+    operator (no judge call), that becomes current through the normal barrier."""
+    current = api("GET", "/api/release/current")
+    prices = json.loads((current.get("text") or {}).get("data/prices.json") or "{}")
+    if prices.get("pro") == pro:
+        print(f"v{current['version']} already quotes Pro {pro:,} đồng".replace(",", "."))
+        return
+    prices["pro"] = pro
+    reply = upload_zip({"data/prices.json": (json.dumps(prices, sort_keys=True) + "\n").encode()},
+                       f"Bản gốc của buổi demo: gói Pro {pro:,} đồng/tháng.".replace(",", "."), True)
+    version = reply["version"]
+    shown = f"{pro:,}".replace(",", ".")
+    print(f"v{version}: Pro = {shown} đồng (approved by the operator), waiting for it to become current")
+    wait(lambda f: lifecycle(f, version) in ("current", "dead"), 600, f"v{version} decided")
+    if lifecycle(state(), version) != "current":
+        raise RuntimeError(f"v{version} did not become current")
+
+
+def cmd_reset(pro: int | None = None) -> int:
     """A clean starting point without deleting anything: no isolation, judge reachable and
-    offline, no version in flight. Version numbers keep counting (Raft never forgets)."""
+    offline, no version in flight, no bandwidth cap, verdicts not held. Version numbers keep
+    counting (Raft never forgets). ``--pro N``: then a current version whose Pro price is N."""
     api("POST", "/api/action/heal", {})
+    api("POST", "/api/action/pace", {"limit_bps": None})
+    api("POST", "/api/action/hold", {"on": False})
     api("POST", "/api/action/block_judge", {"blocked": False})
     api("POST", "/api/action/judge", {"kind": os.environ.get("DEMO_JUDGE", "rules")})
     frame = state()
@@ -151,7 +200,15 @@ def cmd_reset() -> int:
             print(f"v{version['version']} is {version['state']}: {exc}")
     if not frame["raft"]["current"]:
         print("no current version yet: publishing the first one")
-        api("POST", "/api/release/demo", {"variant": "good"})
+        first = api("POST", "/api/release/demo", {"variant": "good", "approve": pro is not None})
+        if pro is not None:
+            wait(lambda f: lifecycle(f, first["version"]) in ("current", "dead"), 600,
+                 f"v{first['version']} decided")
+    if pro is not None:
+        wait(lambda f: not [v for v in f["raft"]["versions"]
+                            if v["state"] in ("uploaded", "trial", "approved", "committing")],
+             300, "no version in flight")
+        set_pro(pro)
     return cmd_status()
 
 
@@ -232,6 +289,12 @@ def main() -> int:
     if name not in commands:
         print(__doc__)
         return 2
+    if name == "reset" and "--pro" in sys.argv:
+        try:
+            return cmd_reset(int(sys.argv[sys.argv.index("--pro") + 1]))
+        except (IndexError, ValueError):
+            print("reset --pro needs a whole number of đồng, e.g. --pro 200000")
+            return 2
     return commands[name]()
 
 

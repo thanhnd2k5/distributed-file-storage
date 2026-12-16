@@ -9,7 +9,7 @@
  *      next to a thumbnail (object URLs made per mount, revoked on unmount).
  *   3. Giám khảo + Phát hành: the judge switch (Claude needs a second click) and
  *      POST /api/upload/publish.
- *   Kết quả: the version in frame.upload.last through raft.versions[] (pipeline) and
+ *   Kết quả: the version in frame.upload_staging.last through raft.versions[] (pipeline) and
  *   validator.eval[v] / validator.decided[v] (checklist rows grouped by `by`, diffed as they arrive).
  *
  * Uploads in progress, the draft text and the browser File objects live at module level, so a tab
@@ -206,7 +206,8 @@ function absorb(status) {
 }
 
 function absorbFrame(f) {
-  const up = f && f.upload;
+  // the staging area moved to frame.upload_staging (frame.upload is now the package upload's progress)
+  const up = f && (f.upload_staging || (f.upload && "staged" in f.upload ? f.upload : null));
   if (!up || performance.now() - store.apiAt < 1500) return;
   store.staged = Array.isArray(up.staged) ? up.staged : [];
   store.kind = up.kind ?? null;

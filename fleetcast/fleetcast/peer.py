@@ -56,7 +56,7 @@ from fleetcast.net.base import (
     control_handlers,
     pb,
 )
-from fleetcast.origin_client import OriginClient, OriginUnavailable
+from fleetcast.origin_client import OriginClient, OriginUnavailable, origin_order
 from fleetcast.package import read_file
 from fleetcast.selection import SourceInfo, make_selector
 from fleetcast.state import Keys, verified_deaths, verify_current
@@ -717,6 +717,22 @@ class Peer:
             self._expire_slow()
             self._schedule()
 
+    def _link_floor(self) -> float:
+        """Seconds one chunk needs on a capped link (0 without a cap).
+
+        The dashboard's "pace" caps every machine's upload alike (``rate_bps``), so this
+        machine's own cap is the room's link speed: at 1 MiB/s an 8 MiB chunk takes 8 s, longer
+        than ``chunk_deadline`` and, queued behind two others, than ``chunk_timeout``. Deadlines
+        and timeouts of member fetches are stretched by it, so a deliberately slow fleet is not
+        mistaken for a broken one.
+        """
+        limiter = self.net.limiter(self.id)
+        rate = getattr(limiter, "rate", 0.0) or 0.0
+        return self.spec.chunk_size / rate if rate > 0 else 0.0
+
+    def _member_timeout(self) -> float:
+        return max(self.timing.chunk_timeout, self.spec.max_parallel * self._link_floor())
+
     def _expire_slow(self) -> None:
         """Per-chunk deadline (N5): a request far slower than usual is asked elsewhere.
 
@@ -734,7 +750,7 @@ class Peer:
         now = self._now()
         origin_ok = self._may_use_origin()
         typical = statistics.median(self.recent_fetch) if len(self.recent_fetch) >= 8 else 0.0
-        limit = max(self.timing.chunk_deadline, SLOW_FACTOR * typical)
+        limit = max(self.timing.chunk_deadline, SLOW_FACTOR * typical, SLOW_FACTOR * self._link_floor())
         for digest, (source, task) in list(self.inflight.items()):
             if source == ORIGIN and origin_ok:
                 continue
@@ -924,11 +940,8 @@ class Peer:
                 asyncio.ensure_future(self._quiet(leader, "Peer/Have", message))
 
     async def _fetch_from_origin(self, digest: str) -> bytes:
-        origins = list(self.spec.origin_ids())
-        start = int(digest[:8], 16) % len(origins)
-        order = origins[start:] + origins[:start]
         last: Exception | None = None
-        for node in order:
+        for node in origin_order(digest, self.spec.origin_ids()):  # home nodes first
             try:
                 reply = await self._call(
                     node, "Origin/GetChunk",
@@ -980,7 +993,7 @@ class Peer:
                 reply = await self._call(
                     source, "Peer/GetChunk",
                     pb.GetChunkRequest(hash=digest, requester=self.id),
-                    self.timing.chunk_timeout,
+                    self._member_timeout(),
                 )
                 data = reply.data
             elapsed = max(self._now() - started, 1e-6)
@@ -1022,7 +1035,7 @@ class Peer:
         self.push_cursor += 1
         asyncio.ensure_future(
             self._quiet(target, "Peer/Push", pb.PutChunkRequest(hash=digest, data=data),
-                        self.timing.chunk_timeout)
+                        self._member_timeout())
         )
 
     async def rpc_push(self, request: pb.PutChunkRequest) -> pb.Ack:

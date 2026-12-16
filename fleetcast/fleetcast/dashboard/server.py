@@ -32,13 +32,25 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Request, WebSocket
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from fleetcast import chatbot, scenarios
 from fleetcast.checker import NAMES, check
 from fleetcast.cluster import CLIENT, SimCluster
 from fleetcast.config import BUG_NAMES, MIB, Bugs, ClusterSpec, demo_spec
+from fleetcast.dashboard.pkgupload import EVAL as EVAL_FILE
+from fleetcast.dashboard.pkgupload import (
+    LAYERS,
+    MAX_BODY,
+    PRICES,
+    PROMPT,
+    SPOOL,
+    UPLOAD_SHOWN,
+    UploadProblem,
+    publish_package,
+    read_form,
+)
 from fleetcast.dashboard.scenes import BUG_LABELS, DEFAULT_BUG, SCENES, stall
 from fleetcast.dashboard.story import snapshot_from_frame
 from fleetcast.dashboard.trace import SceneTrace
@@ -67,6 +79,7 @@ CHECK_INTERVAL = 2.0
 PACES = {"normal": 1.0, "slow": 0.25}
 # Raft commands after which older end-of-run snapshots are stale (current or revocations change).
 VERSION_CHANGES = {"tpc_decide", "verdict", "revoke"}
+VALIDATION_EVENTS = {"eval_asked", "eval_answered", "eval_judged", "judge_start", "judge_verdict"}
 NOISY = {
     "chunk_stored", "chunk_served", "peer_state", "serve", "user_reply", "shadow_reply",
     "have_flush", "heartbeat", "raft_append", "pair_collected", "tpc_vote", "tpc_broadcast",
@@ -93,6 +106,8 @@ ACTION_TRACE = 25.0  # s an operator trace of a fault (no release) records
 STORY_WINDOW_MS = 15 * 60 * 1000  # GET /api/story?since= looks back at most this far
 STORY_WINDOW_EVENTS = 20000
 VARIANT_TITLES = {"good": "bản tốt", "price": "đổi giá", "bad": "bản lỗi"}
+SETTLED_SHOWN = 120.0  # s a decided release stays in frame["release_chunks"]
+KEEP_VALIDATIONS = 6  # versions whose question-by-question validation is kept
 
 
 # ------------------------------------------------------------------ helpers --
@@ -376,6 +391,11 @@ class Backend:
         self.chatbot_info: dict[str, Any] = chatbot.info()
         self.chatbot_version = -1
         self.seen_at: dict[int, float] = {}  # version -> epoch ms this dashboard first saw it
+        self.pace_limit: int | None = None  # "pace": every machine's upload cap (bytes/s), None = off
+        self.hold_on = False  # "Dừng sau giám khảo" as this console last set it
+        self.hold_set = False  # set by this console (live: then pushed again to a restarted validator)
+        self.package_upload: dict[str, Any] | None = None  # frame["upload"]
+        self.pending_manifest: tuple[int, dict[str, Any]] | None = None  # uploading, not yet in Raft
         self._reset_metrics()
 
     def note_seen(self, view: dict[str, Any]) -> None:
@@ -462,11 +482,13 @@ class Backend:
             raise HTTPException(409, f"chưa có leader Raft: {exc}") from exc
         return parse_summary(reply.state_json)
 
-    async def op_publish(self, package: Any, notes: str, approve: bool = False) -> PublishResult:
+    async def op_publish(self, package: Any, notes: str, approve: bool = False,
+                         progress: Any = None) -> PublishResult:
         net, me, origins, timing = self.op_net()
         signer = self.op_signer()
         try:
-            return await publish(net, me, origins, package, timing, signer, approve=approve, notes=notes)
+            return await publish(net, me, origins, package, timing, signer, approve=approve, notes=notes,
+                                 progress=progress)
         except (RuntimeError, NetError, RemoteError, OriginUnavailable, ValueError) as exc:
             raise HTTPException(409, f"phát hành không thành: {exc}") from exc
 
@@ -571,6 +593,91 @@ class Backend:
                 "bytes": package.manifest["total_bytes"], "files": sorted(files_out),
                 "sent_chunks": result.sent_chunks, "skipped_chunks": result.skipped_chunks,
                 "raft_index": result.raft_index, "previous": current, "judge": self.judge_name()}
+
+    # ---------------------------------------------------- package upload --
+    def set_upload(self, version: int | None, stage: str = "", done: int = 0, total: int = 0) -> None:
+        """``frame["upload"]``: the uploaded package's way into the origins (None clears it)."""
+        if version is None:
+            self.package_upload = None
+            return
+        if version != (self.package_upload or {}).get("version"):
+            self.release_base[version] = self.current_version()  # what "already held" means
+        self.package_upload = {"version": version, "stage": stage, "done": done, "total": total,
+                               "at": time.monotonic()}
+
+    def upload_frame(self) -> dict[str, Any] | None:
+        up = self.package_upload
+        if up is None:
+            return None
+        if up["stage"] == "written" and time.monotonic() - up["at"] > UPLOAD_SHOWN:
+            return None
+        return {k: up[k] for k in ("version", "stage", "done", "total")}
+
+    async def release_files(self) -> dict[str, Any]:
+        """``GET /api/release/current``: the current version's file list and its small files' text
+        (scripts/make_demo_package.py builds the next package on top of them)."""
+        await self.op_ready()
+        view = await self.op_view()
+        current = int(view.get("current") or 0)
+        manifest = manifest_of(view, current) if current else None
+        out: dict[str, Any] = {"version": current, "chunk_size": self.current_spec().chunk_size,
+                               "kind": _kind_of(manifest) if manifest else None, "files": [], "text": {}}
+        if manifest is None:
+            return out
+        out["files"] = [{"path": e["path"], "bytes": e["size"], "sha256": e["sha256"],
+                         "chunks": len(e["chunks"])} for e in manifest["files"]]
+        for path in (PROMPT, PRICES, EVAL_FILE, LAYERS):
+            entry = next((e for e in manifest["files"] if e["path"] == path), None)
+            if entry is None or entry["size"] > MIB:
+                continue
+            data = await self.read_file(view, current, path)
+            if data is not None:
+                out["text"][path] = data.decode("utf-8", errors="replace")
+        return out
+
+    # ------------------------------------------------------- pace / hold --
+    async def _apply_pace(self) -> list[str]:
+        """Put ``pace_limit`` on every machine's upload; returns the machines that did not answer."""
+        raise NotImplementedError
+
+    async def _set_hold(self, on: bool) -> None:
+        raise NotImplementedError
+
+    async def _continue(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def pace_hold_action(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
+        """``pace`` | ``hold`` | ``continue`` (same in sim and live)."""
+        if name == "pace":
+            limit = body.get("limit_bps")
+            if limit is not None:
+                try:
+                    limit = int(limit)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "limit_bps phải là số byte/giây hoặc null") from None
+                if not 16 * 1024 <= limit <= 10 * 1024 * MIB:
+                    raise HTTPException(400, "limit_bps phải từ 16384 (16 KB/s) tới 10 GB/s, hoặc null")
+            self.pace_limit = limit
+            unreachable = await self._apply_pace()
+            self.trace_note(f"Giới hạn băng thông mỗi máy: {limit / MIB:g} MB/s" if limit else
+                            "Bỏ giới hạn băng thông", "Tốc độ mạng")
+            return {"ok": True, "action": name, "pace": {"limit_bps": limit}, "unreachable": unreachable}
+        if name == "hold":
+            on = bool(body.get("on", True))
+            await self._set_hold(on)
+            self.hold_on, self.hold_set = on, True
+            return {"ok": True, "action": name, "hold": {"on": on}}
+        held = await self._continue()
+        return {"ok": True, "action": name, "released": held}
+
+    def hold_frame(self, validator: dict[str, Any]) -> dict[str, Any]:
+        hold = validator.get("hold") if validator.get("alive", True) else None
+        if not isinstance(hold, dict):
+            return {"on": self.hold_on, "waiting": None}
+        waiting = hold.get("waiting")
+        if waiting:
+            waiting = {k: waiting.get(k) for k in ("version", "verdict", "passed", "total")}
+        return {"on": bool(hold.get("on")), "waiting": waiting or None}
 
     # ---------------------------------------------------------- isolate --
     async def _block(self, node: str, others: list[str]) -> list[str]:
@@ -786,6 +893,14 @@ class Backend:
         # Live mode: what each gateway last said about itself (gateway_view) and how many
         # answers it delivered (user_reply) / copied to the trial room (shadow_reply).
         self.gateway_seen: dict[str, dict[str, Any]] = {}
+        # Release matrix and validation (upload demo): who stored which chunk, per-version chunk
+        # positions, the version each release was built on, and each version's eval questions.
+        self.chunk_holders: dict[str, set[str]] = defaultdict(set)
+        self.chunk_pos: dict[int, dict[str, tuple[int, str]]] = {}  # version -> hash -> (index, file)
+        self.release_base: dict[int, int] = {}  # version -> current version when it was first seen
+        self.flight_seen: set[int] = set()
+        self.settled_at: dict[int, float] = {}
+        self.validations: dict[int, dict[str, Any]] = {}
         self.series_t0 = self.now()
         self.last_checked_count = -1
         self.invariants = idle_invariants()
@@ -805,6 +920,10 @@ class Backend:
         if ev == "chunk_stored" and event.get("ok", True):
             size = int(event.get("bytes", 0))
             source = event.get("source")
+            digest = str(event.get("hash", ""))
+            if len(self.chunk_holders) > 200_000:
+                self.chunk_holders.clear()  # a very long session: start the matrix over
+            self.chunk_holders[digest].add(node)
             if source == ORIGIN:
                 self.origin_bytes += size
                 self.origin_by_hash[event.get("hash", "")] += size
@@ -814,11 +933,14 @@ class Backend:
                 self.p2p_bytes += size
             kind = {ORIGIN: "origin", "publisher": "upload", PUSH: "push"}.get(source, "peer")
             self.flow_seq += 1
+            version, index, path = self.chunk_place(digest)
             self.flows.append({"seq": self.flow_seq, "t": self.now(), "src": source, "dst": node,
-                               "bytes": size, "kind": kind,
-                               "version": self.version_of(event.get("hash", ""))})
+                               "bytes": size, "kind": kind, "version": version,
+                               "hash": digest, "chunk": index, "file": path})
         elif ev == "peer_state":
             self.last_progress[node] = event
+        elif ev in VALIDATION_EVENTS:
+            self.on_validation(ev, event)
         elif ev in ("gateway_view", "user_reply", "shadow_reply"):
             seen = self.gateway_seen.setdefault(node, {"current": None, "trial": None,
                                                        "current_index": 0, "delivered": 0,
@@ -852,12 +974,176 @@ class Backend:
                             round(self.p2p_bytes / MIB, 3), round(cross / MIB, 3)])
 
     def version_of(self, digest: str) -> int | None:
-        """The version that introduced a chunk (None until its manifest is known)."""
+        """The version that introduced a chunk (None until its manifest is known; a package being
+        uploaded counts from the moment it is cut, before Raft has its manifest)."""
         if digest not in self.chunk_version and self.manifests:
             for version in sorted(self.manifests):
                 for chunk in self.manifests[version].get("chunks", []):
                     self.chunk_version.setdefault(chunk, version)
-        return self.chunk_version.get(digest)
+        found = self.chunk_version.get(digest)
+        pending = self.pending_manifest
+        if found is None and pending is not None and pending[0] not in self.manifests \
+                and digest in pending[1].get("sizes", {}):
+            return pending[0]
+        return found
+
+    def manifest_for(self, version: int) -> dict[str, Any] | None:
+        manifest = self.manifests.get(version)
+        pending = self.pending_manifest
+        if manifest is None and pending is not None and pending[0] == version:
+            manifest = pending[1]
+        return manifest
+
+    def positions(self, version: int) -> dict[str, tuple[int, str]]:
+        """hash -> (index in the version's manifest ``chunks``, first file that uses it)."""
+        cached = self.chunk_pos.get(version)
+        if cached is not None:
+            return cached
+        manifest = self.manifest_for(version)
+        if manifest is None:
+            return {}
+        index = {digest: i for i, digest in enumerate(manifest.get("chunks", []))}
+        out: dict[str, tuple[int, str]] = {}
+        for entry in manifest.get("files", []):
+            for digest in entry.get("chunks", []):
+                if digest in index and digest not in out:
+                    out[digest] = (index[digest], entry.get("path", ""))
+        if version in self.manifests:
+            self.chunk_pos[version] = out  # final: a pending manifest may still be replaced
+        return out
+
+    def chunk_place(self, digest: str) -> tuple[int | None, int | None, str | None]:
+        """(version that introduced the chunk, its index in that manifest, its file)."""
+        version = self.version_of(digest)
+        if version is None:
+            return None, None, None
+        index, path = self.positions(version).get(digest, (None, None))
+        return version, index, path
+
+    # ------------------------------------------------------- validation --
+    def on_validation(self, ev: str, event: dict[str, Any]) -> None:
+        """The trial room's eval, question by question (``frame["validation"]``)."""
+        version = int(event.get("version") or 0)
+        if not version:
+            return
+        record = self.validations.get(version)
+        if record is None:
+            record = {"version": version, "judge": "", "total": 0, "items": {}, "verdict": None}
+            self.validations[version] = record
+            for old in sorted(self.validations)[:-KEEP_VALIDATIONS]:
+                del self.validations[old]
+        if event.get("judge_kind"):
+            record["judge"] = str(event["judge_kind"])
+        case = str(event.get("case") or "")
+        if ev == "eval_asked":
+            record["total"] = int(event.get("total") or record["total"])
+            item = record["items"].setdefault(case, {})
+            item.update(n=int(event.get("n") or 0), question=str(event.get("question") or ""),
+                        expected=str(event.get("expected") or ""), answer=None, hard=None, judge=None,
+                        state="asking", host=event.get("host"))
+            record["verdict"] = None
+        elif ev == "eval_answered":
+            item = record["items"].setdefault(case, {"n": int(event.get("n") or 0), "question": "",
+                                                     "expected": ""})
+            item.update(answer=str(event.get("answer") or ""), state="answered", judge=None,
+                        hard={"ok": bool(event.get("hard_ok")),
+                              "reason": str(event.get("hard_reason") or "")},
+                        host=event.get("host"), ms=event.get("ms"))
+        elif ev == "eval_judged":
+            item = record["items"].get(case)
+            if item is not None:
+                item.update(judge={"ok": bool(event.get("ok")), "reason": str(event.get("reason") or "")},
+                            state="judged")
+        elif ev == "judge_start":
+            record["total"] = int(event.get("cases") or record["total"])
+        elif ev == "judge_verdict":
+            record["total"] = int(event.get("total") or record["total"])
+            record["verdict"] = {"verdict": event.get("verdict"), "passed": event.get("passed"),
+                                 "total": event.get("total"), "reason": str(event.get("reason") or "")}
+            for item in record["items"].values():
+                if item.get("state") == "answered":
+                    item["state"] = "judged"  # decided by the hard checks: the judge never saw it
+
+    def validation_frame(self) -> dict[str, Any] | None:
+        if not self.validations:
+            return None
+        record = self.validations[max(self.validations)]
+        items = sorted(record["items"].values(), key=lambda i: i.get("n") or 0)
+        return {"version": record["version"], "judge": record["judge"] or self.active_judge_kind(),
+                "total": record["total"] or len(items),
+                "items": [{k: i.get(k) for k in ("n", "question", "answer", "expected", "hard", "judge",
+                                                 "state", "host")} for i in items],
+                "verdict": record["verdict"]}
+
+    # --------------------------------------------------- release matrix --
+    def release_chunks(self, frame: dict[str, Any]) -> dict[str, Any] | None:
+        """``frame["release_chunks"]``: the newest release's chunks and who holds which."""
+        raft = frame.get("raft") or {}
+        states = {int(v["version"]): v["state"] for v in raft.get("versions") or []}
+        current = int(raft.get("current") or 0)
+        now = time.monotonic()
+        for version, state in states.items():
+            if state in IN_FLIGHT:
+                if version not in self.flight_seen:
+                    self.flight_seen.add(version)
+                    self.release_base.setdefault(version, current)
+            elif version in self.flight_seen:
+                self.settled_at.setdefault(version, now)
+        target = 0
+        pending = self.pending_manifest
+        if pending is not None and pending[0] not in states:
+            target = pending[0]
+        if not target:
+            target = max((v for v, s in states.items() if s in IN_FLIGHT), default=0)
+        if not target:
+            recent = [v for v, at in self.settled_at.items() if now - at <= SETTLED_SHOWN and v in states]
+            target = max(recent, default=0)
+        manifest = self.manifest_for(target) if target else None
+        if manifest is None:
+            return None
+        base = self.manifest_for(self.release_base.get(target, 0)) or {}
+        reused = set(base.get("chunks", [])) & set(manifest.get("chunks", []))
+        chunks = list(manifest.get("chunks", []))
+        position = self.positions(target)
+        sizes = manifest.get("sizes", {})
+        files = []
+        for entry in manifest.get("files", []):
+            own = [position[d][0] for d in entry.get("chunks", []) if d in position
+                   and position[d][1] == entry.get("path")]
+            files.append({"path": entry.get("path"), "bytes": entry.get("size"),
+                          "first": min(own) if own else None, "count": len(own)})
+        origin_ids = set(self.current_spec().origin_ids())
+        held_by_version: dict[int, set[str]] = {}
+
+        def holds(version: int) -> set[str]:
+            if version not in held_by_version:
+                held_by_version[version] = set((self.manifest_for(version) or {}).get("chunks", []))
+            return held_by_version[version]
+
+        have: dict[str, list[int]] = {}
+        for peer in frame.get("peers") or []:
+            node = peer.get("id")
+            active = int(peer.get("active") or 0)
+            mine = holds(active) if active else set()
+            have[node] = [i for i, d in enumerate(chunks)
+                          if node in self.chunk_holders.get(d, ()) or d in mine]
+        origin_have = [i for i, d in enumerate(chunks)
+                       if d in reused or self.chunk_holders.get(d, set()) & origin_ids]
+        return {"version": target, "files": files,
+                "chunks": [{"index": i, "hash": d, "bytes": sizes.get(d),
+                            "file": position.get(d, (0, None))[1], "reused": d in reused}
+                           for i, d in enumerate(chunks)],
+                "have": have, "origin_have": origin_have}
+
+    def finish_frame(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """The upload demo's fields (both modes), once peers, raft and validator are in."""
+        pending = self.pending_manifest
+        if pending is not None and pending[0] in self.manifests:
+            self.pending_manifest = None
+        frame["release_chunks"] = self.release_chunks(frame)
+        frame["validation"] = self.validation_frame()
+        frame["hold"] = self.hold_frame(frame.get("validator") or {})
+        return frame
 
     def copies(self) -> list[dict[str, Any]]:
         first: dict[str, int] = {}
@@ -964,7 +1250,9 @@ class Backend:
             "bug_names": list(BUG_NAMES),
             "bug_labels": {name: BUG_LABELS.get(name, name) for name in BUG_NAMES},
             "bug_default": DEFAULT_BUG,
-            "upload": self.uploads.frame(),
+            "upload": self.upload_frame(),
+            "upload_staging": self.uploads.frame(),
+            "pace": {"limit_bps": self.pace_limit},
             "traces": self.trace_list(),
             "isolated": sorted(self.isolated),
             "chatbot": self.chatbot_info,
@@ -1023,6 +1311,8 @@ class SimBackend(Backend):
         self.seen_at.clear()  # a new fleet numbers its versions from 1 again
         self.demo_meta.clear()
         self.chatbot_version = -1
+        self.pending_manifest = None
+        self.package_upload = None
         self.trace.new_fleet(story_topology(cluster.spec))
         if getattr(self, "uploads", None) is not None:
             self.uploads.last = None  # its version number belonged to the previous fleet
@@ -1068,7 +1358,29 @@ class SimBackend(Backend):
     def baseline_rate(self, node_id: str) -> float:
         if node_id in self.cluster.spec.origin_ids():
             return self.origin_rate
-        return self.peer_rate if self.cluster.spec.group_of(node_id) else 0.0
+        if not self.cluster.spec.group_of(node_id):
+            return 0.0
+        return float(self.pace_limit) if self.pace_limit else self.peer_rate
+
+    async def _apply_pace(self) -> list[str]:
+        net = self.cluster.net
+        for node in self.cluster.spec.peers():
+            net.set_rate(node.id, float(self.pace_limit) if self.pace_limit else self.peer_rate)
+        self.cluster.hlog.emit("pace", limit_bps=self.pace_limit)
+        return []
+
+    async def _set_hold(self, on: bool) -> None:
+        validator = self.cluster.validator
+        if validator is None:
+            raise HTTPException(409, "không có validator đang chạy")
+        validator.set_hold(on)
+
+    async def _continue(self) -> dict[str, Any]:
+        validator = self.cluster.validator
+        held = validator.release_hold() if validator is not None else None
+        if held is None:
+            raise HTTPException(409, "không có phán quyết nào đang chờ")
+        return {k: held.get(k) for k in ("version", "verdict", "passed", "total")}
 
     def set_pace(self, pace: str) -> None:
         """Scale the machines' upload rate for a scene (``PACES``) or set it back to normal.
@@ -1174,6 +1486,10 @@ class SimBackend(Backend):
         await cluster.start()
         self.rates(True)
         self._apply_judge(cluster)
+        if self.pace_limit:
+            await self._apply_pace()
+        if self.hold_on and cluster.validator is not None:
+            cluster.validator.set_hold(True)
         return cluster
 
     async def stop(self) -> None:
@@ -1334,6 +1650,8 @@ class SimBackend(Backend):
             await cluster.kill(node)
         elif name in ("rollback", "revoke", "approve"):
             detail = await self.operator_action(name, body)
+        elif name in ("pace", "hold", "continue"):
+            return await self.pace_hold_action(name, body)
         elif name == "check":
             await cluster.snapshot_all()
             await self.run_check_now()
@@ -1416,7 +1734,7 @@ class SimBackend(Backend):
                 "cut": bool(net.partition.get(node.id)) or node.id in blocked_nodes
                 or node.id in self.isolated,
                 "slow": net.delay.get(node.id, 0.0) > 0
-                or (limiter is not None and limiter.rate not in (0.0, self.peer_rate)),
+                or (limiter is not None and limiter.rate not in (0.0, self.peer_rate, self.pace_limit)),
                 "stalled": alive and "_schedule" in vars(peer),
                 "quarantined": node.id in quarantined,
             }
@@ -1461,7 +1779,7 @@ class SimBackend(Backend):
         view = _sim_view(state) if state is not None else {}
         frame["releases"] = release_list(view, frame["validator"], self.manifests, self.demo_meta,
                                          self.seen_at)
-        return frame
+        return self.finish_frame(frame)
 
 
 class LiveBackend(Backend):
@@ -1482,6 +1800,7 @@ class LiveBackend(Backend):
         self.view_reply: Any = None
         self.cut: set[str] = set()  # machines this dashboard put blocks on
         self.cookie = 0  # the dashboard's own session cookie (highest Raft index seen)
+        self.paced_once = False  # the first poll only learns who is up
         self._signer: Any = None
         self._signer_error = ""
 
@@ -1615,7 +1934,11 @@ class LiveBackend(Backend):
                 info["kind"] = str(cached.get("package_kind") or "model")
         peer_ids = [p.id for p in self.spec.peers()]
         statuses = await asyncio.gather(*(self._call(p, "Peer/Status", pb.Empty()) for p in peer_ids))
+        back = [p for p, st in zip(peer_ids, statuses) if st is not None and self.peer_replies.get(p) is None]
         self.peer_replies = dict(zip(peer_ids, statuses))
+        if self.pace_limit and back and self.paced_once:
+            # A restarted container forgot the pace (faults live in memory): put it back.
+            await asyncio.gather(*(self._pace_one(p) for p in back))
         if self.spec.validator:
             reply = await self._call(self.spec.validator.id, "Validator/Status", pb.Empty())
             if reply is not None:
@@ -1624,6 +1947,14 @@ class LiveBackend(Backend):
                     self.validator_status["alive"] = True
                 except ValueError:
                     self.validator_status = {"alive": True}
+                hold = self.validator_status.get("hold")
+                if isinstance(hold, dict):
+                    if not self.hold_set:
+                        self.hold_on = bool(hold.get("on"))  # adopt what the validator runs
+                    elif bool(hold.get("on")) != self.hold_on:
+                        # The validator restarted (hold lives in its memory): set it again.
+                        with suppress(HTTPException):
+                            await self._fault(self.spec.validator.id, hold=1 if self.hold_on else -1)
             else:
                 self.validator_status = {**self.validator_status, "alive": False}
 
@@ -1631,6 +1962,7 @@ class LiveBackend(Backend):
         while True:
             with suppress(Exception):
                 await self.poll_once()
+                self.paced_once = True
             await asyncio.sleep(0.5)
 
     def tail_once(self) -> int:
@@ -1683,12 +2015,42 @@ class LiveBackend(Backend):
     def trial_group(self) -> str:
         return self.spec.trial_group
 
-    async def _fault(self, node: str, **fields: Any) -> None:
+    async def _fault(self, node: str, **fields: Any) -> Any:
         fields.setdefault("delay_s", -1)  # -1 keeps the node's delay as it is
         try:
-            await self.net.call("_dash", node, "Control/SetFault", pb.FaultRequest(**fields), 3.0)
+            return await self.net.call("_dash", node, "Control/SetFault", pb.FaultRequest(**fields), 3.0)
         except (NetError, RemoteError) as exc:
             raise HTTPException(502, f"{node}: {exc}") from exc
+
+    async def _pace_one(self, node: str) -> str:
+        try:
+            await self._fault(node, rate_bps=float(self.pace_limit) if self.pace_limit else -1)
+        except HTTPException:
+            return node
+        return ""
+
+    async def _apply_pace(self) -> list[str]:
+        """Every machine caps its own upload (Control/SetFault rate_bps; -1 = no cap)."""
+        self.trace_event({"ev": "pace", "limit_bps": self.pace_limit})
+        peers = [p.id for p in self.spec.peers()]
+        return sorted(r for r in await asyncio.gather(*(self._pace_one(p) for p in peers)) if r)
+
+    def _validator_id(self) -> str:
+        if not self.spec.validator:
+            raise HTTPException(409, "không có validator trong spec")
+        return self.spec.validator.id
+
+    async def _set_hold(self, on: bool) -> None:
+        await self._fault(self._validator_id(), hold=1 if on else -1)
+        self.validator_status.setdefault("hold", {})["on"] = on
+
+    async def _continue(self) -> dict[str, Any]:
+        ack = await self._fault(self._validator_id(), release_verdict=True)
+        if ack is None or not ack.ok:
+            raise HTTPException(409, (ack.detail if ack is not None else "") or
+                                "không có phán quyết nào đang chờ")
+        waiting = (self.validator_status.get("hold") or {}).get("waiting") or {}
+        return {k: waiting.get(k) for k in ("version", "verdict", "passed", "total")}
 
     async def action(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
         node = body.get("node") or ""
@@ -1708,14 +2070,17 @@ class LiveBackend(Backend):
         if name == "check":
             await self.run_check_now()
             return {"ok": True, "action": name}
+        if name in ("pace", "hold", "continue"):
+            return await self.pace_hold_action(name, body)
         if name == "slow":
             if not node:
                 raise HTTPException(400, "pick a node")
             if body.get("on", True):
                 await self._fault(node, delay_s=float(body.get("delay", 0.05)),
                                   rate_bps=float(body.get("rate", 256 * 1024)))
-            else:
-                await self._fault(node, delay_s=0.0, rate_bps=-1)
+            else:  # back to the fleet's pace, if one is set
+                paced = self.pace_limit if self.spec.group_of(node) else None
+                await self._fault(node, delay_s=0.0, rate_bps=float(paced) if paced else -1)
         elif name == "corrupt":
             if not node:
                 room = body.get("room") or "A"
@@ -1847,7 +2212,7 @@ class LiveBackend(Backend):
         frame["scale"] = self.scale_note(self.spec)
         frame["releases"] = release_list(view, self.validator_status, self.manifests, self.demo_meta,
                                          self.seen_at)
-        return frame
+        return self.finish_frame(frame)
 
 
 # ---------------------------------------------------------------------- app --
@@ -1973,6 +2338,47 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
         """Build a package from the staged files and publish it as the next version (sim and live)."""
         backend = backend_of()
         return await backend.uploads.publish(backend, body or {})
+
+    @app.post("/api/upload/package")
+    async def upload_package(request: Request) -> Response:
+        """A .zip of the assistant's files (multipart field ``file``; optional ``notes``, ``approve``)
+        becomes the next version; see :mod:`fleetcast.dashboard.pkgupload`."""
+        import tempfile
+
+        backend = backend_of()
+        ctype = request.headers.get("content-type", "")
+        try:
+            if int(request.headers.get("content-length") or 0) > MAX_BODY:
+                raise UploadProblem("TOO_BIG", f"Gói quá lớn: tối đa {MAX_BODY // MIB - 4} MB.", 413)
+            if ctype.lower().startswith("multipart/form-data"):
+                fields, spool, _ = await read_form(request.stream(), ctype)
+                if spool is None:
+                    raise UploadProblem("NO_FILE", "Form không có trường 'file' (gói .zip).")
+            elif ctype.split(";")[0].strip().lower() in ("application/zip", "application/x-zip-compressed",
+                                                          "application/octet-stream"):
+                fields = {k: v for k, v in request.query_params.items() if k in ("notes", "approve")}
+                spool = tempfile.SpooledTemporaryFile(max_size=SPOOL)
+                size = 0
+                async for piece in request.stream():
+                    size += len(piece)
+                    if size > MAX_BODY:
+                        spool.close()
+                        raise UploadProblem("TOO_BIG", f"Gói quá lớn: tối đa {MAX_BODY // MIB - 4} MB.", 413)
+                    spool.write(piece)
+                spool.seek(0)
+            else:
+                raise UploadProblem("BAD_FORM", "Gửi gói .zip trong form multipart, trường 'file'.")
+            with spool:
+                approve = str(fields.get("approve") or "").lower() in ("1", "true", "yes", "on")
+                reply = await publish_package(backend, spool, fields.get("notes") or "", approve)
+        except UploadProblem as exc:
+            return JSONResponse(exc.body(), status_code=exc.status)
+        return JSONResponse(reply)
+
+    @app.get("/api/release/current")
+    async def release_current() -> dict[str, Any]:
+        """The current version's files and the text of its small ones (``ALLOWED`` members)."""
+        return await backend_of().release_files()
 
     @app.post("/api/reset")
     async def reset(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:

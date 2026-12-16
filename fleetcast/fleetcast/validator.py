@@ -45,14 +45,17 @@ from fleetcast.crypto import Signer
 from fleetcast.descriptor import DEFAULT_KIND, DescriptorError
 from fleetcast.evalset import (
     MIN_CASES,
+    WHY,
     Context,
     EvalSet,
     EvalSetError,
     Grade,
     context_from_files,
+    expected_answer,
     first_hard_failure,
     garbled,
     grade,
+    hard_check,
     parse_eval_set,
 )
 from fleetcast.eventlog import EventLog, LogSink
@@ -108,6 +111,13 @@ def trial_target(view: dict[str, Any]) -> tuple[int, int, dict[str, Any], str] |
         return None
     manifest = manifest_of(view, trial)
     return trial, int(view.get("current") or 0), manifest, str(manifest.get("notes", ""))
+
+
+def _expected(case: Any, ctx: Context | None) -> str:
+    try:
+        return expected_answer(case, ctx) if ctx is not None else str(case.expect)
+    except (KeyError, ValueError, TypeError):
+        return str(case.expect)
 
 
 class OriginReader:
@@ -175,6 +185,15 @@ class ValidatorService:
         # the smallest eval set it accepts and how many questions it asks at once.
         self.min_cases = max(1, _env_int("FLEETCAST_EVAL_MIN_CASES", MIN_CASES))
         self.ask_parallel = max(1, _env_int("FLEETCAST_EVAL_PARALLEL", ASK_PARALLEL))
+        # "Dừng sau giám khảo" (dashboard): with hold on, a graded verdict waits here, unsent,
+        # until the operator continues. Only this service proposes verdicts, so a held verdict
+        # lives in its memory, not in Raft: a Raft leader change while it waits changes nothing,
+        # and on continue it goes to whichever node leads then (the leader drops a verdict for
+        # a version that is no longer on trial, so a retry never records it twice).
+        self.hold_on = False
+        self.held: dict[str, Any] | None = None  # {version, verdict, passed, total, reason}
+        self.released: set[int] = set()  # versions whose held verdict the operator let go
+        self.asked_logged: set[tuple[int, str, str]] = set()  # (version, case, host) eval_asked
 
     # ------------------------------------------------------------- service --
     def handlers(self):
@@ -189,6 +208,15 @@ class ValidatorService:
                     return pb.Ack(ok=False, detail=str(exc))
             if request.judge_blocked:
                 self.block_judge(request.judge_blocked > 0)
+            if request.hold:
+                self.set_hold(request.hold > 0)
+            if request.release_verdict:
+                released = self.release_hold()
+                if released is None:
+                    return pb.Ack(ok=False, detail="không có phán quyết nào đang chờ")
+                return pb.Ack(ok=True, detail=f"v{released['version']}")
+            if request.hold:
+                return pb.Ack(ok=True)
             return await base_fault(request)
 
         return {
@@ -224,6 +252,30 @@ class ValidatorService:
         self.log.emit("judge_switched", judge=name)
         self.kick.set()
         return name
+
+    def set_hold(self, on: bool) -> None:
+        """Hold verdicts after the judge (``on``) or not. Switching it off releases a waiting
+        verdict at once (the release goes on as if hold had never been on)."""
+        if on != self.hold_on:
+            self.hold_on = on
+            self.log.emit("hold_set", on=on)
+        if not on and self.held is not None:
+            self._release("hold_off")
+
+    def release_hold(self) -> dict[str, Any] | None:
+        """The operator's "Tiếp": send the waiting verdict now. None if nothing waits."""
+        if self.held is None:
+            return None
+        return self._release("operator")
+
+    def _release(self, by: str) -> dict[str, Any]:
+        held, self.held = self.held, None
+        assert held is not None
+        if by != "gone":
+            self.released.add(int(held["version"]))
+        self.log.emit("verdict_released", version=held["version"], verdict=held["verdict"], by=by)
+        self.kick.set()
+        return held
 
     # -------------------------------------------------------------- shadow --
     async def rpc_submit_pair(self, request: pb.PairMsg) -> pb.Ack:
@@ -266,6 +318,8 @@ class ValidatorService:
             return
         view = parse_summary(reply.state_json)
         target = trial_target(view)
+        if self.held is not None and (target is None or target[0] != self.held["version"]):
+            self._release("gone")  # revoked or decided meanwhile: nothing left to send
         if target is None:
             return
         version, baseline, manifest, notes = target
@@ -285,6 +339,13 @@ class ValidatorService:
                 self.retry_at[version] = loop.time() + max(self._judge_limit() / 2, 0.5)
                 return
             self.grades[version] = result
+        if self.hold_on and version not in self.released:
+            if self.held is None:
+                self.held = {"version": version, "verdict": result.verdict, "passed": result.passed,
+                             "total": result.total, "reason": result.reason}
+                self.log.emit("verdict_held", version=version, verdict=result.verdict,
+                              passed=result.passed, total=result.total)
+            return  # proposed to Raft only on continue (or when hold is switched off)
         await self._submit(version, baseline, result, reply.applied_index)
 
     def _judge_limit(self) -> float:
@@ -325,7 +386,8 @@ class ValidatorService:
         if answers is None:
             return None
         self.stage[version] = "judging"
-        self.log.emit("judge_start", version=version, cases=len(eval_set.cases), judge=self.judge.name)
+        self.log.emit("judge_start", version=version, cases=len(eval_set.cases), judge=self.judge.name,
+                      judge_kind=self.judge.kind)
         try:
             result = await asyncio.wait_for(grade(eval_set, answers, self.judge, ctx),
                                             self._judge_limit())
@@ -337,10 +399,16 @@ class ValidatorService:
             self.log.emit("judge_unavailable", version=version, error=reason, judge=self.judge.name)
             return None
         self.stage[version] = "judged"
+        numbers = {c.id: n for n, c in enumerate(eval_set.cases, start=1)}
+        for case_result in result.results:
+            if case_result.stage == "judge":
+                self.log.emit("eval_judged", version=version, case=case_result.id,
+                              n=numbers.get(case_result.id, 0), ok=case_result.passed,
+                              reason=case_result.why, judge_kind=self.judge.kind)
         self.log.emit(
             "judge_verdict", version=version, verdict=result.verdict, reason=result.reason,
             judge=result.judge, score=round(result.score, 4), passed=result.passed,
-            total=result.total, decided_by=result.decided_by,
+            total=result.total, decided_by=result.decided_by, judge_kind=self.judge.kind,
         )
         return result
 
@@ -401,12 +469,10 @@ class ValidatorService:
         return self.packages[version]
 
     async def _chunk(self, digest: str, path: str) -> bytes:
-        reply = await self.origin.call_any(
-            "Origin/GetChunk", pb.GetChunkRequest(hash=digest, requester=self.id)
-        )
-        if sha256_hex(reply.data) != digest:
+        data = await self.origin.get_chunk(digest)  # home nodes first (origin_order)
+        if sha256_hex(data) != digest:
             raise ValueError(f"chunk {digest[:12]} of {path} failed its hash check")
-        return reply.data
+        return data
 
     async def _read(self, entry: dict[str, Any]) -> bytes:
         parts = [await self._chunk(digest, entry["path"]) for digest in entry["chunks"]]
@@ -444,6 +510,15 @@ class ValidatorService:
                     return
                 start = index % len(hosts)
                 for host in hosts[start:] + hosts[:start]:
+                    # One question on its way to the trial room (dashboard: "đang hỏi"). Logged
+                    # once per host: while the host still downloads the version, every round
+                    # asks again and gets WRONG_VERSION.
+                    if (version, case.id, host) not in self.asked_logged:
+                        self.asked_logged.add((version, case.id, host))
+                        self.log.emit("eval_asked", version=version, case=case.id, n=index + 1,
+                                      total=len(eval_set.cases), host=host, question=case.question,
+                                      expected=_expected(case, ctx))
+                    began = asyncio.get_running_loop().time()
                     try:
                         reply = await self.net.call(
                             self.id, host, "Peer/Serve",
@@ -455,6 +530,12 @@ class ValidatorService:
                         continue
                     if reply.version == version:
                         answers[case.id] = reply.answer
+                        problems = hard_check(case, reply.answer, ctx) if ctx is not None else []
+                        self.log.emit(
+                            "eval_answered", version=version, case=case.id, n=index + 1, host=host,
+                            answer=reply.answer[:600],
+                            ms=round((asyncio.get_running_loop().time() - began) * 1000),
+                            hard_ok=not problems, hard_reason=", ".join(WHY[p] for p in problems))
                         if ctx is not None and first_hard_failure(eval_set, {case.id: reply.answer},
                                                                   ctx) is not None:
                             stop.set()
@@ -572,6 +653,7 @@ class ValidatorService:
                 "checks": checks,
             }
         return {
+            "hold": {"on": self.hold_on, "waiting": dict(self.held) if self.held else None},
             "judge": self.judge.name,
             "judge_kind": self.judge.kind,
             "judges": list(JUDGES),

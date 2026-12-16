@@ -44,7 +44,10 @@ def test_sim_page_state_ws_scene_1_and_controls(monkeypatch):
         assert len(frame["origins"]) == 3 and len(frame["peers"]) == 12
         assert {p["group"] for p in frame["peers"]} == {"A", "B", "C"}
         assert set(frame["scenes"]) == {str(n) for n in range(1, 10)}
-        assert frame["upload"] == {"staged": [], "kind": None, "last": None}
+        assert frame["upload_staging"] == {"staged": [], "kind": None, "last": None}
+        assert frame["upload"] is None and frame["pace"] == {"limit_bps": None}
+        assert frame["hold"] == {"on": False, "waiting": None} and frame["validation"] is None
+        assert frame["release_chunks"] is None
         assert frame["bug_default"] in frame["bug_names"]
         assert frame["scale"]["machines"] == 12 and frame["validator"]["kinds"] == ["rules", "sim"]
         assert not any("term" in p for p in frame["peers"])  # rooms have Raft indexes, not terms
@@ -323,7 +326,7 @@ def test_sim_upload_stages_files_and_publishes_them_for_review(monkeypatch):
         assert published.status_code == 200, published.text
         assert published.json()["version"] == 1 and published.json()["kind"] == "files"
         frame = decided(client, 1)
-        assert frame["upload"]["staged"] == [] and frame["upload"]["last"]["version"] == 1
+        assert frame["upload_staging"]["staged"] == [] and frame["upload_staging"]["last"]["version"] == 1
         assert frame["validator"]["decided"]["1"]["kind"] == "files"
         assert frame["validator"]["decided"]["1"]["verdict"] == "pass"
 
