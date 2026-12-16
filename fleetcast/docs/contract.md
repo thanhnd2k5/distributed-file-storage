@@ -1169,6 +1169,10 @@ Cổng: mỗi máy được chờ `FLEETCAST_SERVE_TIMEOUT` giây (demo 45) thay
 một câu trả lời mất 2–30 s, cổng huỷ ở giây thứ 4 rồi hỏi máy kế, tức lại chính llama đó, nên một câu của khách
 thành tới 24 yêu cầu bị huỷ dở; với tải đó Raft lỡ nhịp tim (nhiệm kỳ 77 → 93 trong 12 phút) và khách gặp
 `TIMEOUT`. `compose.demo.yml` cũng cho ba nút kho gốc `cpu_shares` 4096 (mặc định 1024, llama 256).
+Máy nạp trợ lý (khi bỏ phiếu PREPARE và khi chuyển bản) chỉ đọc 8 dấu lớp, mỗi dấu 64 byte, của
+`model/weights.bin` (`PackageReader.read_at`) thay vì cả tệp 64 MB: 12 máy cùng nạp lúc chốt từng cần
+~1,5 GB một lúc trên máy ảo Docker 4 GB, máy ảo phải swap, nhịp tim trong phòng trễ, trưởng phòng đổi liên tục
+và rào sẵn sàng huỷ hết vòng này đến vòng khác (lần quay lui mất hơn 3 phút).
 
 **v2.10**, mọi máy chạy trợ lý (`apps`; không đổi dây gRPC, lệnh Raft, bất biến hay dạng spec):
 `demo_spec(apps="none"|"last"|"all")`, mặc định `"last"` như cũ (`app_last=False` vẫn là

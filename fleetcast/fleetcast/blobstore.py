@@ -55,6 +55,11 @@ class BlobStore(ABC):
         self._write(digest, data)
         return True
 
+    def read_at(self, digest: str, offset: int, length: int) -> bytes | None:
+        """``length`` bytes from ``offset`` of a stored chunk, or None if it is not here."""
+        data = self.get(digest)
+        return None if data is None else data[offset:offset + length]
+
     def corrupted(self) -> list[str]:
         """Names whose bytes no longer hash to the name (invariant I2 scan)."""
         bad = []
@@ -111,6 +116,16 @@ class DiskBlobStore(BlobStore):
             return None
         try:
             return self._path(digest).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def read_at(self, digest: str, offset: int, length: int) -> bytes | None:
+        if digest not in self._names:
+            return None
+        try:
+            with self._path(digest).open("rb") as handle:
+                handle.seek(offset)
+                return handle.read(length)
         except FileNotFoundError:
             return None
 

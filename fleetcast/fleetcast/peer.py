@@ -57,7 +57,7 @@ from fleetcast.net.base import (
     pb,
 )
 from fleetcast.origin_client import OriginClient, OriginUnavailable, origin_order
-from fleetcast.package import read_file
+from fleetcast.package import PackageReader
 from fleetcast.selection import SourceInfo, make_selector
 from fleetcast.state import Keys, effective_manifest, verified_deaths, verify_current
 from fleetcast.util import PROBE_PREFIX, sha256_hex_async, wait_event
@@ -537,7 +537,7 @@ class Peer:
 
     def _reader(self, version: int):
         manifest = self.manifests[version]
-        return lambda rel: read_file(manifest, rel, self.blobs)
+        return PackageReader(manifest, self.blobs)
 
     async def _load_app(self, version: int, role: str) -> bool:
         if self.app is None:

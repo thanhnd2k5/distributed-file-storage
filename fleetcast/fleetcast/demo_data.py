@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Any
 
 LAYERS = 8
@@ -361,12 +362,18 @@ def weights_for(version: int, weights_size: int, align: int = 64 * 1024) -> byte
 
 def weights_state(data: bytes) -> str:
     """``ok``, ``bad`` (a damaged layer) or ``unknown`` (not FleetCast demo weights)."""
-    if len(data) < LAYERS * STAMP or len(data) % LAYERS:
+    return weights_state_at(len(data), lambda offset, length: data[offset:offset + length])
+
+
+def weights_state_at(total: int, read_at: Callable[[int, int], bytes]) -> str:
+    """``weights_state`` of a ``total``-byte file, reading only the layer stamps through
+    ``read_at(offset, length)`` (8 x 64 bytes instead of the whole file)."""
+    if total < LAYERS * STAMP or total % LAYERS:
         return "unknown"
-    size = len(data) // LAYERS
+    size = total // LAYERS
     states = []
     for i in range(LAYERS):
-        stamp = data[i * size: i * size + STAMP].decode("ascii", errors="replace").split()
+        stamp = read_at(i * size, STAMP).decode("ascii", errors="replace").split()
         if len(stamp) != 4 or stamp[0] != "FCLAYER" or stamp[1] != str(i):
             return "unknown"
         states.append(stamp[3])

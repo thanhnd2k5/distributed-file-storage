@@ -40,11 +40,13 @@ from fleetcast.demo_data import (
     price_answer,
     price_question,
     weights_state,
+    weights_state_at,
 )
 from fleetcast.descriptor import DESCRIPTOR_FILE, label_kind
 from fleetcast.evalset import parse_prompt
 
 Reader = Callable[[str], bytes]
+WEIGHTS_FILE = "model/weights.bin"
 
 __all__ = ["App", "LlamaCppAssistant", "Loaded", "MockAssistant", "Reader", "parse_prompt"]
 
@@ -70,6 +72,22 @@ def _optional(read: Reader, rel: str) -> bytes | None:
         return read(rel)
     except FileNotFoundError:
         return None
+
+
+def _weights_state(read: Reader) -> str:
+    """The demo weights' state; a reader with ``size``/``read_at`` (``PackageReader``) is asked
+    for the 8 layer stamps only, any other reader for the whole file."""
+    size, read_at = getattr(read, "size", None), getattr(read, "read_at", None)
+    try:
+        if callable(size) and callable(read_at):
+            total = size(WEIGHTS_FILE)
+            if total is None:
+                return "unknown"
+            return weights_state_at(total, lambda offset, length: read_at(WEIGHTS_FILE, offset, length))
+        weights = read(WEIGHTS_FILE)
+    except FileNotFoundError:
+        return "unknown"
+    return weights_state(weights)
 
 
 class App(ABC):
@@ -98,8 +116,7 @@ class App(ABC):
         prompt = parse_prompt(read("model/prompt.txt").decode("utf-8"))
         prices_raw = _optional(read, "data/prices.json")
         prices = {str(k): int(v) for k, v in json.loads(prices_raw).items()} if prices_raw else {}
-        weights = await asyncio.to_thread(_optional, read, "model/weights.bin")
-        state = weights_state(weights) if weights is not None else "unknown"
+        state = await asyncio.to_thread(_weights_state, read)
         self.versions[version] = Loaded(prompt, prices, state)
 
     async def unload(self, version: int) -> None:

@@ -147,6 +147,63 @@ def delta_bytes(old: dict[str, Any] | None, new: dict[str, Any]) -> int:
     return sum(new["sizes"][digest] for digest in new["chunks"] if digest not in have)
 
 
+def _entry(manifest: dict[str, Any], rel: str) -> dict[str, Any]:
+    for entry in manifest["files"]:
+        if entry["path"] == rel:
+            return entry
+    raise FileNotFoundError(rel)
+
+
+def read_range(manifest: dict[str, Any], rel: str, offset: int, length: int,
+               store: BlobStore) -> bytes:
+    """Bytes ``[offset, offset + length)`` of one package file, reading only those bytes.
+
+    Each file is cut from its own offset 0 into ``chunk_size`` pieces (``_file_entries``), so
+    byte ``pos`` lies in chunk ``pos // chunk_size`` of the file's list.
+    """
+    entry = _entry(manifest, rel)
+    size = manifest["chunk_size"]
+    end = min(offset + length, entry["size"])
+    out = bytearray()
+    pos = max(offset, 0)
+    while pos < end:
+        index, inner = divmod(pos, size)
+        piece = store.read_at(entry["chunks"][index], inner, min(size - inner, end - pos))
+        if piece is None:
+            raise FileNotFoundError(f"chunk {entry['chunks'][index][:12]} of {rel} missing")
+        if not piece:
+            break
+        out += piece
+        pos += len(piece)
+    return bytes(out)
+
+
+class PackageReader:
+    """One version's files from the chunk store: whole (``reader(rel)``) or a byte range.
+
+    The assistant reads the demo weights only to look at each layer's 64-byte stamp. Reading
+    the whole 64 MB file for that, on 12 machines at the same commit, took ~1.5 GB at once on a
+    4 GB Docker VM: it swapped, heartbeats stalled, room leaders flapped and the readiness
+    barrier aborted round after round.
+    """
+
+    def __init__(self, manifest: dict[str, Any], store: BlobStore):
+        self.manifest = manifest
+        self.store = store
+
+    def __call__(self, rel: str) -> bytes:
+        return read_file(self.manifest, rel, self.store)
+
+    def size(self, rel: str) -> int | None:
+        try:
+            return int(_entry(self.manifest, rel)["size"])
+        except FileNotFoundError:
+            return None
+
+    def read_at(self, rel: str, offset: int, length: int) -> bytes:
+        return read_range(self.manifest, rel, offset, length, self.store)
+
+
 def read_file(manifest: dict[str, Any], rel: str, store: BlobStore) -> bytes:
     for entry in manifest["files"]:
         if entry["path"] == rel:
