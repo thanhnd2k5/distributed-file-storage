@@ -3,6 +3,7 @@
     python -m fleetcast experiment all --out runs/
     python -m fleetcast experiment E2 --out runs/ --quick
     python -m fleetcast experiment all --out runs-relay/ --relay   # every FleetCast run in relay mode
+    python -m fleetcast experiment E4 --out runs-apps/ --apps all  # every machine runs the assistant
 
 Every run uses the same code as the containers, on SimNetwork, with each
 node's upload limited in code (rate.py). Sizes and rates are scaled down from
@@ -40,6 +41,9 @@ CHUNK = 64 * 1024
 BIG_SWARM = {"heartbeat": 0.25, "have_flush": 0.05, "sync_interval": 0.5, "report_interval": 0.5}
 # `experiment --relay`: every FleetCast cluster below runs in relay mode (ClusterSpec.relay).
 RELAY = False
+# `experiment --apps all|last|none`: which machines run the assistant in the fleets with the
+# assistant (fault_spec: E4-E6). The light fleets (light_spec) never run it.
+APPS = "last"
 
 
 def swarm_timing() -> dict[str, float]:
@@ -489,7 +493,7 @@ async def e3(out: Path, quick: bool) -> dict[str, Any]:
 # ----------------------------------------------------------------------- E4 --
 def fault_spec(relay: bool | None = None):
     return demo_spec(timing="fast", chunk_size=CHUNK, peer_rate=4 * MIB, origin_rate=4 * MIB,
-                     relay=RELAY if relay is None else relay)
+                     relay=RELAY if relay is None else relay, apps=APPS)
 
 
 async def e4(out: Path, quick: bool) -> dict[str, Any]:
@@ -914,9 +918,11 @@ TITLES = {
 }
 
 
-def main(which: str = "all", out: str = "runs", quick: bool = False, relay: bool = False) -> int:
-    global RELAY
+def main(which: str = "all", out: str = "runs", quick: bool = False, relay: bool = False,
+         apps: str = "last") -> int:
+    global RELAY, APPS
     RELAY = relay
+    APPS = apps
     names = list(EXPERIMENTS) if which.lower() == "all" else [w.strip().upper() for w in which.split(",")]
     directory = Path(out)
     directory.mkdir(parents=True, exist_ok=True)
@@ -944,6 +950,9 @@ def main(which: str = "all", out: str = "runs", quick: bool = False, relay: bool
     lines = ["# Kết quả thí nghiệm FleetCast", ""]
     if relay:
         lines += ["Chạy với `--relay`: mọi cụm FleetCast ở đây bật chế độ relay giữa các phòng.", ""]
+    if apps != "last":
+        lines += [f"Chạy với `--apps {apps}`: ở E4–E6, "
+                  + ("mọi máy chạy trợ lý." if apps == "all" else "không máy nào chạy trợ lý."), ""]
     for name in EXPERIMENTS:
         if name not in results:
             continue

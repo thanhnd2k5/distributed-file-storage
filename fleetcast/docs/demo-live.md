@@ -63,6 +63,28 @@ Lệnh này tạo khóa lần đầu, dựng image, bật 22 container (3 kho g�
 dashboard, llama, bộ giám sát `monitor`, bot `telebot`) và chờ có leader Raft. Lần đầu mất vài
 phút. File `deploy/keys/telegram_token`, `telegram_chats` rỗng được tạo nếu chưa có (bot ngồi yên).
 
+**Máy chạy trợ lý.** `up` mặc định cho **cả 12 máy chạy trợ lý** (`--apps all`), như ngoài đời: mọi
+máy nhận mô hình đều phục vụ khách. Lệnh sửa cờ `app` trong `deploy/cluster.json` (giữ nguyên khóa,
+`relay` và mọi trường khác) và, nếu cờ đổi, dựng lại mọi container (`--force-recreate`, volume giữ
+nguyên) để chúng đọc spec mới. Quay lại cách cũ (chỉ A4, B4, C4):
+
+```bash
+python scripts/demo_live.py up --apps last
+```
+
+- **Một tiến trình llama dùng chung.** Cả 12 máy có `LLAMA_URL=http://llama:8080` và chờ llama khỏe
+  (`deploy/compose.demo.yml`), nhưng vẫn chỉ **một** container llama: không thêm container, không
+  thêm RAM. Mỗi máy hỏi chung server đó, thay cho mô hình riêng trên từng máy; màn Hệ thống ghi
+  "12 máy dùng chung 1 tiến trình llama (giả lập)", trang Thành phần → Mô hình ghi thêm số luồng.
+- **Số luồng song song (slot) của llama:** `--parallel` = `LLAMA_PARALLEL`. `up` đặt **2** khi Docker
+  có 2 CPU (cùng `LLAMA_THREADS=2`, `LLAMA_CPUS=1.5`), 3 khi nhiều CPU hơn; không tăng theo số máy
+  chạy trợ lý. 12 máy vẫn chỉ được trả lời 2 câu một lúc, câu thứ ba chờ.
+- **Trưởng phòng.** Khi mọi máy chạy trợ lý, Raft chọn trưởng phòng là máy hạng cao nhất còn sống
+  (A4, B4, C4 khi cả phòng sống; với `--apps last` là A3, B3, C3). Trưởng phòng cũng trả lời khách.
+- **Cổng** chia câu hỏi cho mọi máy có trợ lý, đúng bản, không bị cách ly và còn sống; **validator**
+  hỏi lần lượt các máy có trợ lý của phòng thử (A1–A4); **bộ giám sát** gửi một câu thăm dò cho mỗi
+  máy có trợ lý mỗi vòng (12 câu một vòng, ghim theo phòng). Tất cả đọc từ spec, không ghi cứng A4.
+
 Sau đó, đưa đội máy về bản gốc của kịch bản chính (mục 2): `python scripts/demo_live.py reset
 --pro 200000`. Lệnh này phát bản đầu tiên nếu chưa có bản nào.
 
@@ -116,7 +138,8 @@ python scripts/make_demo_package.py --pro 300000 --weights-mb 64 -o v2.zip
 
 - **Bấm:** tab Khách hàng, hỏi "Gói Pro giá bao nhiêu một tháng?".
 - **Thấy:** "Gói Pro giá 200.000 đồng mỗi tháng", kèm số bản đang chạy. Màn Hệ thống: khách →
-  cổng → A4/B4/C4 → trả lời.
+  cổng → máy đã trả lời (một trong 12 máy với `--apps all`; A4, B4 hoặc C4 với `--apps last`) →
+  trả lời. Mũi tên chỉ đúng máy trong `served_by` của câu trả lời.
 - **Vì sao:** cổng chỉ chọn máy đã chạy đúng bản Raft đã chốt; cookie phiên giữ khách không bao
   giờ lùi bản (I1).
 - **Nếu hỏng:** trợ lý quá chậm → lỗi `APP_TIMEOUT` ("máy chạy trợ lý trả lời quá chậm"): llama
@@ -140,7 +163,8 @@ python scripts/make_demo_package.py --pro 300000 --weights-mb 64 -o v2.zip
 
 ### Cảnh 3. Phòng thử A: từng câu hỏi, từng câu trả lời, từng lời chấm
 
-- **Thấy:** validator hỏi A4 10 câu cố định của gói (2 câu một lúc). Mỗi câu hiện ba bước: **đang
+- **Thấy:** validator hỏi các máy chạy trợ lý của phòng A (A1–A4 với `--apps all`, A4 với `--apps
+  last`; mỗi câu ghi máy đã trả lời) 10 câu cố định của gói (2 câu một lúc). Mỗi câu hiện ba bước: **đang
   hỏi** (câu hỏi + đáp án mẫu, giá điền từ `prices.json` của gói: 300.000) → **đã trả lời**
   (câu trả lời thật của mô hình + kiểm cứng: đúng giá, không lộ lời nhắc, đúng tiếng Việt) →
   **đã chấm** (dấu ĐẠT/TRƯỢT và lý do của Claude Haiku). Claude chấm cả bộ trong một lượt gọi
@@ -178,14 +202,15 @@ python scripts/make_demo_package.py --pro 300000 --weights-mb 64 -o v2.zip
   chết: Raft bỏ nó khỏi danh sách máy sống; nếu rào đang mở thì lượt đó bị huỷ rồi mở lại với các
   máy còn sống (cần ít nhất 2/3 số máy và mỗi phòng một máy), nên bản vẫn chốt; máy bật lại thì
   tự bắt kịp. Cuối cảnh: **Khôi phục tất cả**, `docker compose -f deploy/compose.yml start b2`.
-- **Phát hành bản mới → Bản lỗi:** A4 trả lời ra chữ rác, kiểm cứng đánh TRƯỢT ngay (không tốn lần
+- **Phát hành bản mới → Bản lỗi:** máy phòng thử trả lời ra chữ rác, kiểm cứng đánh TRƯỢT ngay (không tốn lần
   gọi Claude), Raft ghi cờ thu hồi, khách vẫn nhận 300.000.
 
 ## 2b. Sau khi phát hành: giám sát, báo sai, Telegram, quay lui
 
 Bộ đề duyệt nằm **trong gói** (6–10 câu, `eval/cases.json`), nên một bản có thể đạt bộ đề mà vẫn
-sai ở câu bộ đề không hỏi. Dịch vụ `monitor` hỏi thăm dò mỗi máy chạy trợ lý (A4, B4, C4) qua cổng,
-mỗi 8 s một câu (demo; mặc định 60 s), từ một **ngân hàng hơn 100 câu có đáp án** sinh từ bảng giá
+sai ở câu bộ đề không hỏi. Dịch vụ `monitor` hỏi thăm dò mỗi máy chạy trợ lý theo spec (12 máy với
+`--apps all`, A4, B4, C4 với `--apps last`) qua cổng, ghim theo phòng của máy, mỗi 8 s một vòng
+(demo; mặc định 60 s), từ một **ngân hàng hơn 100 câu có đáp án** sinh từ bảng giá
 của chính bản đó (giá, tốc độ, tổng đài, so sánh hai gói, đổi gói). Ngân hàng này không nằm trong
 gói. Câu thăm dò được đánh dấu (`probe-…`), không tính là khách. Câu hỏi của khách thật **không bao
 giờ** được gửi cho giám khảo. Có 3 câu sai trong 10 câu gần nhất của bản hiện hành thì có cảnh báo:
@@ -221,7 +246,7 @@ lỗi bản này**, hoặc `docker compose -f deploy/compose.yml exec dashboard 
 ### Cảnh 9. Một máy hỏng lời nhắc → gợi ý cách ly
 
 1. **Sự cố → Hỏng lời nhắc một máy**, chọn B4, **Làm hỏng**. Lời nhắc của bản đang chạy trên riêng
-   B4 bị hỏng (mọi số tiền lệch); A4, C4 vẫn lành.
+   B4 bị hỏng (mọi số tiền lệch); các máy chạy trợ lý khác vẫn lành.
 2. Thẻ giám sát: chỉ B4 sai. Cảnh báo gợi ý **Cách ly máy B4**, không phải quay lui cả đội.
 3. Bấm **Cách ly máy B4** (Telegram hoặc màn hình): Raft ghi lệnh cách ly, cổng không gửi khách tới
    B4 nữa. B4 tự hết cách ly khi chạy một bản chốt sau đó (nạp lại lời nhắc từ khối). Cuối cảnh:
@@ -253,11 +278,29 @@ Màn hình chạy được hoàn toàn trên simulator, cùng giao diện, cùng
 
 ```bash
 python -m fleetcast dashboard --mode sim --port 8080
+python -m fleetcast dashboard --mode sim --port 8080 --apps all   # mọi máy chạy trợ lý
 ```
 
-Simulator dùng trợ lý giả (trả lời tất định), không cần mô hình hay Docker.
+Simulator dùng trợ lý giả (trả lời tất định), không cần mô hình hay Docker. Với `--apps all`, cảnh 5
+(máy C1 kẹt) có thêm hai điểm "chỉ vào": từ lúc chốt tới lúc gỡ cách ly, không câu trả lời nào tới
+khách từ C1 (các máy khác trả lời thay); gỡ kẹt thì C1 lên bản mới, được gỡ cách ly rồi mới nhận
+khách lại.
 
 ## 5. Số đo
+
+### 12 máy chạy trợ lý (`--apps all`)
+
+Đo 16/12/2026 trên Docker Desktop **2 CPU, 3,8 GB**, 22 container, llama `--parallel 2`, giới
+hạn 1,5 CPU. `docker stats --no-stream` lúc đang có câu hỏi của khách:
+
+- llama: **140% CPU** (gần trần 1,5 CPU), **1,0 GiB** RAM (giới hạn 2 GiB).
+- 12 máy: mỗi máy 1,5–2% CPU, 35–125 MiB; tổng khoảng 580 MiB.
+- Cả cụm (22 container): khoảng **1,8 GiB** RAM.
+
+RAM không tăng so với `--apps last` vì 12 máy dùng chung một tiến trình llama. Giới hạn là CPU:
+gửi 36 câu, 6 câu cùng lúc, thì 26 câu được trả lời, do **11/12 máy** (A1 3, A2 1, A3 4, A4 3, B1 1,
+B3 4, B4 4, C1 1, C2 1, C3 1, C4 3; B2 0 trong lượt này), mọi câu đúng bản hiện hành; **10 câu
+hết thời gian ở cổng** vì chỉ có 2 slot llama. Khi demo, hỏi từng câu một là đủ nhanh.
 
 ### Đủ 20 container trên Docker (16/12/2026)
 
@@ -306,7 +349,8 @@ Các cảnh dưới đây dùng nút **Phát hành bản mới** (biến thể g
 
 - **Bấm:** ở tab Khách hàng, hỏi "Gói Pro giá bao nhiêu một tháng?".
 - **Thấy:** trợ lý trả lời trong vài giây, kèm bản đang chạy. Màn Hệ thống hiện mũi tên: khách →
-  cổng → một máy có trợ lý (A4, B4 hoặc C4) → trả lời.
+  cổng → máy đã trả lời (bất kỳ máy nào có trợ lý: 12 máy với `--apps all`, A4/B4/C4 với
+  `--apps last`) → trả lời.
 - **Vì sao:** cổng chỉ chọn máy đã chạy đúng bản hiện hành mà Raft đã chốt. Khách không bao giờ
   nhận bản cũ hơn bản họ đã thấy (cookie phiên, bất biến I1).
 - **Nếu hỏng:** trợ lý không trả lời → xem llama đã khỏe chưa:
@@ -316,7 +360,7 @@ Các cảnh dưới đây dùng nút **Phát hành bản mới** (biến thể g
 
 - **Bấm:** ở tab Khách hàng, bật **tự hỏi** (Tuỳ chọn trình diễn). Ở tab Quản trị, bấm **Phát
   hành bản mới** → **Bản tốt, trả lời đầy đủ hơn**.
-- **Thấy:** bản mới vào phòng thử A. Validator hỏi A4 sáu câu cố định. Giám khảo chấm: ĐẠT.
+- **Thấy:** bản mới vào phòng thử A. Validator hỏi các máy có trợ lý của phòng A sáu câu cố định. Giám khảo chấm: ĐẠT.
   Leader hỏi 12 máy "sẵn sàng chưa?" rồi chốt bằng **một** mục Raft. Cả hai cổng chuyển sang bản
   mới. Khách vẫn được trả lời suốt lúc đó.
 - **Vì sao:** bản mới chỉ tới khách sau khi đã qua phòng thử và rào sẵn sàng (2PC ghi qua Raft).
@@ -337,7 +381,7 @@ Các cảnh dưới đây dùng nút **Phát hành bản mới** (biến thể g
 ### A.4. Bản lỗi bị chặn ở phòng thử
 
 - **Bấm:** **Phát hành bản mới** → **Bản lỗi**.
-- **Thấy:** A4 nạp bản lỗi và trả lời ra chữ rác. Kiểm cứng đánh TRƯỢT ngay ở câu đầu (không cần
+- **Thấy:** máy phòng thử nạp bản lỗi và trả lời ra chữ rác. Kiểm cứng đánh TRƯỢT ngay ở câu đầu (không cần
   gọi giám khảo, khoảng 10 giây). Raft ghi cờ thu hồi. 12 máy gỡ bản đó. Ở tab Khách hàng, mọi câu
   trả lời vẫn đúng và vẫn là bản cũ.
 - **Vì sao:** bản chưa được duyệt thì không máy nào kích hoạt (I5). Cờ thu hồi được tôn trọng ở

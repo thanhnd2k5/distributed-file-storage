@@ -1,9 +1,10 @@
 """The live demo's chatbot: customer support of a fictional internet provider.
 
 "Mây Ngàn" is a made-up company (not a real brand). Its support chatbot runs on the
-fleet's app hosts (A4, B4, C4): a real model (llama.cpp, Qwen2.5-1.5B-Instruct in the
-demo) loaded from the host, plus the *configuration* FleetCast distributes with each
-release. A release is an ordinary ``model`` package (no ``fleetcast.json``):
+fleet's app hosts (``app=True`` in the spec: every machine of the live demo, or only A4,
+B4, C4 with ``--apps last``): a real model (llama.cpp, Qwen2.5-1.5B-Instruct in the demo,
+one server shared by every app host) loaded from the host, plus the *configuration*
+FleetCast distributes with each release. A release is an ordinary ``model`` package (no ``fleetcast.json``):
 
 * ``model/prompt.txt`` – ``LANG``, ``CANARY``, ``COMPANY``, ``HOTLINE``, ``STYLE`` and
   the ``SYSTEM`` prompt (one line, in Vietnamese);

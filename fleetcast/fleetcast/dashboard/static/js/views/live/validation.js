@@ -6,7 +6,8 @@
  *       frame.validation = { version, judge, total, items: [{ n, question, answer, expected, host?,
  *         hard: { ok, reason }, judge: { ok, reason } | null, state: asking | answered | judged }],
  *         verdict: null | { verdict, passed, total, reason } }
- *       One exchange per question: the validator asks, the trial machine (A4) answers, then the
+ *       One exchange per question: the validator asks, a machine of the trial room that runs the assistant
+ *       answers (its host; the spec's app hosts of that room, A4 by default), then the
  *       expected value, the hard check and the judge's mark with its reason. The judge marks every
  *       answer in one request, so marks that arrive together are revealed one by one (REVEAL_MS apart);
  *       the final verdict line comes after the last mark.
@@ -138,11 +139,12 @@ injectCSS("live-validation", `
 const JUDGE_NAME = { claude: "Claude", rules: "Luật chấm", sim: "Giám khảo giả lập" };
 const REVEAL_MS = 900;
 
-/** The machine that answers in the trial room: the app host of the trial group. */
+/** The machines that answer in the trial room: the app hosts of the trial group ("A4"; "A1, A2, A3, A4"
+ *  when every machine runs the assistant). Each answer names its own host. */
 function answererOf(f) {
   const room = (f && f.trial_group) || "A";
-  const p = ((f && f.peers) || []).find((x) => x.group === room && x.app);
-  return p ? p.id : `máy phòng ${room}`;
+  const ids = ((f && f.peers) || []).filter((x) => x.group === room && x.app).map((x) => x.id);
+  return ids.length ? ids.join(", ") : `máy phòng ${room}`;
 }
 
 export function createValidation(opts = {}) {

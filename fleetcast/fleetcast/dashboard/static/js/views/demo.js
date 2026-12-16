@@ -224,6 +224,11 @@ function factsFor(n, r) {
       { v: fmt.num(r.aborts), l: "lần hủy rào" },
       { v: ridx(r.quarantined_at), l: "cách ly máy kẹt" },
       { v: ridx(r.commit_index), l: `chốt ${fmt.ver(r.current)} ở Raft` },
+      // every machine runs the assistant: the stuck one answers nobody while quarantined
+      ...(isNum(r.stuck_replies_while_quarantined) ? [
+        { v: fmt.num(r.stuck_replies_while_quarantined), l: `câu ${txt(r.stuck)} trả lời khách khi bị cách ly`, tip: "Từ lúc chốt tới lúc gỡ cách ly (phải là 0)" },
+        { v: fmt.num(r.stuck_replies_after_lift), l: `câu ${txt(r.stuck)} trả lời sau khi gỡ cách ly` },
+      ] : []),
     ];
     case 7: return [
       { v: `${txt(r.first_ready)}/${txt(r.needed)}`, l: "đủ W=2 sau lần 1" },

@@ -1629,8 +1629,9 @@ class SimBackend(Backend):
     mode = "sim"
 
     def __init__(self, weights: int = 4 * MIB, peer_rate: float = 2 * MIB,
-                 origin_rate: float = 1.5 * MIB):
+                 origin_rate: float = 1.5 * MIB, apps: str = "last"):
         super().__init__()
+        self.apps = apps  # demo_spec(apps=...): "all" = every machine runs the assistant
         self.weights = weights
         self.peer_rate = peer_rate
         self.origin_rate = origin_rate
@@ -1641,7 +1642,7 @@ class SimBackend(Backend):
 
     def default_spec(self) -> ClusterSpec:
         return demo_spec(timing="fast", chunk_size=64 * 1024, peer_rate=self.peer_rate,
-                         origin_rate=self.origin_rate)
+                         origin_rate=self.origin_rate, apps=self.apps)
 
     def make_cluster(self, spec: ClusterSpec | None = None, bugs: Bugs = Bugs(),
                      judge: Any = None, hold_stop: bool = False, **kwargs: Any) -> DashCluster:
@@ -2732,8 +2733,10 @@ class LiveBackend(Backend):
             props = await asyncio.to_thread(get, "/props")
         except Exception:  # noqa: BLE001 - older servers have no /props
             props = None
+        slots = (props or {}).get("total_slots")  # llama.cpp --parallel: answers at once
         self.llm_info = {"url": url, "reachable": True, "rtt": rtt, "error": "",
-                         "model": model_from_llama(models, props, gguf), "at": time.time()}
+                         "model": model_from_llama(models, props, gguf), "at": time.time(),
+                         "slots": slots if isinstance(slots, int) else None}
 
     async def components_raw(self) -> dict[str, Any]:
         """Live: the poller's replies plus three on-demand probes (gateways, origin inventory, model)."""
@@ -2836,7 +2839,8 @@ def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=lambda o: sorted(o) if isinstance(o, set) else str(o))
 
 
-def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "logs") -> FastAPI:
+def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "logs",
+               apps: str = "last") -> FastAPI:
     if mode not in ("sim", "live"):
         raise ValueError("mode must be 'sim' or 'live'")
     if mode == "live" and not spec_path:
@@ -2844,7 +2848,7 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        backend: Backend = SimBackend() if mode == "sim" else LiveBackend(spec_path, logs)
+        backend: Backend = SimBackend(apps=apps) if mode == "sim" else LiveBackend(spec_path, logs)
         await backend.start()
         app.state.backend = backend
         try:
@@ -3037,10 +3041,10 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
 
 
 def serve(mode: str = "sim", host: str = "127.0.0.1", port: int = 8080,
-          spec_path: str | None = None, logs: str = "logs") -> None:
+          spec_path: str | None = None, logs: str = "logs", apps: str = "last") -> None:
     import uvicorn
 
     if mode == "live" and not spec_path:
         raise SystemExit("dashboard --mode live needs --spec cluster.json")
     print(f"FleetCast dashboard ({mode}) on http://{host}:{port}", flush=True)
-    uvicorn.run(create_app(mode, spec_path, logs), host=host, port=port, log_level="warning")
+    uvicorn.run(create_app(mode, spec_path, logs, apps), host=host, port=port, log_level="warning")

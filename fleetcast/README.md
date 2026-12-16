@@ -36,7 +36,9 @@ Tài liệu:
   vòng đời phiên bản, phiếu duyệt, bản hiện hành, cờ thu hồi, danh sách máy sống, trưởng nhóm,
   máy bị cách ly. Máy, cổng và phiên người dùng chỉ đi tới trên trục này.
 - **Phòng máy và trưởng nhóm.** Raft chỉ định trưởng nhóm từ nhịp `Beat` của các máy ("bầu nhờ
-  dịch vụ điều phối", DS4 §5.4.3); không có bầu bully. Trưởng nhóm ưu tiên máy không chạy trợ lý.
+  dịch vụ điều phối", DS4 §5.4.3); không có bầu bully. Trưởng nhóm ưu tiên máy không chạy trợ lý
+  (mặc định A3, B3, C3; máy chạy trợ lý là A4, B4, C4). Khi mọi máy chạy trợ lý (`spec --apps all`,
+  mặc định của demo live), trưởng nhóm là máy hạng cao nhất còn sống và cũng phục vụ khách.
   - Chỉ trưởng nhóm lấy khối từ kho gốc, rồi đẩy mỗi khối cho đúng một máy khác theo vòng.
   - Trong phòng, các máy chia nhau khối: khối hiếm trước, hạn chờ mỗi khối, nguồn do bandit chọn.
 - **Số liệu đúng:**
@@ -145,6 +147,7 @@ python -m fleetcast experiment all --out runs/ --quick       # E1–E9: runs/*.c
 python -m fleetcast experiment E8 --out runs/                # một thí nghiệm, cỡ đầy đủ
 python -m fleetcast judge-accuracy --out runs/judge          # E9: bộ luật offline trên 20 bản có nhãn
 python -m fleetcast dashboard --mode sim                     # http://127.0.0.1:8080
+python -m fleetcast dashboard --mode sim --apps all          # như trên, mọi máy chạy trợ lý
 ```
 
 - Simulator chạy đúng các lớp node của bản gRPC, trên mạng giả lập trong một tiến trình.
@@ -297,9 +300,14 @@ container). Có thêm hai profile tuỳ chọn:
 
    ```bash
    python scripts/demo_live.py up      # keygen lần đầu + compose.yml + compose.demo.yml + profile llm
+   python scripts/demo_live.py up --apps last   # như trên, nhưng chỉ A4, B4, C4 chạy trợ lý (cách cũ)
    ```
 
-   - `deploy/compose.demo.yml` bật mô hình thật cho A4/B4/C4 (`LLAMA_URL=http://llama:8080`, chờ
+   - `up` mặc định cho **cả 12 máy chạy trợ lý** (`--apps all`): sửa cờ `app` trong
+     `deploy/cluster.json`, giữ nguyên khóa và `relay`, rồi dựng lại container để chúng đọc spec mới.
+     Cả 12 máy vẫn hỏi **một** tiến trình llama dùng chung (không thêm container, không thêm RAM;
+     `--parallel 2` trên Docker 2 CPU); dashboard ghi "12 máy dùng chung 1 tiến trình llama (giả lập)".
+   - `deploy/compose.demo.yml` đặt `LLAMA_URL=http://llama:8080` cho cả 12 máy (chờ
      llama khỏe), bộ câu hỏi ngắn (6 câu, dừng ở lỗi kiểm cứng đầu tiên), giám khảo `rules` lúc
      khởi động, cổng chỉ nhân đôi 20% câu hỏi sang phòng thử.
    - Dashboard live làm được mọi lệnh người vận hành (tải lên, phát bản demo, duyệt, thu hồi, quay
@@ -315,7 +323,7 @@ máy (`run --id all`) với llama.cpp thật và dashboard live; `docker compose
 | Lệnh | Việc |
 | --- | --- |
 | `keygen --key-dir D [--spec S]` | Tạo ba khóa Ed25519 (`origin.key`, `operator.key`, `validator.key` trong D) và ghi khóa công khai vào spec |
-| `spec --style docker\|local [--timing fast] [--chunk-mib N] [--peer-rate B] [--relay] --out S` | Viết cluster spec: 3 kho gốc, phòng A/B/C × 4 máy, 2 cổng, validator. `--relay` bật chế độ chuyền khối giữa các phòng (kho gửi khoảng 1 bản cho cả đội; [`docs/contract.md` mục 7](docs/contract.md)) |
+| `spec --style docker\|local [--timing fast] [--chunk-mib N] [--peer-rate B] [--relay] [--apps none\|last\|all] --out S` | Viết cluster spec: 3 kho gốc, phòng A/B/C × 4 máy, 2 cổng, validator. `--relay` bật chế độ chuyền khối giữa các phòng (kho gửi khoảng 1 bản cho cả đội; [`docs/contract.md` mục 7](docs/contract.md)). `--apps`: máy chạy trợ lý, `last` (mặc định: máy cuối mỗi phòng), `all` (mọi máy; trưởng nhóm là máy hạng cao nhất còn sống) hoặc `none` |
 | `run --spec S --id ID\|a,b\|all [--data D] [--logs L] [--bind H] [--key-file F] [--validator-key-file F]` | Chạy một hay nhiều node trên gRPC thật |
 | `demo-package --version N --out DIR [--weights-mb M] [--spec FILE]` | Viết gói demo vN; lớp trọng số căn theo `chunk_size` của spec (mặc định 8 MiB) |
 | `publish --spec S --dir DIR --version N [--label L] [--notes T] [--approve] [--operator-key F]` | Upload nối tiếp, đăng ký phiên bản có chữ ký người vận hành; `--approve` là duyệt tay có chữ ký |
@@ -326,8 +334,8 @@ máy (`run --id all`) với llama.cpp thật và dashboard live; `docker compose
 | `fault --spec S --target ID [--delay s] [--rate B] [--corrupt] [--judge-blocked 1\|-1] [--judge rules\|claude] [--block a,b] [--unblock]` | Gây lỗi trong tiến trình qua `Control/SetFault`. Mỗi lệnh đặt lại `delay` |
 | `check LOGDIR [--json] [--trial-group A] [--settle T]` | Bộ kiểm tra I1–I8; `--settle` là cửa sổ T giây của I4; mã thoát 1 nếu có vi phạm |
 | `judge-accuracy [--out DIR]` | E9: chấm 20 bản có nhãn bằng bộ luật offline |
-| `experiment [all\|E1,…] [--out runs] [--quick] [--relay]` | Thí nghiệm E1–E9 trên simulator. `--relay`: mọi cụm FleetCast trong các thí nghiệm bật relay (không có `--relay`, E1, E2, E4 vẫn chạy thêm đường relay để so) |
-| `dashboard [--mode sim\|live] [--host] [--port] [--spec S] [--logs L]` | Màn hình điều khiển |
+| `experiment [all\|E1,…] [--out runs] [--quick] [--relay] [--apps none\|last\|all]` | Thí nghiệm E1–E9 trên simulator. `--relay`: mọi cụm FleetCast trong các thí nghiệm bật relay (không có `--relay`, E1, E2, E4 vẫn chạy thêm đường relay để so). `--apps`: máy chạy trợ lý ở E4–E6 (mặc định `last`) |
+| `dashboard [--mode sim\|live] [--host] [--port] [--spec S] [--logs L] [--apps none\|last\|all]` | Màn hình điều khiển. `--apps` chỉ cho sim (live đọc cờ `app` trong spec). Với `--apps all`, cảnh 5 "chỉ vào" máy kẹt C1: không câu trả lời nào tới khách từ C1 khi nó bị cách ly sau lúc chốt; gỡ kẹt thì C1 lên bản mới, được gỡ cách ly rồi mới nhận khách lại |
 
 Thí nghiệm:
 

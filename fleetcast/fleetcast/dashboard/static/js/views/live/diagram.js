@@ -1683,5 +1683,22 @@ export function legend(currentVersion, versionColor, opts = {}) {
     item(el("i", { class: "dg-lg-line is-ctl", style: { "--c": "var(--dg-ctl)" } }), "Raft, điều khiển"),
     item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-rev)" } }), "Thu hồi"),
     opts.relay ? item(el("i", { class: "dg-lg-line is-relay", style: { "--c": "var(--cat-network)" } }), "Relay liên phòng: bật") : null,
+    opts.apps ? sep() : null,
+    opts.apps ? item(nodeIcon("app", 14), opts.apps) : null,
   ].filter(Boolean);
+}
+
+/**
+ * The legend's line about the machines that run the assistant, from the spec (frame.peers[].app), never
+ * typed in: live "12 máy dùng chung 1 tiến trình llama (giả lập)" (every app host asks the one llama.cpp
+ * server, standing in for a model on each machine); sim "Mọi máy chạy trợ lý" when every machine does, else
+ * the hosts ("Máy chạy trợ lý: A4, B4, C4").
+ */
+export function appsLine(f) {
+  const peers = (f && f.peers) || [];
+  const hosts = peers.filter((p) => p.app).map((p) => p.id);
+  if (!hosts.length) return "";
+  if (f.mode === "live") return `${hosts.length} máy dùng chung 1 tiến trình llama (giả lập)`;
+  if (hosts.length === peers.length) return `Mọi máy chạy trợ lý (${hosts.length})`;
+  return `Máy chạy trợ lý: ${hosts.join(", ")}`;
 }

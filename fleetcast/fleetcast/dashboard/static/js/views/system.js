@@ -31,7 +31,7 @@
  */
 import { el, icon, setText, injectCSS, versionColor, VERSION_OTHER, prefersReducedMotion } from "../core.js";
 import { STORY, pullStory, topologyFromFrame, kindWord } from "./demo/model.js";
-import { createDiagram, legend } from "./live/diagram.js";
+import { createDiagram, legend, appsLine } from "./live/diagram.js";
 import { releases, inFlight, storyLine, holdOf, heldWords, continueHeld, uploadProgress } from "./live/release.js";
 import { createChunkPanel } from "./live/chunks.js";
 import { createValidation, createVerdictCard } from "./live/validation.js";
@@ -608,7 +608,10 @@ export function mount(container, ctx = {}) {
     const leader = leaderOf(f);
     const others = (f.origins || []).filter((o) => o.alive && o.id !== leader).map((o) => o.id);
     const trialRoom = f.trial_group || "A";
-    const appHost = (peers.find((p) => p.group === trialRoom && p.app) || {}).id || "";
+    // the machine the validator asked last (every machine of the trial room may run the assistant)
+    const asked = (((f.validation || {}).items) || []).filter((it) => it && it.host).sort((a, b) => a.n - b.n);
+    const appHost = (asked.length ? asked[asked.length - 1].host : "")
+      || (peers.find((p) => p.group === trialRoom && p.app) || {}).id || "";
     const now = performance.now();
     const cur = {
       versions: new Map((raft.versions || []).map((r) => [r.version, r.state])),
@@ -1022,10 +1025,11 @@ export function mount(container, ctx = {}) {
 
   function paintLegend(f) {
     const cur = Number((f.raft || {}).current) || 0;
-    const k = `${cur}|${relayShown}`;
+    const apps = appsLine(f);
+    const k = `${cur}|${relayShown}|${apps}`;
     if (legendRow._k === k) return;
     legendRow._k = k;
-    legendRow.replaceChildren(...legend(cur, versionColor, { relay: relayShown }));
+    legendRow.replaceChildren(...legend(cur, versionColor, { relay: relayShown, apps }));
   }
 
   function paintStrip(f) {

@@ -186,7 +186,8 @@ class ClusterSpec:
         return "dc"
 
     def rank(self, node_id: str) -> int:
-        """Position in the room list, 1-based; Raft prefers the highest live non-app machine."""
+        """Position in the room list, 1-based; Raft prefers the highest live non-app machine
+        (the highest live machine when every machine runs the assistant, apps="all")."""
         for members in self.groups.values():
             for position, member in enumerate(members, start=1):
                 if member.id == node_id:
@@ -237,6 +238,9 @@ class ClusterSpec:
         return replace(self, **changes)
 
 
+APPS_MODES = ("none", "last", "all")  # demo_spec(apps=...): which machines run the assistant
+
+
 def demo_spec(
     rooms: tuple[str, ...] = ("A", "B", "C"),
     per_room: int = 4,
@@ -244,13 +248,22 @@ def demo_spec(
     app_last: bool = True,
     base_port: int = 7000,
     host_style: str = "docker",
+    apps: str = "last",
     **extra: Any,
 ) -> ClusterSpec:
     """3 origin nodes, ``rooms`` x ``per_room`` machines, 2 gateways, 1 validator.
 
     host_style "docker" uses service names (origin-1:7000); "local" uses
     127.0.0.1 with distinct ports.
+
+    ``apps`` says which machines run the assistant (``app=True``): "last" the last machine
+    of each room (A4, B4, C4 with 4 per room), "all" every machine, "none" no machine.
+    The older ``app_last=False`` still means "none".
     """
+    if apps not in APPS_MODES:
+        raise ValueError(f"apps must be one of {', '.join(APPS_MODES)}, not {apps!r}")
+    if not app_last:
+        apps = "none"
     port = base_port
 
     def addr(name: str) -> str:
@@ -267,7 +280,7 @@ def demo_spec(
                 id=f"{room}{i}",
                 addr=addr(f"{room}{i}"),
                 group=room,
-                app=app_last and i == per_room,
+                app=apps == "all" or (apps == "last" and i == per_room),
             )
             for i in range(1, per_room + 1)
         ]

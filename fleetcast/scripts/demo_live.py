@@ -1,6 +1,7 @@
 """The live demo on Docker, in one command each (docs/demo-live.md).
 
     python scripts/demo_live.py up       # keys (first time), build, start 22 containers + llama
+    python scripts/demo_live.py up --apps last   # ... only A4, B4, C4 run the assistant (the old way)
     python scripts/demo_live.py status   # leader, current version, releases, invariants
     python scripts/demo_live.py reset    # clean state in seconds: heal, judge rules, nothing in flight
     python scripts/demo_live.py reset --pro 200000   # ... and a current version whose Pro = 200.000
@@ -65,8 +66,28 @@ def wait(predicate, timeout: float, what: str) -> dict:
     raise RuntimeError(f"timed out after {timeout:.0f}s waiting for {what}")
 
 
+APPS_MODES = ("none", "last", "all")
+
+
+def set_apps(path: Path, apps: str) -> bool:
+    """Mark the machines that run the assistant in the spec file, as ``fleetcast spec --apps``
+    does ("all": every machine, "last": the last of each room, "none": none). Everything else
+    in the file (keys, relay, timing) stays as it is. Returns True if the file changed."""
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    changed = False
+    for members in spec["groups"].values():
+        for position, member in enumerate(members, start=1):
+            app = apps == "all" or (apps == "last" and position == len(members))
+            if bool(member.get("app")) != app:
+                member["app"] = app
+                changed = True
+    if changed:
+        path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    return changed
+
+
 # ------------------------------------------------------------------- commands --
-def cmd_up() -> int:
+def cmd_up(apps: str = "all") -> int:
     keys = ROOT / "deploy" / "keys"
     if not all((keys / f"{role}.key").exists() for role in ("origin", "operator", "validator")):
         print("keygen: deploy/keys/{origin,operator,validator,rollback}.key + public keys in "
@@ -77,6 +98,15 @@ def cmd_up() -> int:
         print("keygen --only rollback: the Telegram bot's key + its public key in deploy/cluster.json")
         subprocess.run([sys.executable, "-m", "fleetcast", "keygen", "--key-dir", "deploy/keys",
                         "--spec", "deploy/cluster.json", "--only", "rollback"], cwd=ROOT, check=True)
+    # which machines run the assistant: all 12 by default (every one shares the one llama
+    # process), --apps last for only A4, B4, C4. The containers read the file when they start.
+    spec_file = ROOT / "deploy" / "cluster.json"
+    hosts = {"all": "every machine", "last": "the last machine of each room"}.get(apps, "no machine")
+    changed = set_apps(spec_file, apps)
+    if changed:
+        print(f"deploy/cluster.json: {hosts} runs the assistant now (--apps {apps}); keys and relay kept")
+    else:
+        print(f"deploy/cluster.json: {hosts} runs the assistant (--apps {apps})")
     # compose needs these files; empty = rules judge only / the Telegram bot stays idle
     for name in ("anthropic_api_key", "telegram_token", "telegram_chats"):
         if not (keys / name).exists():
@@ -101,7 +131,10 @@ def cmd_up() -> int:
         if probe.connect_ex(("127.0.0.1", 8080)) == 0 and not _is_fleetcast_stack():
             print("port 8080 is already in use (another dashboard?): stop it first")
             return 1
-    subprocess.run([*COMPOSE, "up", "-d", "--build"], cwd=ROOT, check=True, env=env)
+    # The spec file is mounted, not part of a container's config: after a change every container
+    # must start again to read it (volumes stay, so Raft logs and chunks are kept).
+    recreate = ["--force-recreate"] if changed else []
+    subprocess.run([*COMPOSE, "up", "-d", "--build", *recreate], cwd=ROOT, check=True, env=env)
     print("waiting for the dashboard and a Raft leader ...")
     deadline = time.time() + 300
     while time.time() < deadline:
@@ -295,6 +328,17 @@ def main() -> int:
     if name not in commands:
         print(__doc__)
         return 2
+    if name == "up":
+        apps = "all"
+        if "--apps" in sys.argv:
+            try:
+                apps = sys.argv[sys.argv.index("--apps") + 1]
+            except IndexError:
+                apps = ""
+            if apps not in APPS_MODES:
+                print("up --apps needs one of: none, last, all (default all)")
+                return 2
+        return cmd_up(apps)
     if name == "reset" and "--pro" in sys.argv:
         try:
             return cmd_reset(int(sys.argv[sys.argv.index("--pro") + 1]))

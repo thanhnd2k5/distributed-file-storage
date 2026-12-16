@@ -556,7 +556,11 @@ Cách làm hiện tại:
     (`room_assigned`).
 - **Chọn trưởng nhóm** (`_pick_leader`): giữ trưởng nhóm cũ nếu nó vẫn sống và không bị cách ly.
   Nếu không, chọn máy sống có hạng cao nhất, **ưu tiên máy không chạy trợ lý**. Trong `demo_spec`
-  là A3, B3, C3, không phải A4, B4, C4.
+  mặc định (`apps="last"`) là A3, B3, C3, không phải A4, B4, C4. Khi mọi máy chạy trợ lý,
+  trưởng nhóm là máy hạng cao nhất còn sống (`demo_spec(apps="all")`, `spec --apps all`: A4, B4,
+  C4 khi cả phòng sống), và trưởng nhóm cũng phục vụ khách như các máy khác. Không có chỗ nào cần
+  trưởng nhóm không chạy trợ lý: cổng, validator và lưu lượng nhân đôi chọn trong các máy có
+  `app` của phòng, theo spec.
 - **`assign_index`.** Chỉ số Raft của lệnh `members` là "nhiệm kỳ" của lần chỉ định, đóng vai
   hàng rào chống tin cũ:
   - Máy chỉ theo lần chỉ định có `assign_index` lớn nhất nó từng thấy (`_adopt_leader`) và ghi số
@@ -1126,6 +1130,14 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.10**, mọi máy chạy trợ lý (`apps`; không đổi dây gRPC, lệnh Raft, bất biến hay dạng spec):
+`demo_spec(apps="none"|"last"|"all")`, mặc định `"last"` như cũ (`app_last=False` vẫn là
+`"none"`); CLI `spec --apps`, `experiment --apps` (E4–E6), `dashboard --mode sim --apps`. Spec vẫn chỉ có cờ `app` của từng máy.
+Với `"all"`, trưởng nhóm là máy hạng cao nhất còn sống (mục 7). Dashboard: `llm.slots` (số
+`total_slots` của llama.cpp) trong `/api/components/llm`; kết quả cảnh 5 có thêm `stuck`,
+`stuck_replies_after_commit`, `stuck_replies_while_quarantined`, `stuck_replies_after_lift` khi
+máy kẹt chạy trợ lý.
 
 **v2.9**, giám sát sau phát hành, báo sai, bot Telegram và khóa `rollback` (lõi không phụ thuộc
 Telegram):

@@ -319,6 +319,47 @@ def _app_hosts(cluster, room: str | None = None) -> list[str]:
     return [n.id for n in cluster.spec.app_hosts() if room is None or cluster.spec.group_of(n.id) == room]
 
 
+def _hosts_text(hosts: list[str], limit: int = 4) -> str:
+    """"A4, B4, C4"; a long list (every machine runs the assistant) as a count."""
+    if len(hosts) <= limit:
+        return ", ".join(hosts)
+    return f"{len(hosts)} máy ({hosts[0]}…{hosts[-1]})"
+
+
+def commit_time(cluster, version: int) -> float | None:
+    """Wall time (ms, like the events' ``ts``) the commit of ``version`` was committed in Raft:
+    the leader's ``raft_committed`` covering its decision index, else the first apply."""
+    state = _state(cluster)
+    if state is None:
+        return None
+    index = next((t["decision_index"] for t in state.tpc.values()
+                  if t["version"] == version and t["state"] == "commit"), None)
+    if not index:
+        return None
+    times = [e["ts"] for e in cluster.events()
+             if (e["ev"] == "raft_committed" and e.get("first", e["index"]) <= index <= e["index"])
+             or (e["ev"] == "raft_commit" and e.get("index") == index)]
+    return min(times) if times else None
+
+
+def replies_by(cluster, since_ms: float = 0.0, until_ms: float | None = None) -> dict[str, int]:
+    """Customer replies (``user_reply``) per machine, for requests that reached a gateway in
+    [since_ms, until_ms)."""
+    out: dict[str, int] = defaultdict(int)
+    for e in cluster.events():
+        if e["ev"] != "user_reply":
+            continue
+        arrived = e.get("arrived", e["ts"])
+        if arrived >= since_ms and (until_ms is None or arrived < until_ms):
+            out[e["served_by"]] += 1
+    return dict(out)
+
+
+def _first_ts(cluster, ev: str, **match: Any) -> float | None:
+    return next((e["ts"] for e in cluster.events()
+                 if e["ev"] == ev and all(e.get(k) == v for k, v in match.items())), None)
+
+
 def _verdict_line(decided: dict[str, Any]) -> str:
     word = "ĐẠT" if decided["verdict"] == "pass" else "TRƯỢT"
     reason = str(decided.get("reason", "")).rstrip(". ")
@@ -624,6 +665,21 @@ async def scene_5(stage, say: Say, **_: Any) -> dict[str, Any]:
     others = [p for p in cluster.peers if p != stuck]
     await traffic.until(lambda: all(cluster.peers[p].active == 2 for p in others if p in cluster.peers), 20)
     quarantined_at = cluster.state().quarantined.get(stuck)
+    # Every machine runs the assistant (apps="all"): point at the stuck one. While it is
+    # quarantined and after the commit, no customer gets an answer from it.
+    serves = stuck in _app_hosts(cluster)
+    committed = commit_time(cluster, 2) or time.time() * 1000
+    pointed: dict[str, Any] = {}
+    if serves:
+        await traffic.burst(24, 0.01)  # customers keep asking: the other machines answer
+        served = replies_by(cluster, committed)
+        rivals = sorted((n for n in served if n != stuck), key=lambda n: -served[n])
+        pointed["stuck_replies_after_commit"] = served.get(stuck, 0)
+        say(f"Chỉ vào {stuck}: từ lúc chốt v2 (Raft #{cluster.state().current_index}) nó bị cách ly và "
+            f"vẫn ở v1, nên cổng không gửi khách tới nó: {served.get(stuck, 0)} câu trả lời từ {stuck}, "
+            f"{sum(served.values())} câu do {len(rivals)} máy khác trả lời "
+            f"({', '.join(rivals[:6])}{'…' if len(rivals) > 6 else ''}).",
+            head=f"Chỉ vào {stuck}: {served.get(stuck, 0)} câu tới khách")
     stall(cluster, stuck, False)
     say(f"Gỡ kẹt {stuck}: nó tải bù v2 trong phòng {cluster.spec.group_of(stuck)}…",
         head=f"Gỡ kẹt {stuck}, tải bù v2")
@@ -632,13 +688,23 @@ async def scene_5(stage, say: Say, **_: Any) -> dict[str, Any]:
     say(f"{stuck} đã chạy v2 (bản chốt sau lúc bị cách ly) → leader Raft gỡ cách ly. "
         f"Người dùng: {traffic.replies} câu trả lời, {traffic.mixed} lần thấy bản cũ sau bản mới.",
         head=f"{stuck} lên v2, gỡ cách ly")
+    if serves:
+        lifted = _first_ts(cluster, "quarantine_lifted", target=stuck) or time.time() * 1000
+        before = replies_by(cluster, committed, lifted).get(stuck, 0)
+        with suppress(asyncio.TimeoutError):
+            await traffic.until(lambda: replies_by(cluster, lifted).get(stuck, 0) > 0, 20)
+        back = replies_by(cluster, lifted).get(stuck, 0)
+        pointed.update(stuck=stuck, stuck_replies_while_quarantined=before, stuck_replies_after_lift=back)
+        say(f"Chỉ vào {stuck}: từ lúc chốt tới lúc gỡ cách ly, {before} câu trả lời từ {stuck}. "
+            f"Gỡ cách ly xong (đã chạy v2), cổng gửi khách tới nó lại: {back} câu do {stuck} trả lời "
+            "bằng v2.", head=f"{stuck} nhận khách lại ({back} câu)")
     await cluster.restart(killed)
     say(f"{killed} bật lại làm follower và bắt kịp log Raft.", head=f"{killed} bật lại làm follower")
     await settle(cluster)
     state = cluster.state()
     return {"killed": killed, "new_leader": new.id, "aborts": aborts, "quarantined_at": quarantined_at,
             "commit_index": state.current_index, "current": state.current, "mixed": traffic.mixed,
-            "still_quarantined": sorted(state.quarantined)}
+            "still_quarantined": sorted(state.quarantined), **pointed}
 
 
 async def scene_6(stage, say: Say, bug: str = DEFAULT_BUG, **_: Any) -> dict[str, Any]:
@@ -1010,7 +1076,8 @@ async def _watch_until(stage, say: Say, version: int, timeout: float) -> dict[st
         ok, wrong = (stage.watch.by_version.get(version) or [0, 0])
         if ok + wrong != told and ok + wrong:
             told = ok + wrong
-            say(f"Bộ giám sát hỏi thăm dò từng máy chạy trợ lý (A4, B4, C4) qua cổng, mỗi "
+            hosts = _hosts_text(_app_hosts(cluster))
+            say(f"Bộ giám sát hỏi thăm dò từng máy chạy trợ lý ({hosts}) qua cổng, mỗi "
                 f"{stage.monitor.interval:g} s một câu, đánh dấu là câu thăm dò, không tính là khách: "
                 f"{ok + wrong} câu, {wrong} sai (ngưỡng {stage.monitor.book.threshold} sai trong "
                 f"{stage.monitor.book.window} câu gần nhất).",
@@ -1116,7 +1183,7 @@ async def scene_11(stage, say: Say, **_: Any) -> dict[str, Any]:
     await stage.set_probing(True, WATCH_INTERVAL)
     try:
         alert = await _watch_until(stage, say, version, 180)
-        others = ", ".join(h for h in hosts if h != alert.get("machine"))
+        others = _hosts_text([h for h in hosts if h != alert.get("machine")])
         say(f"Chỉ máy {alert.get('machine')} trả lời sai ({alert.get('wrong')}/{alert.get('total')} câu gần "
             f"nhất), {others} cùng bản trả lời đúng: đây là lỗi của một máy, không phải của bản. Gợi ý "
             f"\"Cách ly máy {alert.get('machine')}\" thay vì quay lui cả đội.{_example_line(alert)}",

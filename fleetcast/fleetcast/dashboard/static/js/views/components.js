@@ -711,11 +711,13 @@ export function mount(container, ctx = {}) {
     const model = m.model || {};
     const sim = detail.mode === "sim";
     const hosts = list ? Object.values(list.items).filter((i) => i.kind === "app").map((i) => i.id) : [];
+    const shared = `${hosts.length} máy dùng chung 1 tiến trình llama (giả lập)`;
     facts(sim ? [
       ["Mô hình", "Trợ lý giả lập"],
       ["Cách chạy", m.engine_word || "Mô phỏng"],
       ["Dùng bởi", hosts.join(", ") || "—"],
     ] : [
+      ["Dùng chung", hosts.length ? shared : "—"],
       ["Mô hình", model.name || "Không rõ"],
       ["Kích cỡ", [model.size_label, model.params ? `${fmt.num(model.params / 1e9, 2)} tỷ tham số` : ""].filter(Boolean).join(", ") || "—"],
       ["Lượng tử hoá", model.quant || "—"],
@@ -723,12 +725,13 @@ export function mount(container, ctx = {}) {
       ["Ngữ cảnh", model.context ? `${fmt.num(model.context)} token` : "—"],
       ["Địa chỉ", m.url || "—"],
       ["Liên lạc", m.reachable ? "Được" : "Không gọi được", m.reachable ? null : "bad"],
+      ["Luồng song song (slot)", Number.isFinite(m.slots) ? String(m.slots) : "—"],
       ["Dùng bởi", hosts.join(", ") || "—"],
     ]);
     const text = sim
       ? "Mô phỏng không chạy mô hình thật: mỗi máy chạy trợ lý trả lời theo luật từ lời nhắc và bảng giá của bản đã nạp."
       : m.reachable
-        ? `Một máy chủ llama.cpp dùng chung cho các máy chạy trợ lý; FleetCast chỉ phát lời nhắc, bảng giá và lớp tinh chỉnh, còn tệp GGUF nằm sẵn trên máy chủ.${model.name && model.name !== model.file ? "" : " Tên mô hình lấy từ tên tệp vì dashboard không đọc được phần đầu GGUF (đặt FLEETCAST_MODEL_FILE để đọc)."}`
+        ? `${hosts.length ? `${shared}: ` : ""}một máy chủ llama.cpp dùng chung cho các máy chạy trợ lý, thay cho mô hình riêng trên từng máy${Number.isFinite(m.slots) ? ` (${m.slots} câu một lúc)` : ""}; FleetCast chỉ phát lời nhắc, bảng giá và lớp tinh chỉnh, còn tệp GGUF nằm sẵn trên máy chủ.${model.name && model.name !== model.file ? "" : " Tên mô hình lấy từ tên tệp vì dashboard không đọc được phần đầu GGUF (đặt FLEETCAST_MODEL_FILE để đọc)."}`
         : `Không gọi được ${m.url || "máy chủ mô hình"}${m.error ? ` (${m.error})` : ""}. Chạy cụm với profile llm để dùng mô hình thật; không có nó, máy chạy trợ lý dùng trợ lý giả lập.`;
     const key = text;
     if (parts.extra._k === key) return;

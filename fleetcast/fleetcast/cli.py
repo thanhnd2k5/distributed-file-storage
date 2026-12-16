@@ -3,6 +3,7 @@
     python -m fleetcast keygen --spec deploy/cluster.json --key-dir keys
     python -m fleetcast spec --style local --out cluster.json
     python -m fleetcast spec --style local --relay --out cluster.json   # relay between rooms
+    python -m fleetcast spec --apps all --out cluster.json   # every machine runs the assistant
     python -m fleetcast run --spec cluster.json --id origin-1 --data data --logs logs
     python -m fleetcast run --spec cluster.json --id all          # every role, one process
     python -m fleetcast demo-package --version 2 --out pkg/v2 --weights-mb 64
@@ -19,6 +20,7 @@
     python -m fleetcast experiment all --out runs/
     python -m fleetcast judge-accuracy --out runs/judge
     python -m fleetcast dashboard --mode sim --port 8080
+    python -m fleetcast dashboard --mode sim --apps all   # every machine runs the assistant
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ import signal
 import sys
 from pathlib import Path
 
-from fleetcast.config import MIB, Bugs, ClusterSpec, demo_spec
+from fleetcast.config import APPS_MODES, MIB, Bugs, ClusterSpec, demo_spec
 
 
 def _spec(path: str) -> ClusterSpec:
@@ -68,7 +70,7 @@ def cmd_spec(args: argparse.Namespace) -> int:
     spec = demo_spec(rooms=rooms, per_room=args.per_room, host_style=args.style,
                      base_port=args.base_port, timing=args.timing,
                      chunk_size=int(args.chunk_mib * MIB), peer_rate=args.peer_rate,
-                     relay=args.relay)
+                     relay=args.relay, apps=args.apps)
     spec.save(args.out)
     print(f"wrote {args.out}: {len(spec.all_nodes())} nodes")
     return 0
@@ -348,13 +350,14 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_experiment(args: argparse.Namespace) -> int:
     from fleetcast.experiments import main
 
-    return main(args.which, args.out, quick=args.quick, relay=args.relay)
+    return main(args.which, args.out, quick=args.quick, relay=args.relay, apps=args.apps)
 
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     from fleetcast.dashboard.server import serve
 
-    serve(mode=args.mode, host=args.host, port=args.port, spec_path=args.spec, logs=args.logs)
+    serve(mode=args.mode, host=args.host, port=args.port, spec_path=args.spec, logs=args.logs,
+          apps=args.apps)
     return 0
 
 
@@ -380,6 +383,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--peer-rate", type=float, default=0.0, help="bytes/s upload limit per machine")
     p.add_argument("--relay", action="store_true",
                    help="relay chunks between room leaders: the origin sends ~1 copy in total")
+    p.add_argument("--apps", choices=APPS_MODES, default="last",
+                   help="machines that run the assistant: the last of each room (default), "
+                        "every machine, or none")
     p.add_argument("--out", default="cluster.json")
     p.set_defaults(func=cmd_spec)
 
@@ -493,6 +499,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quick", action="store_true")
     p.add_argument("--relay", action="store_true",
                    help="every FleetCast cluster in the experiments runs in relay mode")
+    p.add_argument("--apps", choices=APPS_MODES, default="last",
+                   help="machines that run the assistant in the experiments that build a fleet "
+                        "with the assistant (E4-E6); the light fleets of E1-E3, E8 run none")
     p.set_defaults(func=cmd_experiment)
 
     p = sub.add_parser("dashboard", help="control dashboard (FastAPI + WebSocket)")
@@ -501,6 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--spec", default=None)
     p.add_argument("--logs", default="logs")
+    p.add_argument("--apps", choices=APPS_MODES, default="last",
+                   help="sim: machines that run the assistant (live reads them from --spec)")
     p.set_defaults(func=cmd_dashboard)
     return parser
 
