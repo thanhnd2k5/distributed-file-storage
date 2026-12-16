@@ -100,6 +100,11 @@ def build_node(
             DiskBlobStore(base / "chunks") if base else None, disk, app,
         )
     if role == "gateway":
+        # FLEETCAST_MIRROR_FRACTION overrides the spec's share of user requests copied to the
+        # trial room: the live demo lowers it, because every copy costs one more model answer.
+        mirror = os.environ.get("FLEETCAST_MIRROR_FRACTION", "").strip()
+        if mirror:
+            spec = spec.with_(mirror_fraction=min(1.0, max(0.0, float(mirror))))
         return Gateway(spec, node_id, net, sink, bugs=bugs)
     if validator_signer is None or validator_signer.public_hex != spec.validator_public_key:
         raise SystemExit("the validator key does not match the spec's validator_public_key")

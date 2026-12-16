@@ -1,18 +1,19 @@
-"""User uploads in the sim dashboard: stage files, then publish them as the next version.
+"""User uploads in the dashboard: stage files, then publish them as the next version.
 
-Routes (wired in :mod:`fleetcast.dashboard.server`; sim mode only):
+Routes (wired in :mod:`fleetcast.dashboard.server`; sim and live mode):
 
 * ``PUT /api/upload/files/{name}`` – the raw request body is the file;
 * ``GET /api/upload`` – what is staged and the kind it would become;
 * ``DELETE /api/upload`` – clear the staging area;
 * ``POST /api/upload/publish`` – ``{notes, kind?, descriptions?: {file: text}}``:
-  build the package (:mod:`fleetcast.upload`) and publish it on the running sim
-  fleet. It then goes through the trial room and the validator like any
-  release, with whatever judge is active (the paid judge is never switched on
-  here).
+  build the package (:mod:`fleetcast.upload`) and publish it on the fleet (sim: the
+  fleet in this process; live: the deployed one, signed with the operator key the
+  dashboard holds). It then goes through the trial room and the validator like any
+  release, with whatever judge is active (the paid judge is never switched on here).
 
 No multipart parsing (no extra dependency): one request per file. Sizes are
-capped at sim scale (``FILE_LIMIT`` per file, ``TOTAL_LIMIT`` per upload).
+capped (``FILE_LIMIT`` per file, ``TOTAL_LIMIT`` per upload): the staging area is
+held in the dashboard's memory.
 """
 
 from __future__ import annotations
@@ -23,8 +24,6 @@ from typing import Any
 from fastapi import HTTPException, Request
 
 from fleetcast.config import MIB
-from fleetcast.net.base import NetError, RemoteError
-from fleetcast.origin_client import OriginUnavailable
 from fleetcast.package import package_from_bytes
 from fleetcast.upload import UploadError, build_package, check_name, detect, file_kind
 
@@ -57,16 +56,11 @@ class Uploads:
                 "kind": detect(self.kinds), "last": self.last}
 
     def status(self) -> dict[str, Any]:
-        return {**self.frame(), "available": self.sim,
+        return {**self.frame(), "available": True,
                 "limits": {"file_bytes": FILE_LIMIT, "total_bytes": TOTAL_LIMIT, "files": MAX_FILES}}
-
-    def _sim_only(self) -> None:
-        if not self.sim:
-            raise HTTPException(400, "tải lên chỉ có ở chế độ sim")
 
     # ----------------------------------------------------------- staging --
     async def put(self, name: str, request: Request) -> dict[str, Any]:
-        self._sim_only()
         try:
             name = check_name(name)
         except UploadError as exc:
@@ -76,7 +70,7 @@ class Uploads:
         others = sum(len(d) for n, d in self.staged.items() if n != name)
         declared = int(request.headers.get("content-length") or 0)
         too_big = (f"{name}: vượt giới hạn {_mb(FILE_LIMIT)} mỗi file và {_mb(TOTAL_LIMIT)} mỗi lần tải "
-                   "lên (đội máy giả lập chạy trong một tiến trình)")
+                   "lên (vùng chờ nằm trong bộ nhớ của dashboard)")
         if declared > FILE_LIMIT or others + declared > TOTAL_LIMIT:
             raise HTTPException(413, too_big)
         parts, size = [], 0
@@ -94,14 +88,17 @@ class Uploads:
         return {"ok": True, "name": name, "size": size, "file_kind": kind, **self.status()}
 
     def clear(self) -> dict[str, Any]:
-        self._sim_only()
         self.staged.clear()
         self.kinds.clear()
         return {"ok": True, **self.status()}
 
     # ----------------------------------------------------------- publish --
     async def publish(self, stage, body: dict[str, Any]) -> dict[str, Any]:
-        self._sim_only()
+        """``stage`` is the dashboard backend: its operator API (``op_view``, ``op_publish``) works
+        the same on the sim fleet and on a deployed one."""
+        from fleetcast.dashboard.server import in_flight_of, latest_of
+        from fleetcast.validator import manifest_of
+
         if stage.scene_task and not stage.scene_task.done():
             raise HTTPException(409, f"cảnh {stage.scene.get('n')} đang chạy: chờ cảnh xong rồi tải lên")
         notes = str(body.get("notes") or "").strip()
@@ -111,18 +108,13 @@ class Uploads:
         if not isinstance(descriptions, dict):
             raise HTTPException(400, "descriptions phải là {tên file: mô tả}")
         kind = body.get("kind") or None
-        async with self.lock:
-            cluster = stage.cluster
-            if getattr(cluster, "stopped", False) or not cluster.origins:
-                raise HTTPException(409, "đội máy đã dừng (sau cảnh cài lỗi): bấm Đặt lại để có đội máy mới")
-            try:
-                await cluster.wait_leader(timeout=10)
-                await cluster.wait_groups(timeout=10)
-            except TimeoutError as exc:
-                raise HTTPException(
-                    409, "chưa có leader Raft hay trưởng phòng: thử lại sau giây lát") from exc
-            state = cluster.state()
-            flying = state.in_flight()
+        if not self.staged:
+            raise HTTPException(400, "chưa có file nào trong vùng chờ")
+        async with self.lock, stage.op_lock:
+            await stage.op_ready()
+            stage.op_signer()  # no key: fail before building anything
+            view = await stage.op_view()
+            flying = in_flight_of(view)
             if flying:
                 raise HTTPException(409, f"v{flying} đang thử hoặc đang chốt: chờ xong, hoặc thu hồi nó, "
                                          "rồi tải lên")
@@ -132,17 +124,20 @@ class Uploads:
                     build_package, staged, kind, {str(k): str(v) for k, v in descriptions.items()})
             except UploadError as exc:
                 raise HTTPException(400, str(exc)) from exc
-            version = state.latest_version() + 1
+            version = latest_of(view) + 1
             package = await asyncio.to_thread(package_from_bytes, version, f"v{version}", files,
-                                              cluster.spec.chunk_size)
-            current = state.current
-            current_kind = str((state.manifests.get(current) or {}).get("package_kind") or "model") \
-                if current else None
-            try:
-                result = await cluster.publish(package, notes=notes)
-            except (RuntimeError, NetError, RemoteError, OriginUnavailable, ValueError) as exc:
-                raise HTTPException(409, f"phát hành không thành: {exc}") from exc
+                                              stage.current_spec().chunk_size)
+            current = int(view.get("current") or 0)
+            old = manifest_of(view, current) if current else None
+            current_kind = str((old or {}).get("package_kind") or "model") if current else None
             label = KIND_LABELS.get(kind, kind)
+            stage.begin_trace(f"Phát hành v{version} ({label} tải lên): {notes}", version, "release",
+                              head=f"Phát hành v{version} ({label})")
+            try:
+                result = await stage.op_publish(package, notes)
+            except HTTPException as exc:
+                stage.trace_note(str(exc.detail), "Phát hành không thành")
+                raise
             if not current:
                 note = "Đội máy chưa chạy bản nào: không có bản cũ để so, mọi thứ là mới."
             elif current_kind != kind:
@@ -150,17 +145,15 @@ class Uploads:
                         f"bản tải lên là {label} nên không có bản cũ cùng loại để so: mọi thứ là mới.")
             else:
                 note = f"So với {label} v{current} đang chạy."
-            validator = cluster.validator
-            judge = validator.judge.name if validator is not None else ""
             warning = ""
-            if kind == "images" and validator is not None and validator.judge.kind == "sim":
+            if kind == "images" and stage.active_judge_kind() == "sim":
                 warning = ("Giám khảo giả lập (sim-remote) chỉ đọc được hình vẽ demo. Với ảnh thật, "
                            "hãy chọn giám khảo Claude; nếu không, bản này không có phán quyết và ở lại "
                            "phòng thử.")
             self.last = {"version": version, "kind": kind, "notes": notes, "files": sorted(staged),
                          "bytes": package.manifest["total_bytes"], "raft_index": result.raft_index,
                          "previous": {"version": current, "kind": current_kind}, "note": note,
-                         "judge": judge, "warning": warning}
+                         "judge": stage.judge_name(), "warning": warning}
             self.staged.clear()
             self.kinds.clear()
             return {"ok": True, **self.last}

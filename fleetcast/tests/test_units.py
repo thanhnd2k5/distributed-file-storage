@@ -230,3 +230,83 @@ def test_a_barrier_needs_two_thirds_of_the_fleet_and_every_room():
     state.apply(4, {"type": "tpc_start", "txid": "t1", "version": 1,
                     "participants": everyone[:3] + everyone[4:7] + everyone[8:10]})
     assert state.lifecycle(1) == "committing"
+
+
+# ------------------------------------------------------ live demo chatbot --
+def test_chatbot_release_train_with_the_mock_assistant(run):
+    """good / price releases pass the demo eval set, a bad one fails at the first hard check
+    (fail-fast: the remaining questions are not asked), and no good answer trips the leak check."""
+    from fleetcast import chatbot
+    from fleetcast.app import MockAssistant
+    from fleetcast.evalset import EvalSetError, context_from_files, first_hard_failure, grade, parse_eval_set
+    from fleetcast.judge import RuleJudge
+
+    async def release(version: int, files: dict[str, bytes], notes: str, stop_early: bool):
+        app = MockAssistant()
+
+        def read(rel: str) -> bytes:
+            if rel not in files:
+                raise FileNotFoundError(rel)
+            return files[rel]
+
+        await app.load(version, read)
+        evals = parse_eval_set(files["eval/cases.json"], min_cases=5)
+        ctx = context_from_files(evals, files["model/prompt.txt"], files["data/prices.json"], notes)
+        answers: dict[str, str] = {}
+        for case in evals.cases:
+            answers[case.id] = await app.handle(case.question, version)
+            if stop_early and first_hard_failure(evals, answers, ctx):
+                break
+        return evals, answers, await grade(evals, answers, RuleJudge(), ctx)
+
+    state = chatbot.base_state()
+    seen_prices = []
+    for version, variant in enumerate(["good", "good", "price", "bad", "good"], start=1):
+        files, notes, summary = chatbot.build_release(variant, version, state, 512 * 1024, 64 * 1024)
+        evals, answers, result = run(release(version, files, notes, stop_early=True))
+        assert evals.fail_fast and len(evals.cases) == 6
+        if variant == "bad":
+            assert result.verdict == "fail" and result.decided_by == "hard_checks"
+            assert len(answers) == 1 and "Dừng ở lỗi kiểm cứng đầu tiên" in result.reason
+            continue
+        assert result.verdict == "pass", (variant, result.reason, answers)
+        state = chatbot.state_from_files(files["model/prompt.txt"], files["data/prices.json"],
+                                         files["model/layers.json"])
+        seen_prices.append(state["prices"]["pro"])
+        assert summary["expect"] == "pass" and state["company"]
+    assert seen_prices[2] == seen_prices[1] - 20_000  # v3: the Pro price step
+    assert state["style"] != chatbot.STYLES[0]["id"]
+
+    full, _notes, _ = chatbot.build_release("good", 1, chatbot.base_state(), 512 * 1024, 64 * 1024, "full")
+    assert len(parse_eval_set(full["eval/cases.json"]).cases) == 10  # the default minimum
+    try:
+        parse_eval_set(chatbot.eval_json("demo"))  # the validator's default refuses a 6-case set
+    except EvalSetError as exc:
+        assert "at least 10" in str(exc)
+    else:
+        raise AssertionError("a 6-case eval set passed the default minimum")
+
+
+def test_grade_needs_every_answer_unless_a_fail_fast_set_already_failed(run):
+    import json as _json
+
+    from fleetcast.evalset import Context, grade, parse_eval_set
+    from fleetcast.judge import RuleJudge
+
+    cases = [{"id": f"c{i}", "q": f"Q{i}", "expect": "144", "must": ["144"]} for i in range(5)]
+    doc = {"lang": "en", "threshold": 0.8, "cases": cases}
+    ctx = Context("en")
+    strict = parse_eval_set(_json.dumps({**doc, "fail_fast": True}).encode(), min_cases=5)
+    result = run(grade(strict, {"c0": "<unk> <unk> broken"}, RuleJudge(), ctx))
+    assert result.verdict == "fail" and result.passed == 0 and result.results[1].stage == "skipped"
+    lenient = parse_eval_set(_json.dumps(doc).encode(), min_cases=5)
+    try:
+        run(grade(lenient, {"c0": "<unk> <unk> broken"}, RuleJudge(), ctx))
+    except ValueError as exc:
+        assert "no answer" in str(exc)
+    else:
+        raise AssertionError("graded with missing answers")
+    # one hard failure is within the threshold without fail_fast, and fails with it
+    answers = {c["id"]: "It is 144." for c in cases} | {"c4": "<unk> <unk> x"}
+    assert run(grade(lenient, answers, RuleJudge(), ctx)).verdict == "pass"
+    assert run(grade(strict, answers, RuleJudge(), ctx)).verdict == "fail"

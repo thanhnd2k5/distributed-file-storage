@@ -2,6 +2,9 @@
 # 1 validator and the dashboard (19 containers), plus optional profiles:
 #   tools -> `cli`   (python -m fleetcast <command> inside the cluster network)
 #   llm   -> `llama` (llama.cpp server; set LLAMA_URL=http://llama:8080 to use it)
+# The live demo (real model, short eval set, operator console) adds deploy/compose.demo.yml:
+#   docker compose -f deploy/compose.yml -f deploy/compose.demo.yml --profile llm up -d --build
+#   (docs/demo-live.md; `python scripts/demo_live.py up` does keygen + this command)
 #
 # Run from the fleetcast/ directory (docs: README.md "Chạy bằng Docker"):
 #   python -m fleetcast keygen --key-dir deploy/keys --spec deploy/cluster.json
@@ -112,6 +115,8 @@ services:
     environment:
       FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
       LLAMA_URL: ${LLAMA_URL:-}
+      LLAMA_MAX_TOKENS: ${LLAMA_MAX_TOKENS:-160}
+      LLAMA_TIMEOUT: ${LLAMA_TIMEOUT:-30}
     volumes:
       - ./cluster.json:/app/deploy/cluster.json:ro
       - logs:/logs
@@ -159,6 +164,8 @@ services:
     environment:
       FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
       LLAMA_URL: ${LLAMA_URL:-}
+      LLAMA_MAX_TOKENS: ${LLAMA_MAX_TOKENS:-160}
+      LLAMA_TIMEOUT: ${LLAMA_TIMEOUT:-30}
     volumes:
       - ./cluster.json:/app/deploy/cluster.json:ro
       - logs:/logs
@@ -206,6 +213,8 @@ services:
     environment:
       FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
       LLAMA_URL: ${LLAMA_URL:-}
+      LLAMA_MAX_TOKENS: ${LLAMA_MAX_TOKENS:-160}
+      LLAMA_TIMEOUT: ${LLAMA_TIMEOUT:-30}
     volumes:
       - ./cluster.json:/app/deploy/cluster.json:ro
       - logs:/logs
@@ -218,6 +227,7 @@ services:
     command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "gw-1", "--logs", "/logs"]
     environment:
       FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      FLEETCAST_MIRROR_FRACTION: ${FLEETCAST_MIRROR_FRACTION:-}  # empty = the spec's value
     volumes:
       - ./cluster.json:/app/deploy/cluster.json:ro
       - logs:/logs
@@ -228,6 +238,7 @@ services:
     command: ["run", "--spec", "/app/deploy/cluster.json", "--id", "gw-2", "--logs", "/logs"]
     environment:
       FLEETCAST_BUGS: ${FLEETCAST_BUGS:-}
+      FLEETCAST_MIRROR_FRACTION: ${FLEETCAST_MIRROR_FRACTION:-}  # empty = the spec's value
     volumes:
       - ./cluster.json:/app/deploy/cluster.json:ro
       - logs:/logs
@@ -244,6 +255,8 @@ services:
       FLEETCAST_VALIDATOR_KEY_FILE: /run/secrets/validator_key
       ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
       FLEETCAST_JUDGE_MODEL:  # optional; default claude-haiku-5-5 (fleetcast/judge.py)
+      FLEETCAST_EVAL_MIN_CASES: ${FLEETCAST_EVAL_MIN_CASES:-10}  # smallest eval set accepted
+      FLEETCAST_EVAL_PARALLEL: ${FLEETCAST_EVAL_PARALLEL:-2}  # eval questions asked at once
     secrets: [validator_key, anthropic_api_key]
     volumes:
       - ./cluster.json:/app/deploy/cluster.json:ro
@@ -260,10 +273,18 @@ services:
       - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-8080}:8080"
     environment:
       FLEETCAST_OPERATOR_KEY_FILE: /run/secrets/operator_key
+      FLEETCAST_EVAL_PROFILE: ${FLEETCAST_EVAL_PROFILE:-full}  # eval set of console demo releases
+      FLEETCAST_DEMO_WEIGHTS_MB: ${FLEETCAST_DEMO_WEIGHTS_MB:-64}  # stand-in adapter size
     secrets: [operator_key]
     volumes:
       - ./cluster.json:/app/deploy/cluster.json:ro
       - logs:/logs
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/upload', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
 
   # One-off commands inside the cluster network (the spec's host names only
   # resolve here), e.g.
@@ -283,12 +304,23 @@ services:
   # Optional real model: llama.cpp's OpenAI-compatible server. It loads a GGUF
   # from deploy/models/model.gguf on the host; FleetCast only distributes the
   # prompt file it sends with each request (see docs/upgrades.md).
+  # On a laptop CPU: LLAMA_THREADS cores for the matrix work, LLAMA_PARALLEL slots served at
+  # once (3 app hosts + the validator share it), each slot gets LLAMA_CTX / LLAMA_PARALLEL tokens.
   llama:
     profiles: ["llm"]
     image: ghcr.io/ggml-org/llama.cpp:server
-    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8080", "-c", "2048"]
+    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8080",
+              "-t", "${LLAMA_THREADS:-4}", "-c", "${LLAMA_CTX:-4096}", "--parallel", "${LLAMA_PARALLEL:-3}"]
     volumes:
       - ./models:/models:ro
+    cpus: ${LLAMA_CPUS:-4}
+    mem_limit: ${LLAMA_MEM:-3g}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
 
 secrets:
   origin_key:

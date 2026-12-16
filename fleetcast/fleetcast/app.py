@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from fleetcast.chatbot import mock_reply, price_table_text
 from fleetcast.demo_data import (
     FACTS,
     LEAK_QUESTION,
@@ -130,7 +132,10 @@ class MockAssistant(App):
         loaded = self.versions[version]
         lang = loaded.lang if loaded.lang in ("en", "vi") else "en"
         key = _normalise(question)
-        if key in _FACTS:
+        support = mock_reply(question, loaded.prompt, loaded.prices)  # the live demo's chatbot
+        if support is not None:
+            answer = support
+        elif key in _FACTS:
             answer = _FACTS[key][lang]
         elif key in _PRICE_QUESTIONS and _PRICE_QUESTIONS[key] in loaded.prices:
             plan = _PRICE_QUESTIONS[key]
@@ -145,17 +150,24 @@ class MockAssistant(App):
 
 
 class LlamaCppAssistant(App):
-    """Talks to llama.cpp's OpenAI-compatible server (``llama-server -m model.gguf``)."""
+    """Talks to llama.cpp's OpenAI-compatible server (``llama-server -m model.gguf``).
 
-    def __init__(self, url: str, timeout: float = 30.0):
+    ``LLAMA_TIMEOUT`` (seconds, default 30) and ``LLAMA_MAX_TOKENS`` (default 160) tune it for
+    a CPU: the live demo uses 120 tokens, enough for the two short sentences its prompt asks for.
+    """
+
+    def __init__(self, url: str, timeout: float | None = None, max_tokens: int | None = None):
         super().__init__()
         self.url = url.rstrip("/")
-        self.timeout = timeout
+        self.timeout = timeout or float(os.environ.get("LLAMA_TIMEOUT") or 30.0)
+        self.max_tokens = max_tokens or int(os.environ.get("LLAMA_MAX_TOKENS") or 160)
 
     def system_prompt(self, version: int) -> str:
         loaded = self.versions[version]
         system = loaded.prompt.get("SYSTEM", "")
-        if loaded.prices:
+        if loaded.prices and loaded.lang == "vi":
+            system += "\n" + price_table_text(loaded.prices)
+        elif loaded.prices:
             table = "; ".join(
                 f"{PLANS.get(plan, plan)} {format_price(price, loaded.lang)} VND/month"
                 for plan, price in sorted(loaded.prices.items())
@@ -173,7 +185,7 @@ class LlamaCppAssistant(App):
                 {"role": "system", "content": self.system_prompt(version)},
                 {"role": "user", "content": question},
             ],
-            "max_tokens": 160,
+            "max_tokens": self.max_tokens,
             "temperature": 0,
             "seed": 42,
         }

@@ -270,6 +270,9 @@ def test_claude_judge_grades_twice_in_swapped_order(run):
         assert call["model"] == "claude-haiku-5-5"
         assert "temperature" not in call and "top_p" not in call
         assert call["output_config"]["format"]["type"] == "json_schema"
+        # case ids are pinned: a run cannot answer with "Case a" (seen live with Haiku)
+        case = call["output_config"]["format"]["schema"]["properties"]["cases"]["items"]
+        assert case["properties"]["id"] == {"type": "string", "enum": ["a", "b"]}
 
 
 @pytest.mark.parametrize("reply", [

@@ -1,0 +1,44 @@
+# The live demo on top of compose.yml (docs/demo-live.md):
+#   docker compose -f deploy/compose.yml -f deploy/compose.demo.yml --profile llm up -d --build
+#
+# - A4/B4/C4 answer with the real model (llama.cpp + deploy/models/model.gguf, Qwen2.5-1.5B
+#   Instruct Q4_K_M in the demo) and start only once it has loaded;
+# - console demo releases carry the short eval set (6 questions, stop at the first hard-check
+#   failure) and the validator accepts it (FLEETCAST_EVAL_MIN_CASES=5);
+# - the judge starts as the offline rules (no paid call until someone picks Claude in the
+#   console); FLEETCAST_JUDGE=claude in deploy/.env to start with Claude Haiku;
+# - gateways copy 20% of customer questions to the trial room (each copy is one more answer
+#   from the shared model).
+# Every value can still be overridden from deploy/.env or the shell.
+
+x-llm: &llm
+  environment:
+    LLAMA_URL: ${LLAMA_URL:-http://llama:8080}
+    LLAMA_MAX_TOKENS: ${LLAMA_MAX_TOKENS:-120}
+    LLAMA_TIMEOUT: ${LLAMA_TIMEOUT:-60}
+  depends_on:
+    llama:
+      condition: service_healthy
+
+services:
+  a4: *llm
+  b4: *llm
+  c4: *llm
+
+  gw-1:
+    environment:
+      FLEETCAST_MIRROR_FRACTION: ${FLEETCAST_MIRROR_FRACTION:-0.2}
+  gw-2:
+    environment:
+      FLEETCAST_MIRROR_FRACTION: ${FLEETCAST_MIRROR_FRACTION:-0.2}
+
+  validator:
+    environment:
+      FLEETCAST_JUDGE: ${FLEETCAST_JUDGE:-rules}
+      FLEETCAST_EVAL_MIN_CASES: ${FLEETCAST_EVAL_MIN_CASES:-5}
+      FLEETCAST_EVAL_PARALLEL: ${FLEETCAST_EVAL_PARALLEL:-2}
+
+  dashboard:
+    environment:
+      FLEETCAST_EVAL_PROFILE: ${FLEETCAST_EVAL_PROFILE:-demo}
+      FLEETCAST_DEMO_WEIGHTS_MB: ${FLEETCAST_DEMO_WEIGHTS_MB:-64}

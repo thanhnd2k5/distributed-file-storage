@@ -200,7 +200,9 @@ def test_sim_scene_trace_pages_and_slow_pace():
         assert slow_seconds > 1.5 * normal_seconds, (slow_seconds, normal_seconds)
 
 
-def test_live_mode_without_a_cluster(tmp_path):
+def test_live_mode_without_a_cluster(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLEETCAST_OPERATOR_KEY", raising=False)
+    monkeypatch.delenv("FLEETCAST_OPERATOR_KEY_FILE", raising=False)
     spec = demo_spec(host_style="local", base_port=41000)
     spec_path = tmp_path / "cluster.json"
     spec.save(spec_path)
@@ -217,7 +219,13 @@ def test_live_mode_without_a_cluster(tmp_path):
         assert frame["bandwidth"]["cross_room_mb"] is None  # only measurable in the simulator
         assert frame["validator"]["kinds"] == ["rules", "claude"]
         assert client.post("/api/action/kill", json={"node": "A1"}).status_code == 400
-        assert client.post("/api/action/rollback", json={}).status_code == 400
+        # operator commands need the operator key (none here), and nothing would answer anyway
+        assert client.post("/api/action/rollback", json={}).status_code == 503
+        assert client.post("/api/release/demo", json={"variant": "good"}).status_code == 503
+        assert frame["operator"]["ready"] is False and "FLEETCAST_OPERATOR_KEY_FILE" in \
+            client.get("/api/state").json()["operator"]["error"]
+        assert client.post("/api/action/isolate", json={"node": "A1"}).status_code == 502
+        assert client.get("/api/state").json()["isolated"] == []
         assert client.post("/api/action/judge", json={"kind": "sim"}).status_code == 400
         assert client.post("/api/action/split", json={"room": "A"}).status_code == 502  # nobody answers
         assert client.post("/api/scene/1").status_code == 400
@@ -423,3 +431,113 @@ def test_sim_scene_2_story_tells_the_release_as_beats():
         # every node's own timeline points at real beats
         for node, lines in story["index"].items():
             assert node in nodes and all(1 <= k <= len(beats) for k, _t, _text in lines)
+
+
+def _release_state(frame: dict, version: int) -> str:
+    return next((v["state"] for v in frame["raft"]["versions"] if v["version"] == version), "")
+
+
+def wait_release(client: TestClient, version: int, states: tuple[str, ...], timeout: float = 60) -> dict:
+    return wait_frame(client, lambda f: _release_state(f, version) in states, timeout,
+                      f"v{version} in {states}")
+
+
+def test_sim_operator_console_demo_releases_and_customer_chat(monkeypatch):
+    """The operator console without files: one-click demo releases (good, price, bad), the
+    customer chat through the gateways, the releases table and a trace per release."""
+    monkeypatch.delenv("FLEETCAST_EVAL_PROFILE", raising=False)
+    with TestClient(create_app("sim")) as client:
+        assert client.post("/api/release/demo", json={"variant": "nope"}).status_code == 400
+        first = client.post("/api/release/demo", json={"variant": "good"})
+        assert first.status_code == 200, first.text
+        body = first.json()
+        assert body["version"] == 1 and body["first"] and body["expect"] == "pass"
+        assert "eval/cases.json" in body["files"] and body["eval_profile"] == "full"
+        frame = wait_release(client, 1, ("current", "dead"))
+        assert _release_state(frame, 1) == "current", frame["releases"][0]
+
+        # the customer chat: a real client of the gateways, with its own session cookie
+        reply = client.post("/api/chat", json={"question": "Gói Pro giá bao nhiêu một tháng?",
+                                               "session": "khach-1"}).json()
+        assert reply["version"] == 1 and "245.000" in reply["answer"], reply
+        assert reply["gateway"] in ("gw-1", "gw-2") and reply["raft_index"] > 0 and reply["ms"] >= 0
+        assert client.post("/api/chat", json={"question": "", "session": "x"}).status_code == 400
+        chat = wait_frame(client, lambda f: f["chatbot"]["version"] == 1, 10, "the chat card")["chatbot"]
+        assert chat["name"] == "Mây Ngàn" and chat["fictional"]
+        assert {p["id"]: p["price"] for p in chat["plans"]} == {"basic": 165000, "pro": 245000,
+                                                                 "team": 590000}
+
+        # a price change: one small file, the next version, the new price in the chat
+        price = client.post("/api/release/demo", json={"variant": "price"}).json()
+        assert price["version"] == 2 and price["changes"], price
+        frame = wait_release(client, 2, ("current", "dead"))
+        assert _release_state(frame, 2) == "current"
+        reply = client.post("/api/chat", json={"question": "Gói Team giá bao nhiêu một tháng?",
+                                               "session": "khach-1",
+                                               "min_index": reply["raft_index"]}).json()
+        assert reply["version"] == 2 and "540.000" in reply["answer"], reply
+
+        # a bad build: the trial room's answers are garbled, the hard checks revoke it
+        bad = client.post("/api/release/demo", json={"variant": "bad"}).json()
+        assert bad["version"] == 3 and bad["expect"] == "fail"
+        frame = wait_release(client, 3, ("current", "dead"))
+        assert _release_state(frame, 3) == "dead"
+        row = next(r for r in frame["releases"] if r["version"] == 3)
+        assert row["judge"]["verdict"] == "fail" and row["revoked"]["by"] == "validator"
+        assert row["demo"]["variant"] == "bad" and row["notes"]
+        good = next(r for r in frame["releases"] if r["version"] == 2)
+        assert good["judge"]["verdict"] == "pass" and good["current"]
+        versions = {v["version"]: v for v in frame["raft"]["versions"]}
+        assert versions[2]["notes"] and versions[2]["published_at"]
+        reply = client.post("/api/chat", json={"question": "Gói Pro có tốc độ bao nhiêu?",
+                                               "session": "khach-2"}).json()
+        assert reply["version"] == 2 and "<unk>" not in reply["answer"]  # customers never see v3
+
+        # every release has its own trace, told as beats
+        traces = client.get("/api/traces").json()["traces"]
+        assert [t["version"] for t in traces if t["kind"] == "release"][:3] == [3, 2, 1]
+        story = client.get("/api/story", params={"release": 2}).json()
+        assert story["kind"] == "release" and story["version"] == 2 and story["beats"]
+        assert any(b["ph"].startswith("decide:") for b in story["beats"])
+        assert client.get("/api/story", params={"release": 99}).status_code == 404
+        window = client.get("/api/story", params={"since": time.time() * 1000 - 120_000}).json()
+        assert window["kind"] == "window" and window["events"] > 0 and window["beats"]
+
+
+def test_sim_manual_approval_and_isolating_the_raft_leader():
+    with TestClient(create_app("sim")) as client:
+        assert client.post("/api/action/approve", json={}).status_code == 409  # nothing on trial
+        assert client.post("/api/release/demo", json={"variant": "good"}).status_code == 200
+        wait_release(client, 1, ("current",))
+
+        # no verdict (judge unreachable): the version waits in the trial room until approved
+        assert client.post("/api/action/block_judge", json={"blocked": True}).status_code == 200
+        assert client.post("/api/release/demo", json={"variant": "good"}).json()["version"] == 2
+        wait_release(client, 2, ("trial",))
+        approved = client.post("/api/action/approve", json={})
+        assert approved.status_code == 200 and approved.json()["version"] == 2, approved.text
+        frame = wait_release(client, 2, ("current",))
+        row = next(r for r in frame["releases"] if r["version"] == 2)
+        assert row["approval"]["judge"] == "operator"
+        assert client.post("/api/action/block_judge", json={"blocked": False}).status_code == 200
+
+        # isolate the Raft leader: the other two elect a new one; only that node is cut
+        old = next(o["id"] for o in frame["origins"] if o["leader"])
+        cut = client.post("/api/action/isolate_raft_leader", json={})
+        assert cut.status_code == 200 and cut.json()["node"] == old, cut.text
+        frame = wait_frame(client, lambda f: any(o["leader"] and o["id"] != old for o in f["origins"]),
+                           20, "a new Raft leader")
+        assert frame["isolated"] == [old]
+        assert [o["id"] for o in frame["origins"] if o["cut"]] == [old]
+        assert not any(p["cut"] for p in frame["peers"])
+        # a release still goes through while the old leader is cut off
+        published = client.post("/api/release/demo", json={"variant": "price"})
+        assert published.status_code == 200 and published.json()["version"] == 3, published.text
+        wait_release(client, 3, ("current",), 90)
+        assert client.post("/api/action/isolate", json={"node": "nope"}).status_code == 404
+        assert client.post("/api/action/heal", json={}).status_code == 200
+        frame = client.get("/api/state").json()
+        assert frame["isolated"] == [] and not any(o["cut"] for o in frame["origins"])
+        assert client.post("/api/action/isolate", json={"node": "B2"}).json()["isolated"] == ["B2"]
+        assert [p["id"] for p in client.get("/api/state").json()["peers"] if p["cut"]] == ["B2"]
+        assert client.post("/api/action/isolate", json={"node": "B2", "on": False}).json()["isolated"] == []

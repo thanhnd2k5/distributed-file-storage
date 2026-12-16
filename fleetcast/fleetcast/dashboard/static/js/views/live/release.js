@@ -1,0 +1,257 @@
+/**
+ * Release lifecycle read from a live frame, shared by "Quản trị phát hành" (admin.js) and
+ * "Hệ thống" (system.js).
+ *
+ *   releases(f)        → every version (newest first) with its stage, five-step stepper, verdict and notes
+ *   inFlight(list)     → the one release still on its way (Raft allows one at a time) or null
+ *   current(list)      → the current release or null
+ *   fleetOn(f, v)      → { machines, alive, gateways } running / serving v
+ *   remember(v, info)  → keep notes/kind/variant of a release this browser published
+ *   act(name, body)    → POST /api/action/{name} with friendly errors → { ok, data, error }
+ *
+ * Stages: uploaded → trial → judging → approved → barrier → current (→ retired), or revoked.
+ */
+import { toast } from "../../core.js";
+
+export const STAGE_WORD = {
+  uploaded: "Đã tải lên", trial: "Đang thử", judging: "Đang chấm", approved: "Đã duyệt",
+  barrier: "Đang chốt", current: "Hiện hành", retired: "Đã thay", revoked: "Đã thu hồi",
+};
+export const IN_FLIGHT = new Set(["uploaded", "trial", "judging", "approved", "barrier"]);
+export const KIND_WORD = { model: "Mô hình", container: "Container", images: "Ảnh", files: "Tệp", data: "Dữ liệu" };
+const JUDGING = new Set(["reading", "asking", "judging", "judged", "decided", "no_verdict"]);
+
+/* ------------------------------------------------------------ notes memory */
+
+const NOTES_KEY = "fc-release-notes";
+const SEEN_KEY = "fc-release-seen";
+const notes = load(NOTES_KEY);
+const seen = load(SEEN_KEY);
+
+function load(key) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || "{}");
+    return v && typeof v === "object" ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+function store(key, obj) {
+  const keys = Object.keys(obj);
+  if (keys.length > 80) for (const k of keys.slice(0, keys.length - 80)) delete obj[k];
+  try { localStorage.setItem(key, JSON.stringify(obj)); } catch { /* private mode */ }
+}
+
+/** Remember what this browser knows about a release it published ({notes, kind, variant}). */
+export function remember(v, info, index = 0) {
+  if (!v) return;
+  const k = index ? `${v}@${index}` : `${v}@?`;
+  notes[k] = Object.assign({}, notes[k] || {}, info);
+  store(NOTES_KEY, notes);
+}
+
+function notesFor(f, v, index) {
+  const list = Array.isArray(f.releases) ? f.releases : [];
+  const fromFrame = list.find((r) => r && Number(r.version) === v);
+  const up = f.upload && f.upload.last;
+  const fromUpload = up && up.version === v && (!up.raft_index || !index || up.raft_index === index) ? up : null;
+  const mine = notes[`${v}@${index}`] || notes[`${v}@?`] || null;
+  if (mine && !notes[`${v}@${index}`] && index) {  // pin a fresh publish to its Raft index
+    notes[`${v}@${index}`] = mine;
+    delete notes[`${v}@?`];
+    store(NOTES_KEY, notes);
+  }
+  const src = fromFrame || fromUpload || mine || {};
+  return { notes: String(src.notes || src.note || ""), variant: src.variant || "", source: src };
+}
+
+/** Wall-clock ms when this browser first saw version v (created at Raft index). */
+function seenAt(v, index) {
+  const k = `${v}@${index}`;
+  if (!seen[k]) {
+    seen[k] = Date.now();
+    store(SEEN_KEY, seen);
+  }
+  return seen[k];
+}
+
+/* -------------------------------------------------------------- lifecycle */
+
+function txOf(raft, v) {
+  if (raft.open_tx && raft.open_tx.version === v) return raft.open_tx;
+  if (raft.last_tx && raft.last_tx.version === v) return raft.last_tx;
+  return null;
+}
+
+/** Five steps for one release: [{id, title, sub, state: done|active|error|""}]. */
+function stepsOf(r, f) {
+  const raft = f.raft || {};
+  const idx = (n) => (n > 0 ? `#${n}` : "");
+  const s = [
+    { id: "up", title: "Tải lên", sub: idx(r.index) },
+    { id: "trial", title: "Phòng thử", sub: r.trialIndex ? `phòng ${f.trial_group || "A"} · ${idx(r.trialIndex)}` : `phòng ${f.trial_group || "A"}` },
+    { id: "judge", title: "Giám khảo", sub: "" },
+    { id: "tpc", title: "Rào sẵn sàng", sub: "" },
+    { id: "cur", title: "Hiện hành", sub: "" },
+  ];
+  const dec = r.decided;
+  if (dec) s[2].sub = `${dec.verdict === "pass" ? "ĐẠT" : "TRƯỢT"} ${dec.passed}/${dec.total}`;
+  else if (r.manual) s[2].sub = "duyệt tay";
+  else if (r.eval && r.eval.stage === "no_verdict") s[2].sub = "chưa có phán quyết";
+  else if (r.eval && r.eval.total) s[2].sub = `${r.eval.answered}/${r.eval.total} câu`;
+  const tx = r.tx;
+  if (tx && tx.state === "started") s[3].sub = `${r.ready}/${tx.participants} đủ khối`;
+  else if (tx && tx.state === "commit") s[3].sub = `${tx.participants}/${tx.participants} sẵn sàng`;
+  else if (tx && tx.state === "abort") s[3].sub = "huỷ, mở lại";
+  if (r.stage === "current") s[4].sub = idx(r.stateIndex);
+  else if (r.stage === "retired") s[4].sub = "đã thay";
+
+  if (r.stage === "revoked") {
+    const reached = r.decided || r.eval ? 3 : r.trialIndex ? 2 : 1;
+    const out = s.slice(0, Math.max(reached, 1));
+    out.forEach((x) => { x.state = "done"; });
+    if (dec && dec.verdict !== "pass" && out[2]) out[2].state = "error";
+    const by = r.death ? (r.death.by === "validator" ? "giám khảo" : r.death.by === "operator" ? "người vận hành" : r.death.by || "") : "";
+    out.push({ id: "dead", title: "Thu hồi", sub: [r.death && idx(r.death.index), by].filter(Boolean).join(" · "), state: "error" });
+    return out;
+  }
+  const at = { uploaded: 1, trial: 1, judging: 2, approved: 3, barrier: 3, current: 5, retired: 5 }[r.stage] ?? 0;
+  s.forEach((x, i) => { x.state = i < at ? "done" : i === at ? "active" : ""; });
+  if (r.stage === "uploaded") s[1].sub = "chờ nạp";
+  return s;
+}
+
+const trialSeen = new Map();  // "<v>@<create index>" → Raft index of its trial (the frame forgets it later)
+
+function trialIndexOf(raft, v, index, stage) {
+  const k = `${v}@${index}`;
+  if (raft.trial === v && raft.trial_index > 0) {
+    if (trialSeen.size > 64) trialSeen.delete(trialSeen.keys().next().value);
+    trialSeen.set(k, raft.trial_index);
+  }
+  if (trialSeen.has(k)) return trialSeen.get(k);
+  // the newest release: the last trial index belongs to it when it came after its upload
+  const newest = Math.max(0, ...(raft.versions || []).map((x) => Number(x.version) || 0));
+  return v === newest && stage !== "uploaded" && raft.trial_index > index ? raft.trial_index : 0;
+}
+
+/** Every version of the fleet, newest first, with what the screens show about it. */
+export function releases(f) {
+  if (!f) return [];
+  const raft = f.raft || {};
+  const val = f.validator || {};
+  const peers = f.peers || [];
+  const out = [];
+  for (const row of raft.versions || []) {
+    const v = Number(row.version);
+    if (!v) continue;
+    const death = (raft.deaths || []).find((d) => Number(d.version) === v) || null;
+    const ev = (val.eval || {})[v] || null;
+    const dec = (val.decided || {})[v] || null;
+    const tx = txOf(raft, v);
+    const manual = (raft.approvals || []).includes(v) && !dec;
+    let stage;
+    if (row.state === "dead" || death) stage = "revoked";
+    else if (row.state === "current") stage = "current";
+    else if (row.state === "retired") stage = "retired";
+    else if (row.state === "committing" || (tx && tx.state === "started")) stage = "barrier";
+    else if (row.state === "approved") stage = "approved";
+    else if (row.state === "trial") stage = ev && JUDGING.has(ev.stage) ? "judging" : "trial";
+    else stage = "uploaded";
+    const ready = peers.filter((p) => p.alive && (p.progress || {})[v] && p.progress[v][0] >= p.progress[v][1] && p.progress[v][1] > 0).length;
+    const info = notesFor(f, v, row.index || 0);
+    const r = {
+      v, label: row.label || `v${v}`, kind: row.kind || "", state: row.state, stage,
+      index: row.index || 0, stateIndex: row.state_index || 0,
+      trialIndex: trialIndexOf(raft, v, row.index || 0, stage),
+      eval: ev, decided: dec, death, tx, manual, ready,
+      notes: info.notes, variant: info.variant, at: seenAt(v, row.index || 0),
+      judge: dec ? dec.judge || "" : "",
+      checks: (dec && Array.isArray(dec.checks) && dec.checks.length ? dec.checks : ev && Array.isArray(ev.checks) ? ev.checks : []) || [],
+      reason: dec ? String(dec.reason || "") : death ? String(death.reason || "") : "",
+      error: String(((val.errors || {})[v]) || ""),
+    };
+    r.steps = stepsOf(r, f);
+    out.push(r);
+  }
+  out.sort((a, b) => b.v - a.v || b.index - a.index);
+  return out;
+}
+
+export const inFlight = (list) => list.find((r) => IN_FLIGHT.has(r.stage)) || null;
+export const current = (list) => list.find((r) => r.stage === "current") || null;
+
+/** How much of the fleet runs / serves version v. */
+export function fleetOn(f, v) {
+  const peers = (f && f.peers) || [];
+  const alive = peers.filter((p) => p.alive);
+  return {
+    machines: alive.filter((p) => Number(p.active) === v).length,
+    alive: alive.length,
+    total: peers.length,
+    gateways: ((f && f.gateways) || []).filter((g) => g.alive !== false && Number(g.current) === v).length,
+    gatewaysTotal: ((f && f.gateways) || []).length,
+  };
+}
+
+/** "v3 tải lên #29 → thử ở phòng A → ĐẠT 6/6 → rào 12/12 → chốt #31" as parts [{text, tone, done}]. */
+export function storyLine(r, f) {
+  if (!r) return [];
+  const parts = [{ text: `tải lên #${r.index}`, done: true }];
+  const trialDone = r.stage !== "uploaded";
+  parts.push({ text: `thử ở phòng ${(f && f.trial_group) || "A"}`, done: trialDone, active: r.stage === "trial" || r.stage === "uploaded" });
+  if (r.decided) parts.push({ text: `${r.decided.verdict === "pass" ? "ĐẠT" : "TRƯỢT"} ${r.decided.passed}/${r.decided.total}`, done: true, tone: r.decided.verdict === "pass" ? "good" : "critical" });
+  else if (r.manual) parts.push({ text: "duyệt tay", done: true });
+  else parts.push({ text: r.eval && r.eval.total ? `chấm ${r.eval.answered}/${r.eval.total}` : "chấm", active: r.stage === "judging" });
+  if (r.stage === "revoked") {
+    parts.push({ text: `thu hồi${r.death && r.death.index ? ` #${r.death.index}` : ""}`, done: true, tone: "critical" });
+    return parts;
+  }
+  const tx = r.tx;
+  if (tx && tx.state === "commit") parts.push({ text: `rào ${tx.participants}/${tx.participants}`, done: true });
+  else if (tx && tx.state === "started") parts.push({ text: `rào ${r.ready}/${tx.participants}`, active: true });
+  else parts.push({ text: "rào", active: r.stage === "approved" });
+  if (r.stage === "current" || r.stage === "retired") parts.push({ text: `chốt #${tx && tx.decision_index ? tx.decision_index : r.stateIndex}`, done: true, tone: "good" });
+  else parts.push({ text: "chốt" });
+  return parts;
+}
+
+/* ---------------------------------------------------------------- actions */
+
+function detailOf(data, status) {
+  const d = data && data.detail;
+  if (typeof d === "string" && d) return d;
+  if (Array.isArray(d) && d.length) return d.map((x) => (x && (x.msg || x.message)) || JSON.stringify(x)).join("; ");
+  return status ? `Lỗi ${status}` : "Không gửi được tới máy chủ";
+}
+
+/** POST a JSON body; → { ok, status, data, error } (no toast). */
+export async function postJSON(path, body = {}) {
+  try {
+    const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const text = await res.text().catch(() => "");
+    let data = null;
+    try { data = text ? JSON.parse(text) : {}; } catch { data = null; }
+    return { ok: res.ok, status: res.status, data, error: res.ok ? "" : detailOf(data, res.status) };
+  } catch {
+    return { ok: false, status: 0, data: null, error: "Không gửi được tới máy chủ" };
+  }
+}
+
+/**
+ * Run an operator action and toast the outcome. A route or action the server does not have yet gives
+ * "Máy chủ chưa hỗ trợ …" instead of a raw 404.
+ */
+export async function act(name, body, okText, what) {
+  const path = name.startsWith("/") ? name : `/api/action/${name}`;
+  const r = await postJSON(path, body);
+  if (r.ok) {
+    if (okText) toast(typeof okText === "function" ? okText(r.data || {}) : okText, "good");
+  } else if (r.status === 404 && (/unknown action|not found/i.test(r.error) || !r.data || r.data.detail === "Not Found")) {
+    toast(`Máy chủ chưa hỗ trợ ${what || name}`, "warning");
+  } else {
+    toast(r.error, "critical");
+  }
+  return r;
+}

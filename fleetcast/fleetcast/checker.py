@@ -57,7 +57,7 @@ NAMES = {
 }
 
 FAULT_EVENTS = {"node_killed", "node_restarted", "partition", "heal", "fault_set", "slow",
-                "judge_blocked"}
+                "judge_blocked", "isolate"}
 
 
 @dataclass

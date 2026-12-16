@@ -11,3 +11,4 @@ deploy/.env
 keys/
 deploy/models/
 *.gguf
+context/

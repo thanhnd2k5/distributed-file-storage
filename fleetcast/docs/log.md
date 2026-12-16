@@ -120,7 +120,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `judge_blocked` | `blocked` | mốc gây lỗi cho I4 |
 | `judge_switched` | `judge` | |
 | `pair_collected` | `version`, `count`: một cặp lưu lượng nhân đôi, chỉ đếm | |
-| `eval_answers` | `version`, `answered`, `total` | |
+| `eval_answers` | `version`, `answered`, `total`, `stopped` (bộ câu `fail_fast` ngừng hỏi ở lỗi kiểm cứng đầu tiên) | |
 | `eval_set_invalid` | `version`, `error`: gói không có bộ câu hỏi hợp lệ; kết luận là `fail` với `decided_by="eval_set"` | |
 | `judge_start` | `version`, `cases`, `judge` | |
 | `judge_verdict` | `version`, `verdict`, `reason`, `judge`, `score`, `passed`, `total`, `decided_by` (`hard_checks` hoặc `judge`) | |
@@ -137,6 +137,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `node_killed` / `node_restarted` | `target` | I2/I3/I4 cuối lượt bỏ qua máy kết thúc ở trạng thái bị giết; mốc gây lỗi cho I4 |
 | `partition` | `group`, `side`, `others` | mốc gây lỗi cho I4 |
 | `heal` | | mốc gây lỗi cho I4 |
+| `isolate` | `target`, `on` | node bị cắt khỏi mọi node khác (dashboard sim); mốc gây lỗi cho I4. Ở live, mỗi node ghi `fault_set` với `block` / `unblock_all` |
 
 - Hai sự kiện `node_killed` và `node_restarted` chỉ có trong simulator. Trên Docker không ai ghi
   chúng; xem mục 4.

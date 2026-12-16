@@ -808,7 +808,75 @@ chỉ số mới.
 | `images` | `catalog`, `files` (đủ file), `format` (PNG giải mã toàn bộ và kiểm CRC; JPEG/WebP kiểm phần đầu; cạnh 64–4096; ≤ 3,75 MB vì API ảnh nhận tối đa 5 MB base64), `not_blank` (PNG có một màu chiếm > 99,5%) | một mục mỗi sản phẩm: ảnh có đúng mô tả không. Tối đa 8 ảnh mỗi lượt, ảnh mới hoặc đổi trước; ảnh không lấy mẫu có `pass: null` |
 | `files` | `limits`, `text` (UTF-8, không NUL, JSON hợp lệ), `secrets` (như trên, theo dòng) | `notes_match`, `no_secrets`, `safe_settings`, `not_broken`. Tài liệu ≤ 30 KB: diff với cùng đường dẫn ở bản hiện hành nếu cùng loại, nếu không thì 200 dòng đầu mỗi file văn bản |
 
-## 12. Dashboard: tải lên và chấm (chỉ chế độ sim, `fleetcast/dashboard/uploads.py`)
+## 12. Dashboard: bảng điều khiển người vận hành, khách hàng, tải lên (`fleetcast/dashboard/`)
+
+**Thay đổi so với bản trước (để giao diện cập nhật):**
+
+- Tải lên (`/api/upload*`) chạy được ở **cả sim lẫn live**; `available` luôn `true`. Ở live, lệnh
+  được ký bằng khóa người vận hành mà dashboard giữ (`FLEETCAST_OPERATOR_KEY_FILE`, secret
+  `operator_key`). Thiếu khóa thì 503.
+- Các lệnh `approve`, `revoke`, `rollback` chạy được ở live (trước đây trả 400). `approve` mới, có
+  ở cả hai chế độ.
+- Thêm lỗi `isolate` và `isolate_raft_leader`; `heal` ở live giờ gỡ bảng chặn của **mọi** node.
+- `GET /api/story` nhận thêm `?release=`, `?id=`, `?since=`. Không tham số thì như cũ.
+- Khung trạng thái thêm `releases`, `chatbot`, `isolated`, `traces`, `operator`, `demo`; cờ `cut`
+  có thêm ở `origins[]`, `gateways[]`, `validator`; `raft.versions[]` thêm `notes`, `published_at`;
+  `trace` thêm `kind`, `version`, `title`. Không trường cũ nào đổi nghĩa.
+
+**Route mới và route đổi**
+
+| Route | Thân | Trả |
+| --- | --- | --- |
+| `POST /api/release/demo` | `{variant: "good"\|"price"\|"bad", approve?: bool}` | Phát bản kế tiếp của trợ lý Mây Ngàn (công ty hư cấu, `fleetcast/chatbot.py`), dựng trên file của bản hiện hành. `{ok, version, notes, variant, first, style, style_title, prices, changes, expect: "pass"\|"fail", eval_profile, bytes, files, sent_chunks, skipped_chunks, raft_index, previous, judge}`. 400 biến thể lạ; 409 khi có bản đang bay, đang chạy cảnh, không có leader; 503 khi thiếu khóa người vận hành (live) |
+| `POST /api/action/approve` | `{version?, reason?}` | Duyệt tay có chữ ký bản đang ở phòng thử (mặc định: `raft.trial`). `{ok, action, version, raft_index}`. 409 khi không có bản ở `trial` |
+| `POST /api/action/revoke` | `{version?, reason?}` | Như trước; nay chạy ở live. Mặc định: bản đang bay |
+| `POST /api/action/rollback` | `{to?, approve?: bool = true}` | Như trước; nay chạy ở live. Trả thêm `to`, `version`, `raft_index` |
+| `POST /api/action/isolate` | `{node, on: bool = true}` | Cắt `node` khỏi **mọi** node khác bằng bảng chặn trong code ở cả hai đầu (kho gốc, máy, cổng, validator); dashboard vẫn nói chuyện được với nó. `on: false` nối lại (các node khác đang bị cô lập vẫn bị cô lập). `{ok, action, node, isolated: [id], unreachable: [id]}`. 404 node lạ; 502 khi chính node đó không trả lời. Không dùng socket Docker |
+| `POST /api/action/isolate_raft_leader` | `{}` | Cô lập node đang là leader Raft (node tự nhận là leader với nhiệm kỳ cao nhất). Trả như `isolate`, `node` là leader cũ. 409 khi không có leader |
+| `POST /api/action/heal` | `{}` | Gỡ mọi cắt mạng: sim xoá bảng chặn; live gửi `unblock_all` tới mọi node. `isolated` về `[]` |
+| `POST /api/chat` | `{question, session, min_index?, gateway?}` | Câu hỏi của một khách thật qua cổng (cookie `min_index` do client giữ). `{answer, version, served_by, gateway, raft_index, ms, tried}` hoặc `{error: {gateway, code, message}, tried, ms}`. Live chờ tối đa 60 s mỗi cổng |
+| `GET /api/story` | | Lần chạy hiện tại hoặc gần nhất (cảnh **hoặc** thao tác người vận hành) dưới dạng nhịp. Thêm `kind` (`scene`\|`release`\|`fault`\|`window`) và `version` |
+| `GET /api/story?release=<v>` | | Dấu vết gần nhất của lần phát hành bản v (8 dấu vết gần nhất được giữ). 404 nếu đã bị đẩy ra |
+| `GET /api/story?id=<id>` | | Dấu vết theo `id` (xem `traces`) |
+| `GET /api/story?since=<epoch ms>` | | Mọi sự kiện được ghi từ lúc đó (tối đa 15 phút trước, 20 000 sự kiện), dựng lại thành nhịp ngay khi gọi. Thêm `since`, `events`. Thẻ máy bắt đầu từ trạng thái **hiện tại** của đội máy |
+| `GET /api/traces` | | `{traces: [{id, kind, title, version, status, started, ended}]}`, mới nhất trước |
+
+Mỗi thao tác người vận hành (phát hành, tải lên, duyệt, thu hồi, quay lui, cô lập, nối mạng) tự
+mở một dấu vết khi không có cảnh nào chạy. Thao tác trong lúc một bản đang phát (vd. cô lập leader)
+thành một bước của dấu vết bản đó. Dấu vết phát hành dừng 6 s sau khi bản thành `current`/`dead`;
+dấu vết lỗi dừng sau 25 s. Ở live, mỗi sự kiện được đặt thời gian theo `ts` của chính nó (log tới
+trễ theo lô 0,5 s) và sự kiện ghi trước lúc mở dấu vết bị bỏ.
+
+**Trường mới của khung trạng thái**
+
+| Trường | Nội dung |
+| --- | --- |
+| `releases[]` | Mới nhất trước, tối đa 12: `{version, label, state, kind, notes, bytes, index, state_index, current, trial, rollback_of, published_at, judge: {stage, answered, total, verdict, by, score, passed, of, reason, decided_by, failed: [{id, why}], checks: [...], error}, approval, revoked: {reason, by, index}\|null, demo: {variant, expect, changes}\|null}`. `judge.stage`: `waiting`, `asking`, `judging`, `no_verdict`, `judged`, `decided`. `demo` chỉ có với bản phát bằng `/api/release/demo` từ dashboard này |
+| `chatbot` | Thẻ công ty cho trang khách: `{name, full, product, hotline, hours, fictional: true, version, style, style_title, company_release, plans: [{id, name, speed_mbps, for, price}], suggestions: [câu hỏi]}`. `price` lấy từ `data/prices.json` của bản hiện hành (đọc qua kho gốc, cập nhật khi bản hiện hành đổi) |
+| `isolated` | Danh sách node đang bị cô lập |
+| `origins[].cut`, `gateways[].cut`, `validator.cut` | Node đó đang bị cô lập. `peers[].cut` như cũ (cắt phòng hoặc cô lập); cặp chặn của một lần cô lập chỉ đánh dấu node bị cô lập |
+| `raft.versions[].notes`, `.published_at` | Ghi chú phát hành (từ manifest đã ký) và lúc dashboard này thấy bản đó lần đầu (epoch ms; Raft không có đồng hồ) |
+| `traces` | Như `GET /api/traces` |
+| `trace` | Thêm `kind`, `version`, `title` |
+| `operator` | `{ready, error}`: dashboard có khóa người vận hành không (sim luôn `ready`) |
+| `demo` | `{variants: ["good","price","bad"], busy, eval_profile}` |
+
+**Cấu hình chạy demo thật** (môi trường, `deploy/compose.demo.yml`)
+
+| Biến | Ai đọc | Ý nghĩa |
+| --- | --- | --- |
+| `FLEETCAST_EVAL_PROFILE` | dashboard | Bộ câu hỏi của bản demo: `full` (10 câu, mặc định) hoặc `demo` (6 câu, `fail_fast`) |
+| `FLEETCAST_DEMO_WEIGHTS_MB` | dashboard (live) | Cỡ adapter giả trong bản demo (mặc định 64) |
+| `FLEETCAST_EVAL_MIN_CASES` | validator | Bộ câu hỏi nhỏ nhất validator nhận (mặc định 10; demo 5). Là cấu hình của validator, không phải của gói: gói không tự hạ được ngưỡng kiểm của mình |
+| `FLEETCAST_EVAL_PARALLEL` | validator | Số câu hỏi chấm gửi cùng lúc (mặc định 2) |
+| `FLEETCAST_MIRROR_FRACTION` | cổng | Ghi đè `mirror_fraction` của spec (demo 0,2) |
+| `LLAMA_MAX_TOKENS`, `LLAMA_TIMEOUT` | máy chạy ứng dụng | Giới hạn câu trả lời của mô hình thật (demo 120 token, 60 s) |
+
+Bộ câu hỏi có `"fail_fast": true`: lỗi kiểm cứng đầu tiên ở bất kỳ câu nào là `fail` (validator
+ngừng hỏi; các câu chưa hỏi là "chưa chấm" và không tính là đạt). Đây là luật chặt hơn, không lỏng
+hơn, nên gói được tự chọn.
+
+**Tải lên** (như trước, nay ở cả hai chế độ)
 
 | Route | Thân | Trả |
 | --- | --- | --- |
@@ -821,7 +889,7 @@ chỉ số mới.
   nguyên byte config); toàn ảnh PNG/JPEG/WebP (theo byte đầu) → `images` (cần mô tả từng ảnh);
   còn lại → `files`. `kind: "files"` ép mọi thứ thành gói files.
 - Gói thành bản kế tiếp, phát hành không duyệt tay, rồi đi qua phòng thử và validator như mọi
-  bản, với giám khảo đang chọn (không bao giờ tự bật Claude). Đội máy đang chạy loại khác thì
+  bản (ở live: ký bằng khóa người vận hành của dashboard), với giám khảo đang chọn (không bao giờ tự bật Claude). Đội máy đang chạy loại khác thì
   không có bản cũ cùng loại để so (`note` nói rõ); không cần dựng lại đội máy.
 - Khung trạng thái có `upload: {staged, kind, last}`; tiến độ chấm xem ở `raft.versions[].kind`,
   `validator.eval[v]` và `validator.decided[v].checks`.
@@ -849,6 +917,14 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.3**, demo thật trên Docker (không đổi dây gRPC, không đổi lệnh Raft): dashboard live có đủ lệnh
+người vận hành (tải lên, `/api/release/demo`, `approve`, `revoke`, `rollback`), lỗi `isolate` /
+`isolate_raft_leader`, dấu vết cho mọi thao tác (`/api/story?release=|id=|since=`, `/api/traces`);
+khung thêm `releases`, `chatbot`, `isolated`, `operator`, `demo`, `traces`, `raft.versions[].notes`
+và `published_at` (mục 12). Bộ câu hỏi thêm `fail_fast`; validator đọc `FLEETCAST_EVAL_MIN_CASES`,
+`FLEETCAST_EVAL_PARALLEL`; cổng đọc `FLEETCAST_MIRROR_FRACTION`; giám khảo Claude ghim `id` các câu
+bằng `enum`; sự kiện `isolate` (sim) là một lỗi với bất biến I4.
 
 **v2.2**, theo bản soát lỗi thiết kế 16/12/2026: `StateReply.lease_ms` (lease đọc của cổng); mã lỗi
 `ORIGIN_UNREACHABLE` của `Gateway/Ask`; `tpc_start` cần ít nhất 2/3 số máy và 1 máy mỗi phòng;

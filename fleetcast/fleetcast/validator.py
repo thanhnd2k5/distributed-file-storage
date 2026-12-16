@@ -37,17 +37,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from typing import Any
 
 from fleetcast.config import ClusterSpec
 from fleetcast.crypto import Signer
 from fleetcast.descriptor import DEFAULT_KIND, DescriptorError
 from fleetcast.evalset import (
+    MIN_CASES,
     Context,
     EvalSet,
     EvalSetError,
     Grade,
     context_from_files,
+    first_hard_failure,
     garbled,
     grade,
     parse_eval_set,
@@ -74,6 +77,13 @@ PRICES_FILE = "data/prices.json"
 PROMPT_FILE = "model/prompt.txt"
 KEEP_PAIRS = 8  # shadow pairs kept per version for the dashboard
 ASK_PARALLEL = 2  # eval questions in flight at once (llama.cpp serves one at a time)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        return default
 
 
 def manifest_of(view: dict[str, Any], version: int) -> dict[str, Any] | None:
@@ -161,6 +171,10 @@ class ValidatorService:
         self.kick = asyncio.Event()
         self.tasks: list[asyncio.Task] = []
         self.running = False
+        # The validator's own settings, never the package's (a package cannot weaken its checks):
+        # the smallest eval set it accepts and how many questions it asks at once.
+        self.min_cases = max(1, _env_int("FLEETCAST_EVAL_MIN_CASES", MIN_CASES))
+        self.ask_parallel = max(1, _env_int("FLEETCAST_EVAL_PARALLEL", ASK_PARALLEL))
 
     # ------------------------------------------------------------- service --
     def handlers(self):
@@ -307,7 +321,7 @@ class ValidatorService:
         except (OriginUnavailable, NetError, RemoteError, ValueError) as exc:
             self._error(version, f"cannot read the package: {exc}")
             return None
-        answers = await self._ask(version, eval_set)
+        answers = await self._ask(version, eval_set, ctx)
         if answers is None:
             return None
         self.stage[version] = "judging"
@@ -380,7 +394,7 @@ class ValidatorService:
             files = {entry["path"]: entry for entry in manifest.get("files", [])}
             if EVAL_FILE not in files:
                 raise EvalSetError(f"the package has no {EVAL_FILE}")
-            eval_set = parse_eval_set(await self._read(files[EVAL_FILE]))
+            eval_set = parse_eval_set(await self._read(files[EVAL_FILE]), self.min_cases)
             prompt = await self._read(files[PROMPT_FILE]) if PROMPT_FILE in files else None
             prices = await self._read(files[PRICES_FILE]) if PRICES_FILE in files else None
             self.packages[version] = (eval_set, context_from_files(eval_set, prompt, prices, notes))
@@ -405,19 +419,29 @@ class ValidatorService:
         return [n.id for n in self.spec.app_hosts()
                 if self.spec.group_of(n.id) == self.spec.trial_group]
 
-    async def _ask(self, version: int, eval_set: EvalSet) -> dict[str, str] | None:
-        """Every eval answer from the trial room, or None (missing ones are asked next round)."""
+    async def _ask(self, version: int, eval_set: EvalSet,
+                   ctx: Context | None = None) -> dict[str, str] | None:
+        """Every eval answer from the trial room, or None (missing ones are asked next round).
+
+        A ``fail_fast`` set stops asking at the first answer that fails a hard check: the
+        answers so far are returned and :func:`grade` fails the version on them.
+        """
         answers = self.answers.setdefault(version, {})
         hosts = self.trial_hosts()
         if not hosts:
             self._error(version, f"no app host in trial room {self.spec.trial_group}")
             return None
+        if ctx is not None and first_hard_failure(eval_set, answers, ctx) is not None:
+            return dict(answers)
         self.stage[version] = "asking"
-        gate = asyncio.Semaphore(ASK_PARALLEL)
+        gate = asyncio.Semaphore(self.ask_parallel)
         timeout = max(self.timing.rpc_timeout * 4, self.timing.judge_timeout)
+        stop = asyncio.Event()
 
         async def ask(index: int, case) -> None:
             async with gate:
+                if stop.is_set():
+                    return
                 start = index % len(hosts)
                 for host in hosts[start:] + hosts[:start]:
                     try:
@@ -431,11 +455,17 @@ class ValidatorService:
                         continue
                     if reply.version == version:
                         answers[case.id] = reply.answer
+                        if ctx is not None and first_hard_failure(eval_set, {case.id: reply.answer},
+                                                                  ctx) is not None:
+                            stop.set()
                         return
 
         await asyncio.gather(*(ask(i, c) for i, c in enumerate(eval_set.cases) if c.id not in answers))
         total = len(eval_set.cases)
-        self.log.emit("eval_answers", version=version, answered=len(answers), total=total)
+        self.log.emit("eval_answers", version=version, answered=len(answers), total=total,
+                      **({"stopped": True} if stop.is_set() else {}))
+        if stop.is_set():
+            return dict(answers)
         if len(answers) < total:
             self._error(version, f"trial room answered {len(answers)}/{total} eval questions")
             return None

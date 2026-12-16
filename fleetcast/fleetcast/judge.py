@@ -211,6 +211,17 @@ SCHEMA = {
     "additionalProperties": False,
 }
 
+
+
+def grade_schema(ids: set[str]) -> dict[str, Any]:
+    """SCHEMA with the case ids pinned by an enum. Seen live with Claude Haiku: a free id such
+    as "Case hotline" (the label the cases are rendered with) voided the run, and the version
+    waited one more retry per miss."""
+    schema = json.loads(json.dumps(SCHEMA))
+    schema["properties"]["cases"]["items"]["properties"]["id"] = {"type": "string", "enum": sorted(ids)}
+    return schema
+
+
 _LANG_NAME = {"en": "English", "vi": "Vietnamese"}
 
 
@@ -422,8 +433,9 @@ class ClaudeJudge(Judge):
 
     async def _run(self, items: list[CaseInput], notes: str, answer_first: bool) -> dict[str, dict]:
         ordered = list(reversed(items)) if answer_first else list(items)
-        return await self._request(SYSTEM_PROMPT, render_cases(ordered, notes, answer_first), SCHEMA,
-                                   "cases", {item.id for item in items})
+        ids = {item.id for item in items}
+        return await self._request(SYSTEM_PROMPT, render_cases(ordered, notes, answer_first),
+                                   grade_schema(ids), "cases", ids)
 
     async def grade(self, items: list[CaseInput], notes: str = "") -> list[Mark]:
         if not items:

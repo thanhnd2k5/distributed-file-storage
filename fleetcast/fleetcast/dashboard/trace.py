@@ -16,6 +16,12 @@ The last trace is kept after its scene ends. It holds
 Times in records and spans are seconds since the scene started; ``started`` and
 ``ended`` are on the backend clock of ``frame["t"]``.
 
+Besides scenes (``kind="scene"``), the dashboard records operator actions the same way
+(``kind`` ``release``: a publish, approval, revocation or rollback, with its ``version``;
+``fault``: an isolation or heal; ``window``: ``GET /api/story?since=``). In live mode the
+events come from tailed log files, late and in batches: with ``epoch_ms`` a trace times
+every event by its own ``ts`` and drops events logged before it started.
+
 It also feeds a ``Story`` (``fleetcast.dashboard.story``): the same events as numbered beats of
 messages and card states, for the Demo screen's "Giải thích" mode (``GET /api/story``).
 """
@@ -61,6 +67,10 @@ class SceneTrace:
     def __init__(self) -> None:
         self.id = 0
         self.n: int | None = None
+        self.kind = "scene"
+        self.version = 0
+        self.epoch_ms: float | None = None
+        self._event_t: float | None = None
         self.title = ""
         self.pace = "normal"
         self.status = "idle"
@@ -82,9 +92,11 @@ class SceneTrace:
     def start(self, n: int, title: str, pace: str, now: Callable[[], float],
               version_of: Callable[[str], int | None], lane_of: Callable[[str], str],
               topology: dict[str, Any] | None = None,
-              snapshot: dict[str, dict[str, Any]] | None = None) -> None:
+              snapshot: dict[str, dict[str, Any]] | None = None, kind: str = "scene",
+              version: int = 0, epoch_ms: float | None = None) -> None:
         self.id += 1
         self.n, self.title, self.pace = n, title, pace
+        self.kind, self.version, self.epoch_ms = kind, int(version or 0), epoch_ms
         self.status, self.active = "running", True
         self._now, self._version_of, self._lane_of = now, version_of, lane_of
         self.started, self.ended = now(), None
@@ -124,7 +136,8 @@ class SceneTrace:
     def head(self) -> dict[str, Any]:
         """The small part every frame carries: enough to know when to page."""
         return {"id": self.id, "n": self.n, "status": self.status, "seq": self.seq,
-                "started": self.started, "ended": self.ended, "pace": self.pace}
+                "started": self.started, "ended": self.ended, "pace": self.pace,
+                "kind": self.kind, "version": self.version, "title": self.title}
 
     def page(self, since: int = 0) -> dict[str, Any]:
         """Records with ``seq > since`` (all kept ones for 0) plus every span."""
@@ -132,6 +145,7 @@ class SceneTrace:
         skip = min(max(0, since - first + 1), len(self.records))
         return {
             "id": self.id, "n": self.n, "title": self.title, "status": self.status, "pace": self.pace,
+            "kind": self.kind, "version": self.version,
             "started": self.started, "ended": self.ended, "seq": self.seq, "first": first,
             "records": list(islice(self.records, skip, None)),
             "spans": [dict(span, src=dict(span["src"])) for span in self.spans.values()],
@@ -142,6 +156,7 @@ class SceneTrace:
         now = self._t() if self.active else (round((self.ended or 0) - (self.started or 0), 3)
                                               if self.started is not None else 0.0)
         return {"id": self.id, "n": self.n, "title": self.title, "status": self.status, "pace": self.pace,
+                "kind": self.kind, "version": self.version,
                 "started": self.started, "ended": self.ended, "now": now, "rev": self.story.rev,
                 **self.story.build()}
 
@@ -160,6 +175,17 @@ class SceneTrace:
     def on_event(self, event: dict[str, Any]) -> None:
         if not self.active:
             return
+        if self.epoch_ms is not None and event.get("ts") is not None:
+            offset = (float(event["ts"]) - self.epoch_ms) / 1000
+            if offset < -0.5:
+                return  # logged before this trace started (live logs arrive late)
+            self._event_t = round(max(0.0, offset), 3)
+        try:
+            self._on_event(event)
+        finally:
+            self._event_t = None
+
+    def _on_event(self, event: dict[str, Any]) -> None:
         ev = event.get("ev", "")
         node = str(event.get("node", "?"))
         try:
@@ -184,6 +210,8 @@ class SceneTrace:
 
     # ------------------------------------------------------------ helpers --
     def _t(self) -> float:
+        if self._event_t is not None:
+            return self._event_t
         return round(self._now() - (self.started or 0.0), 3)
 
     def _add(self, lane: str, ev: str, node: str, text: str, **extra: Any) -> dict[str, Any]:
@@ -399,6 +427,12 @@ class SceneTrace:
     def _ev_heal(self, node: str, e: dict[str, Any]) -> None:
         self._add("fleet", "heal", node, "Nối lại mạng")
 
+    def _ev_isolate(self, node: str, e: dict[str, Any]) -> None:
+        target = e.get("target", "")
+        on = bool(e.get("on", True))
+        text = f"Cô lập {target}: mọi node khác cắt đường tới nó" if on else f"Nối lại mạng cho {target}"
+        self._add(self._lane(target), "isolate", target, text, fault=on, ids=[target])
+
     def _ev_slow(self, node: str, e: dict[str, Any]) -> None:
         target = e.get("target", "")
         on = e.get("on", True)
@@ -406,6 +440,8 @@ class SceneTrace:
                   fault=bool(on), ids=[target])
 
     def _ev_fault_set(self, node: str, e: dict[str, Any]) -> None:
+        if (e.get("block") or e.get("unblock_all")) and "target" not in e:
+            return  # a node's own block-table update (live isolate/heal): told by isolate / heal
         target = e.get("target", "")
         if "stall" in e:
             text = f"{'Làm kẹt' if e.get('stall') else 'Gỡ kẹt'} {target}"

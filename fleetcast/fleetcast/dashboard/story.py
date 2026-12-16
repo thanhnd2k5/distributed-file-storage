@@ -1403,6 +1403,21 @@ class Story:
             },
         )
 
+    def _on_isolate(self, node: str, e: dict[str, Any], t: float) -> None:
+        target = str(e.get("target") or "")
+        if target not in self.model:
+            return
+        on = bool(e.get("on", True))
+        state = self.model.get(target, {})
+        role = ""
+        if state.get("kind") == "origin" and state.get("role") == "leader":
+            role = "leader Raft"
+        elif state.get("lead"):
+            role = f"trưởng phòng {state.get('room')}"
+        self._fault(t, "isolated" if on else "rejoined", target, {"cut": on},
+                    "bị cô lập: không node nào nói chuyện được với nó" if on else "được nối lại mạng",
+                    role=role)
+
     def _on_heal(self, node: str, e: dict[str, Any], t: float) -> None:
         cut = [n for n, s in self.model.items() if s.get("cut")]
         self._item(
@@ -2371,6 +2386,19 @@ class StoryBuilder:
             )
         if kind == "heal":
             return "Nối lại mạng", ""
+        if kind == "isolated":
+            if role == "leader Raft":
+                return (
+                    f"Cô lập {node} (leader Raft) khỏi mạng",
+                    "Hai nút kho gốc còn lại vẫn là đa số: chúng bầu leader mới với nhiệm kỳ cao hơn; "
+                    "leader cũ không chốt được gì vì không còn ai xác nhận",
+                )
+            return (
+                f"Cô lập {node}" + (f" ({role})" if role else "") + " khỏi mạng",
+                "Bảng chặn trong code ở cả hai đầu: máy vẫn chạy nhưng không ai nói chuyện được với nó",
+            )
+        if kind == "rejoined":
+            return f"Nối lại mạng cho {node}", "Node quay lại hỏi Raft và theo chỉ số mới nhất"
         if kind == "upload_interrupted":
             return (
                 "Người phát hành đứt kết nối giữa lúc tải lên",

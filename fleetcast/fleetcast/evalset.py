@@ -66,6 +66,9 @@ class EvalSet:
     threshold: float
     cases: tuple[Case, ...]
     digest: str  # SHA-256 of eval/cases.json, recorded in the signed verdict
+    # Stricter grading for short sets: the first hard-check failure of any case fails the
+    # version, and the validator stops asking (``grade`` accepts the answers so far).
+    fail_fast: bool = False
 
     @property
     def allowed_failures(self) -> int:
@@ -73,10 +76,13 @@ class EvalSet:
 
 
 def parse_eval_set(data: bytes, min_cases: int = MIN_CASES) -> EvalSet:
+    """``min_cases`` is the validator's own setting (``FLEETCAST_EVAL_MIN_CASES``), never the
+    package's: a package cannot make its own eval set smaller than the validator accepts."""
     try:
         doc = json.loads(data.decode("utf-8"))
         lang = str(doc["lang"])
         threshold = float(doc.get("threshold", DEFAULT_THRESHOLD))
+        fail_fast = bool(doc.get("fail_fast", False))
         cases = tuple(
             Case(
                 id=str(c["id"]), kind=str(c.get("kind", "fact")), question=str(c["q"]),
@@ -98,7 +104,7 @@ def parse_eval_set(data: bytes, min_cases: int = MIN_CASES) -> EvalSet:
     for case in cases:
         if case.kind == "price" and not case.price_of:
             raise EvalSetError(f"price case {case.id} names no plan")
-    return EvalSet(lang, threshold, cases, hashlib.sha256(data).hexdigest())
+    return EvalSet(lang, threshold, cases, hashlib.sha256(data).hexdigest(), fail_fast)
 
 
 # ------------------------------------------------------------------ context --
@@ -264,16 +270,27 @@ def _summary(results: list[CaseResult], passed: int, total: int, threshold: floa
     return f"{head}. Trượt: " + "; ".join(f"{r.id} ({r.why})" for r in bad[:3]) + more + "."
 
 
+def first_hard_failure(eval_set: EvalSet, answers: dict[str, str], ctx: Context) -> str | None:
+    """The id of an answered case that fails a hard check (fail-fast sets only), else None."""
+    if not eval_set.fail_fast:
+        return None
+    return next((c.id for c in eval_set.cases
+                 if c.id in answers and hard_check(c, answers[c.id], ctx)), None)
+
+
 async def grade(eval_set: EvalSet, answers: dict[str, str], judge, ctx: Context) -> Grade:
-    """Hard checks, then the judge for the remaining cases. ``answers`` covers every case."""
+    """Hard checks, then the judge for the remaining cases. ``answers`` covers every case, except
+    for a ``fail_fast`` set that already has a hard-check failure (the rest is "not graded")."""
     from fleetcast.judge import CaseInput
 
     missing = [c.id for c in eval_set.cases if c.id not in answers]
-    if missing:
+    if missing and first_hard_failure(eval_set, answers, ctx) is None:
         raise ValueError(f"no answer for {missing}")
     results: dict[str, CaseResult] = {}
     to_judge: list[Case] = []
     for case in eval_set.cases:
+        if case.id not in answers:
+            continue
         problems = hard_check(case, answers[case.id], ctx)
         if problems:
             why = ", ".join(WHY[p] for p in problems)
@@ -284,13 +301,17 @@ async def grade(eval_set: EvalSet, answers: dict[str, str], judge, ctx: Context)
     gate = [r for r in results.values() if any(p in GATES for p in r.problems)]
     hard_failed = len(results)
     judge_name = getattr(judge, "name", "judge")
-    if gate or hard_failed > eval_set.allowed_failures:
+    if gate or hard_failed > eval_set.allowed_failures or (eval_set.fail_fast and hard_failed):
         ordered = [results.get(c.id) or CaseResult(c.id, True, "skipped", "chưa chấm")
                    for c in eval_set.cases]
-        passed = total - hard_failed
-        return Grade("fail", passed / total, passed, total, eval_set.threshold,
-                     _summary([r for r in ordered if r.stage != "skipped"], passed, total,
-                              eval_set.threshold, gate),
+        answered = sum(1 for c in eval_set.cases if c.id in answers)
+        # Unasked cases (fail-fast) are not counted as passed.
+        passed = (answered if eval_set.fail_fast else total) - hard_failed
+        reason = _summary([r for r in ordered if r.stage != "skipped"], passed, total,
+                          eval_set.threshold, gate)
+        if eval_set.fail_fast:
+            reason = f"Dừng ở lỗi kiểm cứng đầu tiên ({answered}/{total} câu đã hỏi). {reason}"
+        return Grade("fail", passed / total, passed, total, eval_set.threshold, reason,
                      "hard_checks", "hard_checks", ordered)
     items = [
         CaseInput(c.id, c.question, expected_answer(c, ctx), answers[c.id], ctx.lang, c.kind, c.must)

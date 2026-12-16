@@ -12,6 +12,8 @@
 import { start, subscribe, getFrame, connection, versionColor, setText, el, icon, flash, toast } from "./core.js";
 
 const ROUTES = new Map([
+  ["admin", "Quản trị phát hành"],
+  ["system", "Hệ thống"],
   ["overview", "Tổng quan"],
   ["demo", "Demo"],
   ["releases", "Phát hành"],

@@ -141,3 +141,30 @@ async def rollback(
     return PublishResult(version=version, sent_chunks=0, sent_bytes=0,
                          skipped_chunks=len(manifest["chunks"]),
                          raft_index=result.get("raft_index", 0))
+
+
+async def read_package_file(net: Network, me: str, origins: list[str], timing: Timing,
+                            manifest: dict[str, Any], path: str) -> bytes | None:
+    """One small file of a released version, read from the origin (every chunk re-hashed).
+
+    None when the version has no such file. The dashboard uses it to build the next demo
+    release on top of the current one and to show the chat page the live price table.
+    """
+    from fleetcast.util import sha256_hex
+
+    entry = next((e for e in manifest.get("files", []) if e.get("path") == path), None)
+    if entry is None:
+        return None
+    client = OriginClient(me, net, origins, timing)
+    parts = []
+    for digest in entry["chunks"]:
+        reply = await client.call_any("Origin/GetChunk",
+                                      pb.GetChunkRequest(hash=digest, requester=me),
+                                      timing.rpc_timeout * 4)
+        if sha256_hex(reply.data) != digest:
+            raise ValueError(f"chunk {digest[:12]} of {path} failed its hash check")
+        parts.append(reply.data)
+    data = b"".join(parts)
+    if sha256_hex(data) != entry["sha256"]:
+        raise ValueError(f"{path} does not match its manifest hash")
+    return data

@@ -284,8 +284,23 @@ container). Có thêm hai profile tuỳ chọn:
    - llama.cpp đọc GGUF từ máy chủ; FleetCast phát lời nhắc và bảng giá theo từng bản (xem
      `docs/upgrades.md`).
 
-Phần Docker **chưa được chạy thử** sau các thay đổi: Docker Desktop đang tắt. Chỉ
-`docker compose -f deploy/compose.yml config` đã được kiểm (hợp lệ), với file khóa giả.
+8. **Demo thật (bảng điều khiển, màn hệ thống, chatbot khách hàng).** Kịch bản và cách cài ở
+   [`docs/demo-live.md`](docs/demo-live.md). Một lệnh:
+
+   ```bash
+   python scripts/demo_live.py up      # keygen lần đầu + compose.yml + compose.demo.yml + profile llm
+   ```
+
+   - `deploy/compose.demo.yml` bật mô hình thật cho A4/B4/C4 (`LLAMA_URL=http://llama:8080`, chờ
+     llama khỏe), bộ câu hỏi ngắn (6 câu, dừng ở lỗi kiểm cứng đầu tiên), giám khảo `rules` lúc
+     khởi động, cổng chỉ nhân đôi 20% câu hỏi sang phòng thử.
+   - Dashboard live làm được mọi lệnh người vận hành (tải lên, phát bản demo, duyệt, thu hồi, quay
+     lui) bằng khóa người vận hành trong secret, và lỗi "cô lập" (bảng chặn trong code, không cần
+     socket Docker). "Tắt máy" ở live vẫn là `docker compose -f deploy/compose.yml stop <service>`.
+
+Toàn bộ stack Docker **chưa được chạy thử** trên máy này: Docker Desktop chỉ có 2 CPU và 4 GB
+(`.wslconfig`), dưới mức cần (khoảng 8 CPU, 10 GB). Luồng demo đã chạy hết trên gRPC thật một
+máy (`run --id all`) với llama.cpp thật và dashboard live; `docker compose ... config` hợp lệ.
 
 ## Các lệnh
 

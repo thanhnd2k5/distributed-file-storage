@@ -323,6 +323,12 @@ svg { display: block; flex: none; }
 .nav-item.active svg,
 .nav-item[aria-current="page"] svg { color: var(--text); }
 .nav-label { overflow: hidden; text-overflow: ellipsis; }
+.nav-item .nav-ext { width: 14px; height: 14px; margin-left: auto; color: var(--text-4); }
+.nav-sep { height: 1px; margin: 6px var(--s2); background: var(--border); }
+@media (max-width: 1099.98px) {
+  .nav-item .nav-ext { display: none; }
+  .nav-sep { width: 24px; margin: 6px auto; }
+}
 .nav-dot {
   width: 6px;
   height: 6px;
