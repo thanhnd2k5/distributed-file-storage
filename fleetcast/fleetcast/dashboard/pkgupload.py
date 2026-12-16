@@ -40,6 +40,7 @@ PROMPT, PRICES, EVAL, WEIGHTS, LAYERS = ("model/prompt.txt", "data/prices.json",
 ALLOWED = (PROMPT, PRICES, EVAL, WEIGHTS, LAYERS)
 REQUIRED = (PROMPT, PRICES, EVAL)  # after merging with the current version
 PLANS = ("basic", "pro", "team")
+OPTIONAL_PLANS = ("max",)  # added by the built-in "Bản lọt lưới" and kept by the releases after it
 MAX_TOTAL = 512 * MIB  # all members together, uncompressed
 MAX_BODY = MAX_TOTAL + 4 * MIB  # the request (a stored zip is a little larger than its members)
 MAX_FIELD = 64 * 1024  # a text form field (notes)
@@ -247,7 +248,8 @@ def read_zip(handle: IO[bytes], max_total: int = MAX_TOTAL) -> dict[str, bytes]:
 
 
 def parse_prices(data: bytes) -> dict[str, int]:
-    """``data/prices.json``: exactly the plans basic, pro and team, each a whole number of đồng."""
+    """``data/prices.json``: the plans basic, pro and team (and max, if the fleet has it), each a
+    whole number of đồng."""
     try:
         doc = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -255,11 +257,13 @@ def parse_prices(data: bytes) -> dict[str, int]:
     if not isinstance(doc, dict):
         raise UploadProblem("BAD_PRICES", "data/prices.json phải là một bảng {gói: giá}, ví dụ "
                             '{"basic": 165000, "pro": 300000, "team": 590000}.')
-    if set(doc) != set(PLANS):
-        raise UploadProblem("BAD_PRICES", "data/prices.json phải có đúng ba gói basic, pro, team "
-                            f"(gói hiện có: {', '.join(sorted(map(str, doc))) or 'không có'}).")
+    # Max came with the built-in "Bản lọt lưới"; a "good" release built on top keeps it, and so
+    # does a rollback to such a release. Refusing it made every later upload fail (BAD_PRICES).
+    if not set(PLANS) <= set(doc) <= set(PLANS + OPTIONAL_PLANS):
+        raise UploadProblem("BAD_PRICES", "data/prices.json phải có ba gói basic, pro, team, thêm max "
+                            f"nếu có (gói hiện có: {', '.join(sorted(map(str, doc))) or 'không có'}).")
     prices = {}
-    for plan in PLANS:
+    for plan in [p for p in PLANS + OPTIONAL_PLANS if p in doc]:
         value = doc[plan]
         if isinstance(value, bool) or not isinstance(value, int) or not 1_000 <= value <= 100_000_000:
             raise UploadProblem("BAD_PRICES", f"Giá gói {plan} phải là số nguyên đồng từ 1.000 tới "
@@ -307,8 +311,14 @@ def change_notes(new: dict[str, bytes], old: dict[str, bytes], brought: set[str]
     changes: list[str] = []
     if PRICES in brought and PRICES in old:
         before, after = parse_prices(old[PRICES]), parse_prices(new[PRICES])
-        for plan in PLANS:
-            if before.get(plan) != after.get(plan):
+        for plan in PLANS + OPTIONAL_PLANS:
+            if before.get(plan) == after.get(plan):
+                continue
+            if plan not in before:
+                changes.append(f"thêm gói {plan.capitalize()} {format_price(after[plan], 'vi')} đồng/tháng")
+            elif plan not in after:
+                changes.append(f"bỏ gói {plan.capitalize()}")
+            else:
                 changes.append(f"gói {plan.capitalize()} {format_price(after[plan], 'vi')} đồng/tháng "
                                f"(trước đây {format_price(before[plan], 'vi')})")
         if changes:

@@ -201,16 +201,33 @@ def upload_zip(files: dict[str, bytes], notes: str, approve: bool) -> dict:
 
 
 def set_pro(pro: int) -> None:
-    """Make the current version quote ``pro`` đồng for Pro: a price-only release, approved by the
-    operator (no judge call), that becomes current through the normal barrier."""
+    """Make the current version quote ``pro`` đồng for Pro, with the three standard plans only: a
+    release approved by the operator (no judge call) that becomes current through the normal
+    barrier. A Max plan left by an earlier "Bản lọt lưới" (kept by the releases built on it and by
+    rollbacks to them) is dropped, so scenario 3's leaky release really adds Max."""
+    sys.path.insert(0, str(ROOT))
+    from fleetcast import chatbot  # noqa: PLC0415 - only this command needs the package
+
     current = api("GET", "/api/release/current")
-    prices = json.loads((current.get("text") or {}).get("data/prices.json") or "{}")
-    if prices.get("pro") == pro:
+    text = current.get("text") or {}
+    prices = json.loads(text.get("data/prices.json") or "{}")
+    if prices.get("pro") == pro and set(prices) == set(chatbot.START_PRICES):
         print(f"v{current['version']} already quotes Pro {pro:,} đồng".replace(",", "."))
         return
-    prices["pro"] = pro
-    reply = upload_zip({"data/prices.json": (json.dumps(prices, sort_keys=True) + "\n").encode()},
-                       f"Bản gốc của buổi demo: gói Pro {pro:,} đồng/tháng.".replace(",", "."), True)
+
+    def raw(path: str) -> bytes | None:
+        value = text.get(path)
+        return value.encode("utf-8") if isinstance(value, str) else None
+
+    bot = chatbot.state_from_files(raw("model/prompt.txt"), raw("data/prices.json"),
+                                   raw("model/layers.json"))
+    clean = {plan: int(prices.get(plan) or price) for plan, price in chatbot.START_PRICES.items()}
+    clean["pro"] = pro
+    files = {"data/prices.json": (json.dumps(clean, sort_keys=True) + "\n").encode()}
+    if bot.get("company"):  # a Mây Ngàn prompt lists the plans: write it for these three
+        files["model/prompt.txt"] = chatbot.prompt_text(bot["style"], clean).encode("utf-8")
+    reply = upload_zip(files, f"Bản gốc của buổi demo: gói Pro {pro:,} đồng/tháng.".replace(",", "."),
+                       True)
     version = reply["version"]
     shown = f"{pro:,}".replace(",", ".")
     print(f"v{version}: Pro = {shown} đồng (approved by the operator), waiting for it to become current")

@@ -78,10 +78,14 @@ def test_zip_members_are_checked_before_anything_is_read():
 
 def test_price_table_and_member_contents():
     assert parse_prices(PRICES)["pro"] == 300000
+    # Max (from "Bản lọt lưới") stays allowed: releases after it and rollbacks to them carry it
+    assert parse_prices(b'{"basic": 165000, "max": 450000, "pro": 300000, "team": 590000}')["max"] == 450000
     for body, word in ((b"[1, 2]", "bảng"), (b'{"basic": 1000, "pro": 2000}', "ba gói"),
                        (b'{"basic": 165000, "pro": "300000", "team": 590000}', "pro"),
                        (b'{"basic": 165000, "pro": true, "team": 590000}', "pro"),
                        (b'{"basic": 165000, "pro": -5, "team": 590000}', "pro"),
+                       (b'{"basic": 1, "pro": 2, "team": 3, "ultra": 4}', "ba gói"),
+                       (b'{"basic": 165000, "max": "x", "pro": 300000, "team": 590000}', "max"),
                        (b"{oops", "JSON")):
         with pytest.raises(UploadProblem) as err:
             parse_prices(body)
