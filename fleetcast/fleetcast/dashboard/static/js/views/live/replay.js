@@ -107,7 +107,9 @@ const STEP_MS = 1200;   // a stepped hop crosses in this long at 1×
 const MIN_GAP = 0.3;    // play s between two events that really started together
 const MIN_DUR = 1.2;    // play s a hop takes at least, however fast it really was
 const START = -1e-3;    // the play position before the first event
-const MAX_BLOCKS = 60;  // blocks drawn at once while playing (relay and kho gốc first)
+// blocks drawn at once while playing: the current hop, then relay and kho gốc. A viewer follows about four
+// moving things, up to about eight when they move slowly (multiple-object tracking); the list has every hop
+const MAX_BLOCKS = 6;
 
 const groupOf = (e) => (e.type === "hop" && (e.kind === "peer" || e.kind === "push") ? "room" : e.kind);
 const diagramKind = (k) => (k === "relay" ? "cross" : k === "push" ? "peer" : k);
@@ -415,7 +417,7 @@ export function createReplay(opts = {}) {
       items.push(itemOf(i, Math.max(0, (pos - s.P) / s.D), i === cur));
     }
     if (items.length > MAX_BLOCKS) {
-      const rank = (it) => (it.kind === "cross" ? 0 : it.kind === "origin" || it.kind === "upload" ? 1 : 2);
+      const rank = (it) => (it.cur ? -1 : it.kind === "cross" ? 0 : it.kind === "origin" || it.kind === "upload" ? 1 : 2);
       items = items.sort((a, b) => rank(a) - rank(b) || b.p - a.p).slice(0, MAX_BLOCKS);
     }
     if (step) {

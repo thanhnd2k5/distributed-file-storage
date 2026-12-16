@@ -143,9 +143,27 @@ RUN_EVENTS = 4000  # events at most in one recorded run
 RUN_MARKS = 40  # milestones kept per version
 UPLOAD_LEAD = 300.0  # s before the package is in the origin that its upload may have started
 MARK_EVENTS = {"publish", "raft_commit", "judge_verdict", "tpc_phase1", "tpc_votes"}
+PEER_GRACE = 4.0  # s a machine may miss its status polls (busy sending chunks) before the console says "tắt"
 
 
 # ------------------------------------------------------------------ helpers --
+def keep_recent(fresh: dict[str, Any], before: dict[str, Any], heard_at: dict[str, float], now: float,
+                grace: float = PEER_GRACE) -> dict[str, Any]:
+    """The statuses to show: this poll's answers, and for a node that did not answer, its last answer
+    while that is less than ``grace`` s old (a machine busy sending chunks can miss a 1 s poll; the
+    console must not flash it as off). Updates ``heard_at`` (node -> time of its last answer)."""
+    out: dict[str, Any] = {}
+    for node, status in fresh.items():
+        if status is not None:
+            heard_at[node] = now
+            out[node] = status
+        elif before.get(node) is not None and now - heard_at.get(node, float("-inf")) < grace:
+            out[node] = before[node]
+        else:
+            out[node] = None
+    return out
+
+
 def _wall_ms(event: dict[str, Any]) -> float | None:
     """An event's wall-clock time (epoch ms), or None."""
     try:
@@ -2624,7 +2642,9 @@ class LiveBackend(Backend):
         self.offsets: dict[Path, int] = {}
         self.partial: dict[Path, str] = {}
         self.origin_replies: dict[str, Any] = {}
-        self.peer_replies: dict[str, Any] = {}
+        self.peer_replies: dict[str, Any] = {}  # what the console shows (keep_recent)
+        self.peer_polled: dict[str, Any] = {}  # this poll's own answers (a restart is seen here)
+        self.peer_heard: dict[str, float] = {}
         self.validator_status: dict[str, Any] = {}
         self.view: dict[str, Any] = {}
         self.view_reply: Any = None
@@ -2792,8 +2812,10 @@ class LiveBackend(Backend):
                 info["kind"] = str(cached.get("package_kind") or "model")
         peer_ids = [p.id for p in self.spec.peers()]
         statuses = await asyncio.gather(*(self._call(p, "Peer/Status", pb.Empty()) for p in peer_ids))
-        back = [p for p, st in zip(peer_ids, statuses) if st is not None and self.peer_replies.get(p) is None]
-        self.peer_replies = dict(zip(peer_ids, statuses))
+        fresh = dict(zip(peer_ids, statuses))
+        back = [p for p, st in fresh.items() if st is not None and self.peer_polled.get(p) is None]
+        self.peer_polled = fresh
+        self.peer_replies = keep_recent(fresh, self.peer_replies, self.peer_heard, time.monotonic())
         if self.pace_limit and back and self.paced_once:
             # A restarted container forgot the pace (faults live in memory): put it back.
             await asyncio.gather(*(self._pace_one(p) for p in back))

@@ -4,9 +4,11 @@
  * It talks only to POST /api/chat, like a real client of the gateways:
  *   {question, session, min_index} → {answer, version, served_by, gateway, raft_index, ms, tried}
  *                                  | {error: {code, message}, tried, ms}
- * The browser keeps its own session id and its "cookie" (min_index = the highest Raft index of an
- * answer it has seen) in localStorage and sends it back with every question, so a gateway never
- * shows this conversation an older version than one it has already seen.
+ * The tab keeps its own session id and its "cookie" (min_index = the highest Raft index of an
+ * answer it has seen) in sessionStorage and sends it back with every question, so a gateway never
+ * shows this conversation an older version than one it has already seen. Like a support widget,
+ * a conversation belongs to one tab (a new tab starts clean) and starts over after IDLE_MS without
+ * a question; only the display options outlive it (localStorage).
  *
  * Demo options under the composer: "Chi tiết kỹ thuật" (a footnote under each answer: version,
  * machine, gateway, time; a divider where the version changes) and "Khách tự hỏi" (a simulated
@@ -22,6 +24,7 @@ import { versionColor } from "/static/js/core.js";
 const STORE_KEY = "fc-chat";
 const PREFS_KEY = "fc-chat-prefs";
 const MAX_MSGS = 160;
+const IDLE_MS = 30 * 60 * 1000;  // a conversation untouched this long starts over
 const TIMEOUT_MS = 75000;
 
 /* Questions the support assistant answers (fleetcast/chatbot.py) when the server names none. */
@@ -81,17 +84,17 @@ const clock = (t) => new Date(t).toLocaleTimeString("vi-VN", { hour: "2-digit", 
 const secs = (ms) => `${(Math.max(0, ms) / 1000).toFixed(1).replace(".", ",")} s`;
 const isNum = (x) => typeof x === "number" && Number.isFinite(x);
 
-function readJSON(key, fallback) {
+function readJSON(key, fallback, store) {
   try {
-    const v = JSON.parse(localStorage.getItem(key) || "null");
+    const v = JSON.parse((store === "tab" ? sessionStorage : localStorage).getItem(key) || "null");
     return v && typeof v === "object" ? v : fallback;
   } catch {
     return fallback;
   }
 }
 
-function writeJSON(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode or full */ }
+function writeJSON(key, value, store) {
+  try { (store === "tab" ? sessionStorage : localStorage).setItem(key, JSON.stringify(value)); } catch { /* private mode or full */ }
 }
 
 /* -------------------------------------------------------------------- state */
@@ -100,14 +103,17 @@ function freshState() {
   return { session: "web-" + uid(), minIndex: 0, maxVersion: 0, lastVersion: 0, msgs: [], stats: { answered: 0, back: 0, busy: 0 } };
 }
 
-let state = Object.assign(freshState(), readJSON(STORE_KEY, {}));
+try { localStorage.removeItem(STORE_KEY); } catch { /* the old place of the conversation (before per-tab) */ }
+const kept = readJSON(STORE_KEY, {}, "tab");
+let state = Object.assign(freshState(), Date.now() - (Number(kept.at) || 0) < IDLE_MS ? kept : {});
 if (!Array.isArray(state.msgs)) state.msgs = [];
 state.stats = Object.assign({ answered: 0, back: 0, busy: 0 }, state.stats || {});
 const prefs = Object.assign({ tech: true, auto: false, every: 5 }, readJSON(PREFS_KEY, {}));
 
 function save() {
   if (state.msgs.length > MAX_MSGS) state.msgs.splice(0, state.msgs.length - MAX_MSGS);
-  writeJSON(STORE_KEY, state);
+  state.at = Date.now();
+  writeJSON(STORE_KEY, state, "tab");
 }
 
 let questions = FALLBACK_QUESTIONS.slice();

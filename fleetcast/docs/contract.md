@@ -1131,6 +1131,12 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 
 ## Lịch sử hợp đồng
 
+**v2.11**, I1 (c) so lúc ghim (không đổi dây gRPC hay lệnh Raft): `user_reply.pinned_at` (giờ máy, ms, lúc cổng
+ghim chỉ số); bộ kiểm tra xếp `user_reply` của mỗi cổng theo `pinned_at` (bản ghi cũ: `arrived`) thay vì `seq`,
+nên một câu trả lời chậm 56 s ghi sau câu đến sau nó không còn bị báo là cổng ghim lùi. Dashboard (cụm thật): máy
+lỡ lượt hỏi `Peer/Status` (đang bận gửi khối) vẫn hiện bằng câu trả lời trước trong `PEER_GRACE` = 4 s rồi mới là
+"tắt"; một máy vừa khởi động lại vẫn được đặt lại nhịp chạy chậm như trước.
+
 **v2.10**, mọi máy chạy trợ lý (`apps`; không đổi dây gRPC, lệnh Raft, bất biến hay dạng spec):
 `demo_spec(apps="none"|"last"|"all")`, mặc định `"last"` như cũ (`app_last=False` vẫn là
 `"none"`); CLI `spec --apps`, `experiment --apps` (E4–E6), `dashboard --mode sim --apps`. Spec vẫn chỉ có cờ `app` của từng máy.

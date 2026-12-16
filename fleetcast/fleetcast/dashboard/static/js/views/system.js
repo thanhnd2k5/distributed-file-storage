@@ -128,6 +128,11 @@ injectCSS("system", `
   border-radius: var(--r-card); box-shadow: var(--shadow-overlay);
 }
 .v-system .sy-dr-head a.btn { text-decoration: none; flex: none; }
+/* a chunk's journey: under the narration line (the replay's controls stay in reach), above the event list */
+.v-system .sy-drawer.sy-trdrawer { top: 40px; z-index: 9; width: min(460px, 92%); overflow: hidden; }  /* as wide as the event list it covers */
+.v-system .sy-trdrawer .trc { flex: 1 1 auto; min-height: 0; overflow-y: auto; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.v-system .sy-trdrawer .trc > * { flex-shrink: 0; }  /* the panel scrolls as one; no part is squeezed under the next */
+.v-system .sy-trdrawer .trc-tl { max-height: none; overflow: visible; }
 .v-system .sy-dr-head { flex: none; display: flex; align-items: flex-start; gap: 8px; padding: 12px 8px 10px 14px; border-bottom: 1px solid var(--border); }
 .v-system .sy-dr-title { font-size: var(--fs-lg); line-height: 24px; font-weight: 600; }
 .v-system .sy-dr-sub { font-size: var(--fs-sm); color: var(--text-3); }
@@ -323,11 +328,9 @@ function nodeViews(f, topo) {
       const pr = prog[tx.version];
       if (has(tx.version)) parts = [{ t: "sẵn sàng ✓", tone: "good" }];
       else if (pr && pr[1]) {
-        parts = [{ t: `tải ${pr[0]}/${pr[1]}`, tone: "strong" }];
-        ring = { p: pr[0] / pr[1], c: ringColor(tx.version) };
+        ring = { p: pr[0] / pr[1], c: ringColor(tx.version) };  // the ring round the tile says it, once (no "tải 5/12" too)
       } else parts = [{ t: "chờ khối", tone: "warning" }];
     } else if (dl) {
-      parts = [{ t: `tải ${dl.have}/${dl.total}`, tone: "strong" }];
       ring = { p: dl.have / dl.total, c: ringColor(dl.v) };
     } else if (trialV && trialV !== v && loaded.includes(trialV)) parts = [{ t: `chạy thử v${trialV}`, tone: "warning" }];
     else if (p.quarantined) parts = [{ t: "cách ly", tone: "warning" }];
@@ -396,6 +399,34 @@ function nodeViews(f, topo) {
 /* ---------------------------------------------------------------- banner */
 
 /** The one sentence at the top: { tone, text }. */
+/**
+ * The parts of the system the release's current step involves, or null (nothing in flight): the diagram keeps
+ * them and lets the rest step back, so the eye goes where the step happens (signalling).
+ *   upload: người phát hành + kho gốc · trial/judging: kho gốc + the trial room + validator + giám khảo, the
+ *   other rooms half (their chunks load in the background) · approved/barrier: kho gốc + every room
+ * Returns { on, half } (Sets) or null.
+ */
+function spotOf(f, topo) {
+  if (!f || !topo) return null;
+  const ids = new Set(topo.origins || []);
+  const rooms = topo.rooms || [];
+  const addRoom = (r) => { for (const m of (r && r.machines) || []) ids.add(m.id); };
+  const up = uploadProgress(f);
+  if (up && up.stage && up.stage !== "written") { ids.add(topo.publisher || "publisher"); return { on: ids }; }
+  const fl = inFlight(releases(f));
+  if (!fl) return null;
+  if (fl.stage === "uploaded" || fl.stage === "trial" || fl.stage === "judging") {
+    const trial = rooms.find((r) => r.trial) || rooms.find((r) => r.id === (f.trial_group || "A"));
+    addRoom(trial);
+    if (fl.stage !== "uploaded") { if (topo.validator) ids.add(topo.validator); ids.add(topo.judge || "judge"); }
+    const half = new Set();
+    for (const r of rooms) if (r !== trial) for (const m of r.machines || []) half.add(m.id);
+    return { on: ids, half };
+  }
+  if (fl.stage === "approved" || fl.stage === "barrier") { rooms.forEach(addRoom); return { on: ids }; }
+  return null;
+}
+
 function bannerOf(f) {
   const raft = f.raft || {};
   const list = releases(f);
@@ -578,6 +609,9 @@ export function mount(container, ctx = {}) {
       diagram.showJourney(journeyOf(d));
     },
   });
+  // "Hành trình khối N": details on demand, in a side panel over the right column (never inside the diagram)
+  const trDrawer = el("aside", { class: "sy-drawer sy-trdrawer", hidden: true, "aria-label": "Hành trình khối" }, traceCard.root);
+  main.append(trDrawer);
   /* ---- the judge: a compact card under "Kiểm định" (below the diagram where there is no room) */
   let cardDocked = false;
   const verdictCard = createVerdictCard({
@@ -588,7 +622,7 @@ export function mount(container, ctx = {}) {
   // the judge while it judges, else the chunks while they spread; where the layout has no slot, below the diagram
   const watchCard = createWatchCard();
   const dockStack = el("div", { class: "sy-dock", "aria-label": "Gói, kiểm định, khối và giám sát" },
-    traceCard.root, split.root, watchCard.root, verdictCard.root, chunkPanel.root);
+    split.root, watchCard.root, verdictCard.root, chunkPanel.root);
   diagram.dock(dockStack, (docked) => {
     cardDocked = docked;
     if (!docked) {
@@ -1080,9 +1114,8 @@ export function mount(container, ctx = {}) {
     let wantChunks = chunksWanted(f);
     const watch = watchCard.update(f);
     let wantWatch = watch.show;
-    // a chunk's journey was asked for: it takes the slot (and the place below the diagram) alone. In "Mô phỏng"
-    // only the journey is shown: the replay's event list already sits under the diagram, and a live card there
-    // would squeeze the diagram on a laptop screen
+    // a chunk's journey was asked for: its side panel covers the right column, so the slot's cards step aside. In
+    // "Mô phỏng" no live card shows: they describe now, not the run being replayed
     const wantTrace = traceCard.active;
     if (wantTrace || memory.mode === "sim") { wantPkg = false; wantVal = false; wantChunks = false; wantWatch = false; }
     if (cardDocked) {
@@ -1101,9 +1134,9 @@ export function mount(container, ctx = {}) {
     show(watchCard.root, wantWatch);
     show(verdictCard.root, !!wantVal);
     show(chunkPanel.root, wantChunks);
-    show(traceCard.root, wantTrace);
+    show(trDrawer, wantTrace);
     if (drawerId === "@validation") valView.update(f);
-    show(dockStack, wantTrace || wantPkg || wantChunks || !!wantVal || wantWatch);
+    show(dockStack, wantPkg || wantChunks || !!wantVal || wantWatch);
     const held = !!holdOf(f).waiting;
     show(goBtn, held);
     // relay between rooms: from the frame when it says so, else once a chunk went from one room to another
@@ -1149,6 +1182,8 @@ export function mount(container, ctx = {}) {
     }
     const views = nodeViews(f, topo);
     diagram.paint(views, { touched: hot });
+    const spot = memory.mode === "sim" || traceCard.active ? null : spotOf(f, topo);
+    diagram.spotlight(spot && spot.on, spot && spot.half);
     paintHead(f);
     paintLegend(f);
     paintStrip(f);
@@ -1212,6 +1247,7 @@ export function mount(container, ctx = {}) {
   function openDrawer(id) {
     drawerId = id || "";
     if (drawerId && replay) replay.setOpen(false);  // one side panel at a time
+    if (drawerId && traceCard.active) selectChunk(null);
     const isVal = drawerId === "@validation";
     diagram.setSelected(isVal ? "" : drawerId);
     show(drawer, !!drawerId);

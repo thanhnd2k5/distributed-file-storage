@@ -215,6 +215,7 @@ class Gateway:
                 raise AppError("ORIGIN_UNREACHABLE",
                                "cannot confirm the current version with a Raft majority")
         version, pinned = self.current, self.view_index
+        pinned_ms = round(now_ms(), 3)  # the order of pins, not of answers, is what must not go back
         if not version or version in self.dead:
             raise AppError("NO_VERSION", "no current version yet")
         serve = pb.ServeRequest(request_id=request_id, question=request.question,
@@ -245,7 +246,7 @@ class Gateway:
                 self.log.emit(
                     "user_reply", request_id=request_id, version=version, served_by=host,
                     group=request.group or "", raft_index=pinned, session=request.session,
-                    min_index=request.min_index, arrived=arrived_ms,
+                    min_index=request.min_index, arrived=arrived_ms, pinned_at=pinned_ms,
                 )
                 if self.trial and self.trial not in self.dead and not request.group \
                         and self.rng.random() < self.spec.mirror_fraction:

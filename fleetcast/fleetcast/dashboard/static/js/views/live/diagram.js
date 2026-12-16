@@ -25,9 +25,13 @@
  *                                counter; lesser hops moving at the same time are dimmed; hops waiting at a sender
  *                                show as a small stack of mini blocks by it
  *     opts.onChunk({ idx, version, src, dst, kind })  a block (or a waiting stack) was clicked or Entered
- *     selectChunk({ idx, version } | null)  every other block and trail steps back to about a quarter
+ *     selectChunk({ idx, version } | null)  every other block, stack and trail leaves the diagram
  *     showJourney(hops | null)   a chunk's hops [{ step, src, dst, kind, state: done | moving | waiting }]: each along
- *                                its route in the hop colour with its step number; highlightHop(step | null)
+ *                                its route in the hop colour; highlightHop(step | null) brings one hop forward with
+ *                                its step number (no number otherwise: thirty numbers at once read as noise)
+ *     spotlight(ids | null, half)  the machines and boxes a step of the release involves stay, those it touches in
+ *                                the background (half: a Set) step back a little, the rest more (signalling: the
+ *                                eye goes where the step happens)
  *     setReplay(on), replayDraw(items)  "Mô phỏng": the fleet's own hops are not drawn; items [{ key, src, dst, kind,
  *                                idx, version, p, cur }] are blocks at p (0..1) along their routes; flash(ids)
  *     opts.onRelayout()          after a new layout (a replay that is paused draws itself again)
@@ -39,7 +43,8 @@
  *
  * A room is a ring: its machines sit on a circle, the room leader (crown) at the top facing the origins and
  * the other leaders, the app host at the foot facing the customers' lane (system.js puts the leader first).
- * Chunks move as small isometric blocks numbered with their chunk, in the legend's colours: kho gốc → trưởng phòng in blue (one trunk dropping onto every leader), trưởng
+ * At most MAX_SHOWN blocks move on screen at once (people follow about four moving things; the narration line
+ * counts the others). Chunks move as small isometric blocks numbered with their chunk, in the legend's colours: kho gốc → trưởng phòng in blue (one trunk dropping onto every leader), trưởng
  * phòng → trưởng phòng in purple (arcs over the rooms: the relay), and inside a room in orange (chords across
  * the ring).
  *
@@ -222,12 +227,22 @@ injectCSS("diagram", `
 .dg-ctrail.is-cross { stroke-width: 3.5; opacity: 0.8; }
 /* while a more important hop moves (the one the narration names), the others step back */
 .dg-ctrail.is-dim { opacity: 0.18; }
+/* past the few blocks a viewer can follow: off the diagram (the narration line counts them) */
+.dg-pk.is-over { opacity: 0; pointer-events: none; transition: none; }  /* out at once (no ghost fading out), back in softly */
+.dg-ctrail.is-over { opacity: 0; transition: none; }
+/* a step of the release: what it does not involve steps back */
+.dg-node, .dg-grp { transition: opacity 300ms var(--ease, ease); }
+.dg-node.is-back { opacity: 0.3; }
+.dg-grp.is-back { opacity: 0.45; }
+.dg-node.is-half { opacity: 0.6; }
+.dg-grp.is-half { opacity: 0.7; }
 .dg-ctrail.is-out { opacity: 0; }
-.dg-pk.is-dim { opacity: 0.4; }
+.dg-pk.is-dim { opacity: 0.6; }
 .dg-pk.is-out { opacity: 0; }
 /* a chunk is selected: every other block and trail at about a quarter */
-.dg-pk.is-faded, .dg-qs.is-faded { opacity: 0.25; }
-.dg-ctrail.is-faded { opacity: 0.12; }
+/* one chunk's journey on screen: every other block, stack and trail steps out entirely (a busy diagram reads as noise) */
+.dg-pk.is-faded, .dg-qs.is-faded { opacity: 0; pointer-events: none; }
+.dg-ctrail.is-faded { opacity: 0; }
 .dg-cguide { fill: none; stroke-width: 1.5; stroke-dasharray: 1 5; stroke-linecap: round; opacity: 0.55; transition: opacity 500ms var(--ease, ease); }
 .dg-cguide.is-out { opacity: 0; }
 /* hops waiting at a sender: a stack of mini blocks beside its tile, "+n" past three */
@@ -237,8 +252,10 @@ injectCSS("diagram", `
   paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round;
 }
 .dg-qs-ring { fill: none; stroke: var(--accent, #338ced); stroke-width: 2; opacity: 0; }
-/* a chunk's journey: each hop along its route in the hop colour, its step number at the middle */
-.dg.has-journey .dg-e:not(.is-relay) { opacity: 0.55; }
+/* a chunk's journey: each hop along its route in the hop colour; the rest of the wiring recedes. A step number
+   shows only for the hop whose timeline row is hovered (a number on every hop was unreadable) */
+.dg.has-journey .dg-e:not(.is-relay) { opacity: 0.3; }
+.dg.has-journey .dg-e.is-relay { opacity: 0.25; }
 .dg-jr { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; opacity: 0.9; transition: opacity 200ms var(--ease, ease), stroke-width 200ms var(--ease, ease); }
 .dg-jr.is-cross { stroke-width: 3.5; }
 .dg-jr.is-moving { stroke-dasharray: 6 5; opacity: 0.75; }
@@ -251,10 +268,10 @@ injectCSS("diagram", `
   font-variant-numeric: tabular-nums;
 }
 .dg-jm.is-waiting circle { stroke-dasharray: 2 2; }
-.dg-jm { transition: opacity 200ms var(--ease, ease); }
+.dg-jm { opacity: 0; transition: opacity 200ms var(--ease, ease); }
+.dg-jm.is-hl { opacity: 1; }
 .dg-jm.is-hl circle { fill: var(--c); }
 .dg-jm.is-hl text { fill: #fff; }
-.dg-jm.is-low { opacity: 0.35; }
 .dg-dock { position: absolute; z-index: 7; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .dg-pills { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 5; pointer-events: none; }
 .dg-pill {
@@ -906,6 +923,7 @@ export function createDiagram(host, opts = {}) {
     makeNode("customer", "customer", "customer", NAME.customer);
     relayout();
     if (selected) setSelected(selected);
+    applySpot();
     if (lastViews) paint(lastViews, { touched: lastTouched });
     return true;
   }
@@ -1012,6 +1030,38 @@ export function createDiagram(host, opts = {}) {
     for (const s of spans) s.hidden = false;
     const room = (n.lab === "b" ? n.node.clientWidth : n.p.lab.clientWidth - 6) + 1;
     for (let i = spans.length - 1; i > 0 && n.p.st.scrollWidth > room; i--) spans[i].hidden = true;
+  }
+
+  /* ---- the step of the release: its machines and boxes stay, the rest steps back */
+  let spot = null;
+  let half = null;
+  let spotKey = "";
+  function spotlight(ids, mid) {
+    const next = ids && ids.size ? ids : null;
+    const nextHalf = next && mid && mid.size ? mid : null;
+    const key = next ? `${[...next].sort().join(",")}|${nextHalf ? [...nextHalf].sort().join(",") : ""}` : "";
+    if (key === spotKey) return;
+    spotKey = key;
+    spot = next;
+    half = nextHalf;
+    applySpot();
+  }
+  function applySpot() {
+    const lit = new Set();
+    const dim = new Set();
+    for (const n of nodes.values()) {
+      const on = !spot || spot.has(n.id);
+      const mid = !on && !!half && half.has(n.id);
+      n.node.classList.toggle("is-back", !on && !mid);
+      n.node.classList.toggle("is-half", mid);
+      if (on && n.group) lit.add(n.group);
+      if (mid && n.group) dim.add(n.group);
+    }
+    for (const [gid, g] of groupEls) {
+      const on = !spot || lit.has(gid);
+      g.classList.toggle("is-half", !on && dim.has(gid));
+      g.classList.toggle("is-back", !on && !dim.has(gid));
+    }
   }
 
   function setSelected(id) {
@@ -1639,7 +1689,8 @@ export function createDiagram(host, opts = {}) {
       // past the estimate and still not stored: creep towards the end, never reach it
       const s = p <= 0.92 ? p : 0.92 + 0.06 * (1 - 1 / (1 + 3 * (p - 0.92)));
       placeLive(r, Math.max(r.shown, Math.max(0, s)));
-      moving.push({ o: r, job: r.job, at: r.movedAt });
+      // parked: at the receiver's door, waiting for the log to say the chunk is stored (shown after the movers)
+      moving.push({ o: r, job: r.job, at: r.movedAt, parked: p > 0.92 });
     }
     return { moving, waiting };
   }
@@ -1647,6 +1698,7 @@ export function createDiagram(host, opts = {}) {
   /* ---- the hop worth naming: the selected chunk's first, then a relay hop, then one from the origins, then
    *      one inside a room; the named hop stays named until it lands unless a more important one starts */
   const PRIO = { cross: 3, origin: 2, upload: 2, peer: 1 };
+  const MAX_SHOWN = 4;  // blocks moving on screen at once: about what a viewer can follow (multiple-object tracking)
   const prio = (m) => (matches(m.job) ? 10 : 0) + (PRIO[m.job.kind] || 1);
 
   function pickFocus(moving) {
@@ -1717,6 +1769,10 @@ export function createDiagram(host, opts = {}) {
     const fm = pickFocus(moving);
     focus = fm ? fm.o : null;
     const top = fm ? prio(fm) : 0;
+    // the named block, then the most important others, earliest first; the rest wait off screen
+    const order = moving.slice().sort((a, b) => Number(b.o === focus) - Number(a.o === focus)
+      || Number(!!a.parked) - Number(!!b.parked) || prio(b) - prio(a) || a.at - b.at);
+    const shown = new Set(order.slice(0, MAX_SHOWN).map((m) => m.o));
     for (const m of moving) {
       // a chunk is selected: every other block and trail steps back to about a quarter; else the lesser hops
       // moving next to the named one are dimmed
@@ -1726,7 +1782,10 @@ export function createDiagram(host, opts = {}) {
       m.o.trail.classList.toggle("is-faded", fade);
       m.o.tile.classList.toggle("is-dim", dim);
       m.o.trail.classList.toggle("is-dim", dim);
-      if (m.o.guide) m.o.guide.style.display = (m.o === focus || !dim) && !fade ? "" : "none";
+      const over = !sel && !shown.has(m.o);
+      m.o.tile.classList.toggle("is-over", over);
+      m.o.trail.classList.toggle("is-over", over);
+      if (m.o.guide) m.o.guide.style.display = (m.o === focus || !dim) && !fade && !over ? "" : "none";
     }
     // the byte counter: on the named hop only, so counters never pile up
     let done = null, bytes = null;
@@ -1943,6 +2002,7 @@ export function createDiagram(host, opts = {}) {
     selectChunk,
     showJourney,
     highlightHop,
+    spotlight,
     setReplay,
     replayDraw,
     flash(ids) { for (const id of ids || []) hit(id); },

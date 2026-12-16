@@ -1,18 +1,20 @@
 /**
- * "Hành trình khối N": one chunk's journey, for "Hệ thống" (system.js). It takes the place of "Khối trên từng
- * máy" in the diagram's free slot while a chunk is selected.
+ * "Hành trình khối N": one chunk's journey, for "Hệ thống" (system.js), in a side panel over the diagram's right
+ * column (details on demand: the diagram itself only draws the chunk's route).
  *
  *   createTraceCard({ groupOf, onBack, onHop, onData }) → { root, open({ idx, version }), close(), active, sel,
  *                                                           destroy() }
  *     groupOf(id)   the room of a machine ("" for anything else), for the plain words of each hop
- *     onBack()      "Tất cả khối" (or Esc, handled by the page): back to the matrix
+ *     onBack()      the close button (or Esc, handled by the page)
  *     onHop(step)   a timeline row is hovered or focused (null when it is left): the diagram highlights that hop
+ *                   and shows its step number there
  *     onData(trace) every answer of GET /api/chunks/trace (the diagram draws the journey from it)
  *
  *   head      "Khối 7 · v17", the file and where the chunk sits in it, its size
  *   summary   "12/12 máy có khối 7 · kho gốc gửi 1 lần · relay 2 · trong phòng 9"
  *   timeline  the hops in time order, numbered like the markers on the diagram: clock time, "origin-2 → C2", the
- *             kind in words ("kho gốc → trưởng phòng C", "relay C → A", "trong phòng A"), duration and size; a
+ *             kind in words ("kho gốc → trưởng phòng C", "relay C → A", "trong phòng A"), duration and size
+ *             (hover a row: the diagram numbers that hop); a
  *             moving hop has a progress bar, a waiting one is dashed
  *   why       "Vì sao đi đường này": the server's plain reasons (home origin nodes, home room, hop kinds)
  *
@@ -23,12 +25,11 @@ import { el, icon, setText, injectCSS, versionColor } from "../../core.js";
 
 injectCSS("live-trace", `
 .trc { flex: none; display: flex; flex-direction: column; min-height: 0; }
-.trc-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px 0 8px; }
-.trc-back { flex: none; }
-.trc-back svg { transform: rotate(180deg); }
-.trc-t { min-width: 0; display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-md); line-height: var(--lh-md); font-weight: 600; color: var(--text); white-space: nowrap; }
+.trc-head { display: flex; align-items: center; gap: 8px; padding: 12px 8px 0 14px; }
+.trc-back { flex: none; margin-left: auto; }
+.trc-t { flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-lg); line-height: 24px; font-weight: 600; color: var(--text); white-space: nowrap; }
 .trc-t i { width: 8px; height: 8px; border-radius: 50%; background: var(--c); flex: none; }
-.trc-sub { padding: 2px 12px 0 14px; font-size: 12px; line-height: 16px; color: var(--text-2); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.trc-sub { padding: 0 12px 0 14px; font-size: 12px; line-height: 16px; color: var(--text-2); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .trc-sum { margin: 6px 12px 0 14px; font-size: 12px; line-height: 17px; color: var(--text); font-variant-numeric: tabular-nums; }
 .trc-sum b { font-weight: 600; }
 .trc-note { margin: 4px 12px 0 14px; font-size: 12px; line-height: 16px; color: var(--text-3); }
@@ -99,8 +100,8 @@ export function createTraceCard(opts = {}) {
   let alive = true;
 
   const title = el("span", { class: "trc-t" });
-  const back = el("button", { class: "btn btn--ghost btn--sm trc-back", type: "button", onclick: () => opts.onBack && opts.onBack() },
-    icon("chevronRight", 14), "Tất cả khối");
+  const back = el("button", { class: "btn btn--ghost btn--sm btn--icon trc-back", type: "button", "aria-label": "Đóng hành trình", title: "Đóng (Esc)",
+    onclick: () => opts.onBack && opts.onBack() }, icon("x", 14));
   const sub = el("div", { class: "trc-sub" });
   const sum = el("div", { class: "trc-sum" });
   const note = el("div", { class: "trc-note", hidden: true });
@@ -110,7 +111,7 @@ export function createTraceCard(opts = {}) {
   const why = el("section", { class: "trc-why", hidden: true }, el("h3", null, "Vì sao đi đường này"), whyList);
   const err = el("div", { class: "trc-err", hidden: true, role: "status" });
   const root = el("section", { class: "card trc", hidden: true, "aria-label": "Hành trình khối" },
-    el("div", { class: "trc-head" }, back, title), sub, sum, note, list, empty, err, why);
+    el("div", { class: "trc-head" }, title, back), sub, sum, note, list, empty, err, why);
 
   function hopWords(h) {
     const ga = groupOf(h.src), gb = groupOf(h.dst);

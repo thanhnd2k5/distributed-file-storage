@@ -296,13 +296,17 @@ def check(events: list[dict[str, Any]], trial_group: str = "A",
                                  "(mixed versions)", reply)
             best = max(best, reply["version"])
     for node, node_events in per_node.items():
+        # A gateway pins its index when the question arrives and answers when a machine does: a slow
+        # answer (a busy model) may be logged after a later question's, with the older pin. Pins are
+        # compared in the order they were taken (pinned_at; arrived for logs from before it).
+        replies = [e for e in node_events if e["ev"] == "user_reply"]
+        replies.sort(key=lambda e: (e.get("pinned_at", e.get("arrived", e["ts"])), e["seq"]))
         pinned = 0
-        for event in node_events:
-            if event["ev"] == "user_reply":
-                if event.get("raft_index", 0) < pinned:
-                    report.add("I1", f"gateway {node} pinned index {event['raft_index']} after "
-                                     f"{pinned}", event)
-                pinned = max(pinned, event.get("raft_index", 0))
+        for event in replies:
+            if event.get("raft_index", 0) < pinned:
+                report.add("I1", f"gateway {node} pinned index {event['raft_index']} after "
+                                 f"{pinned}", event)
+            pinned = max(pinned, event.get("raft_index", 0))
 
     _check_read_latest(report, raft, events)
     _check_one_leader_per_term(report, events)
