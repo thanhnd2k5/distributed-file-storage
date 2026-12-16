@@ -325,7 +325,8 @@ def main() -> int:
     commands = {"up": cmd_up, "down": cmd_down, "status": cmd_status, "reset": cmd_reset,
                 "flow": cmd_flow}
     name = sys.argv[1] if len(sys.argv) > 1 else ""
-    if name not in commands:
+    if name not in commands or "-h" in sys.argv or "--help" in sys.argv:
+        # never act on a request for help ("reset --help" used to reset the fleet)
         print(__doc__)
         return 2
     if name == "up":

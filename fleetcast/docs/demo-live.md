@@ -213,7 +213,16 @@ sai ở câu bộ đề không hỏi. Dịch vụ `monitor` hỏi thăm dò mỗ
 (demo; mặc định 60 s), từ một **ngân hàng hơn 100 câu có đáp án** sinh từ bảng giá
 của chính bản đó (giá, tốc độ, tổng đài, so sánh hai gói, đổi gói). Ngân hàng này không nằm trong
 gói. Câu thăm dò được đánh dấu (`probe-…`), không tính là khách. Câu hỏi của khách thật **không bao
-giờ** được gửi cho giám khảo. Có 3 câu sai trong 10 câu gần nhất của bản hiện hành thì có cảnh báo:
+giờ** được gửi cho giám khảo. Có 3 câu sai trong 10 câu gần nhất của bản hiện hành thì có cảnh báo,
+nhưng **chỉ tính câu sai ở loại mà các bản trước trả lời được**. Mô hình 1,5B vốn hay sai hai loại
+câu ở mọi bản: tổng đài (48 %) và tư vấn văn phòng (72 %), đo trên 5.287 câu thăm dò của cụm thật.
+Một loại câu bị coi là "vốn yếu" khi các bản trước (các bản có thể quay lui về; bản nào mới chạy
+chưa đủ câu thì lấy thêm các bản tốt cũ hơn) có ít nhất 5 câu loại đó, sai từ 20 % trở lên. Câu sai
+loại vốn yếu vẫn ghi log và vẫn hiện trên thẻ giám sát, nhưng không tính, vì quay lui cũng không
+sửa được. Tin cảnh báo ghi rõ, ví dụ "Không tính thêm 2 câu sai loại tổng đài, tư vấn văn phòng:
+các bản trước (v16, v15) cũng hay sai". Các bản tốt trước chưa từng sai câu giá, tốc độ, so sánh
+giá hay đổi gói, nên câu sai ở các loại này vẫn tính như cũ. Khi phát lại 5.287 câu đã đo qua luật này, 13 cảnh báo sai về bản tốt không còn,
+còn 2 cảnh báo thật về bản lọt lưới vẫn bật đúng lúc như trước:
 
 - sai ở từ 2 phòng trở lên: lỗi của bản → gợi ý **"Quay lui về vK"** (vK: bản hiện hành trước);
 - chỉ một máy sai, các máy khác cùng bản đúng: lỗi của máy → gợi ý **"Cách ly máy X"**.

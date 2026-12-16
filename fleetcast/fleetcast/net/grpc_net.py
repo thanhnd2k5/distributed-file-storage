@@ -35,6 +35,12 @@ CHANNEL_OPTIONS = [
     # Corporate/Windows proxy variables made loopback gRPC hang in DFS V1.
     ("grpc.enable_http_proxy", 0),
     ("grpc.keepalive_time_ms", 10_000),
+    # gRPC's default reconnect backoff grows to 120 s: a machine restarted after a few minutes
+    # down stayed "tắt" on the dashboard for ~50 s although it was already serving. Retry often:
+    # a connect attempt to a dead address is cheap, and every node here is on one host or LAN.
+    ("grpc.initial_reconnect_backoff_ms", 500),
+    ("grpc.min_reconnect_backoff_ms", 500),
+    ("grpc.max_reconnect_backoff_ms", 2_000),
 ]
 
 

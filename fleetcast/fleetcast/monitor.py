@@ -17,7 +17,15 @@ then the configured judge (rules or Claude) on what remains, with the probe's ow
 **A customer's question never reaches a judge**: only probes from the bank are graded.
 
 Alert: in the last ``monitor_window`` (10) probes of the current version, ``monitor_threshold``
-(3) or more wrong. Wrong answers from machines in 2 or more rooms suggest "roll back to vK" (vK =
+(3) or more wrong **of a kind that is not known weak**. The alert looks for regressions against
+the versions before, not for what the model always gets wrong: a kind (price, speed, contact,
+office, compare, switch) is known weak when the versions before, pooled (the rollback targets;
+a kind they have fewer than ``WEAK_MIN`` answers of also takes older good versions, newest first),
+have at least ``WEAK_MIN`` (5) graded answers of it, ``WEAK_RATE`` (20 %) of them wrong. Its wrong
+answers stay in the log and on the dashboard but do not count, and the alert says how many it
+left out and why (``skipped``, ``weak``). A kind without that much history counts, as before.
+The service reads its own past ``probe_result`` events at start, so a restart keeps the history.
+Wrong answers (counted ones) from machines in 2 or more rooms suggest "roll back to vK" (vK =
 the newest of the last 3 versions that were current and are not revoked); wrong answers from one
 machine while another machine of the same version answers right suggest "quarantine machine X".
 The alert is an event (``bug_alert``), not a Raft entry; a person decides (Telegram bot
@@ -246,11 +254,26 @@ async def grade_probe(probe: Probe, answer: str, prices: dict[str, int], judge: 
 
 
 # ------------------------------------------------------------------ alert book --
+# A kind of probe that the versions before also get wrong is a weakness of the model, not news
+# about this version, and rolling back would not fix it. Measured on the live cluster (Qwen 1.5B,
+# 5,287 graded probes, v11-v34): "contact" was wrong 48 % and "office" 72 % of the time in every
+# version; "price" and "speed" never; every wrong "compare"/"switch" answer came from the two
+# leaky releases (v12, v14). 13 of the 15 alerts were good versions paged for contact/office
+# answers alone. Over the baseline versions, a kind with at least WEAK_MIN graded answers and a
+# wrong rate of at least WEAK_RATE is "known weak": its wrong answers no longer count. Replayed
+# over those probes, this rule keeps the 2 true alerts (same second as before) and drops the 13.
+WEAK_MIN = 5  # graded answers of a kind over the baseline versions before it can be called weak
+WEAK_RATE = 0.2  # wrong rate over the baseline versions from which a kind is known weak
+KIND_VI = {"price": "giá", "speed": "tốc độ", "contact": "tổng đài", "office": "tư vấn văn phòng",
+           "compare": "so sánh giá", "switch": "đổi gói"}
+
+
 @dataclass
 class _Answer:
     machine: str
     room: str
     ok: bool
+    kind: str = ""
     example: dict[str, Any] = field(default_factory=dict)
 
 
@@ -269,9 +292,12 @@ class AlertBook:
         self.app_hosts = app_hosts
         self.clock = clock
         self.answers: dict[int, deque[_Answer]] = {}
-        # Per version and machine, its own latest answers (right or wrong), to tell a fault of one
-        # machine from a fault of the version.
-        self.per_machine: dict[int, dict[str, deque[bool]]] = {}
+        # Per version and machine, its own latest answers (right or wrong, and the probe's kind), to
+        # tell a fault of one machine from a fault of the version.
+        self.per_machine: dict[int, dict[str, deque[tuple[bool, str]]]] = {}
+        # Per (version, kind, machine): [right, wrong] over every graded probe, not only the
+        # window. The versions before the current one are its baseline (``weak_kinds``).
+        self.tally: dict[tuple[int, str, str], list[int]] = {}
         self.reports: dict[int, deque[tuple[float, str, dict[str, Any]]]] = {}
         self.alerts: dict[str, dict[str, Any]] = {}
         self.quiet_until: dict[tuple[int, str], float] = {}  # (version, source) -> epoch s
@@ -310,43 +336,110 @@ class AlertBook:
         return alert
 
     # -- probes --
+    def count(self, version: int, machine: str, kind: str, ok: bool) -> None:
+        """One graded probe into the per-kind tally (``add_probe`` does it; the live monitor also
+        feeds its own past ``probe_result`` events at start, so a restart keeps the baseline)."""
+        if kind:
+            row = self.tally.setdefault((int(version), str(kind), str(machine)), [0, 0])
+            row[0 if ok else 1] += 1
+
+    def learn(self, events: Any) -> int:
+        """Past ``probe_result`` events (the monitor's own log, read at start) into the per-kind
+        tally only, so a restarted monitor still knows what the versions before got wrong. The
+        window stays empty: old answers never raise an alert. Returns how many were taken."""
+        taken = 0
+        for event in events:
+            if event.get("ev") == "probe_result" and event.get("ok") is not None and event.get("kind"):
+                self.count(int(event.get("version") or 0), str(event.get("machine") or ""),
+                           str(event["kind"]), bool(event["ok"]))
+                taken += 1
+        return taken
+
+    def weak_kinds(self, baseline: list[int], older: list[int] | None = None) -> dict[str, dict[str, Any]]:
+        """Kinds "known weak": kind -> ``{"wrong", "total", "versions"}``.
+
+        Per kind, pooled over the ``baseline`` versions (the rollback targets); a kind with fewer
+        than ``WEAK_MIN`` graded answers there also takes ``older`` good versions, newest first,
+        until it has ``WEAK_MIN`` (a version that was current for a minute has few answers of
+        each kind). Weak: at least ``WEAK_MIN`` graded answers, ``WEAK_RATE`` of them wrong. A
+        kind without enough answers anywhere is not weak: its wrong answers count, as before."""
+        per_version: dict[int, dict[str, list[int]]] = {}
+        for (version, kind, _), (right, wrong) in self.tally.items():
+            row = per_version.setdefault(version, {}).setdefault(kind, [0, 0])
+            row[0] += wrong
+            row[1] += right + wrong
+        pooled: dict[str, dict[str, Any]] = {}
+        first = [int(v) for v in baseline]
+        later = [int(v) for v in older or [] if int(v) not in first]
+        for version in first + later:
+            for kind, (wrong, graded) in sorted((per_version.get(version) or {}).items()):
+                row = pooled.setdefault(kind, {"wrong": 0, "total": 0, "versions": []})
+                if version in later and row["total"] >= WEAK_MIN:
+                    continue  # enough already from newer versions
+                row["wrong"] += wrong
+                row["total"] += graded
+                row["versions"].append(version)
+        return {kind: row for kind, row in sorted(pooled.items())
+                if row["total"] >= WEAK_MIN and row["wrong"] >= WEAK_RATE * row["total"]}
+
     def add_probe(self, version: int, machine: str, room: str, ok: bool,
                   example: dict[str, Any] | None = None,
-                  context: dict[str, Any] | None = None) -> dict[str, Any] | None:
-        """Record one graded probe of ``version``; return a new alert or None."""
+                  context: dict[str, Any] | None = None, kind: str = "") -> dict[str, Any] | None:
+        """Record one graded probe of ``version`` (``kind``: the probe's kind); return a new alert
+        or None.
+
+        Toward the threshold count only the window's wrong answers whose kind is not known weak
+        (``weak_kinds``) over the versions before: ``context["targets"]`` (the recent good
+        versions a rollback could go to) first, then ``context["before"]`` (older good versions,
+        newest first) for a kind the targets have too few answers of. What the versions before
+        got wrong just as often, a rollback would not fix; the alert says how many wrong answers
+        it left out and why (``skipped``, ``weak``, ``baseline``)."""
         answers = self.answers.setdefault(version, deque(maxlen=self.window))
-        answers.append(_Answer(machine, room, bool(ok), example or {}))
+        answers.append(_Answer(machine, room, bool(ok), str(kind or ""), example or {}))
         mine = self.per_machine.setdefault(version, {}).setdefault(machine, deque(maxlen=self.window))
-        mine.append(bool(ok))
+        mine.append((bool(ok), str(kind or "")))
+        self.count(version, machine, kind, ok)
         context = context or {}
         if context.get("current") not in (None, version) or self._quiet(version, "monitor"):
             return None
-        wrong = [a for a in answers if not a.ok]
+        if sum(1 for a in answers if not a.ok) < self.threshold:
+            return None
+        baseline = [int(v) for v in context.get("targets") or [] if int(v) != int(version)]
+        older = [int(v) for v in context.get("before") or [] if int(v) != int(version)]
+        weak = self.weak_kinds(baseline, older)
+        wrong = [a for a in answers if not a.ok and a.kind not in weak]
+        skipped = [a for a in answers if not a.ok and a.kind in weak]
         if len(wrong) < self.threshold:
             return None
         rooms = sorted({a.room for a in wrong})
         machines = sorted({a.machine for a in wrong})
         if len(rooms) >= 2:
             suggest, node = "rollback", ""
-        elif len(machines) == 1 and self._others_right(version, machines[0]):
+        elif len(machines) == 1 and self._others_right(version, machines[0], set(weak)):
             suggest, node = "quarantine", machines[0]
         elif self.app_hosts <= 1:
             suggest, node = "rollback", ""
         else:
             return None  # one machine wrong, the others not yet shown right: wait for more probes
         examples = [a.example for a in wrong if a.example][-3:]
+        weak_rows = [{"kind": k, **row, "skipped": sum(1 for a in skipped if a.kind == k)}
+                     for k, row in weak.items()]
         return self._alert(version, "monitor", context, suggest=suggest, machine=node,
                            room=rooms[0] if node else "", wrong=len(wrong), total=len(answers),
                            threshold=self.threshold, window=self.window, machines=machines,
-                           rooms=rooms, examples=examples)
+                           rooms=rooms, examples=examples, skipped=len(skipped), weak=weak_rows,
+                           baseline=baseline)
 
-    def _others_right(self, version: int, suspect: str) -> bool:
+    def _others_right(self, version: int, suspect: str, weak: set[str] | None = None) -> bool:
         """Every other machine that answered this version recently answered right, and enough of
         them did (``SURE_RIGHT`` answers each, from at least two machines or every other app
-        host): only then is a wrong machine "a fault of that machine", not of the version."""
-        others = {m: rows for m, rows in (self.per_machine.get(version) or {}).items() if m != suspect}
-        sure = [m for m, rows in others.items() if len(rows) >= SURE_RIGHT and all(list(rows)[-SURE_RIGHT:])]
-        if any(not all(list(rows)[-SURE_RIGHT:]) for rows in others.values()):
+        host): only then is a wrong machine "a fault of that machine", not of the version.
+        Answers of a known-weak kind (``weak``) say nothing either way and are left out."""
+        weak = weak or set()
+        others = {m: [ok for ok, kind in rows if kind not in weak]
+                  for m, rows in (self.per_machine.get(version) or {}).items() if m != suspect}
+        sure = [m for m, rows in others.items() if len(rows) >= SURE_RIGHT and all(rows[-SURE_RIGHT:])]
+        if any(not all(rows[-SURE_RIGHT:]) for rows in others.values()):
             return False
         return len(sure) >= max(1, min(2, self.app_hosts - 1))
 
@@ -398,12 +491,22 @@ class AlertBook:
         version, source = alert["version"], alert["source"]
         if action == "ignore":
             self.quiet_until[(version, source)] = self.clock() + self.ignore_for
+        elif action == "rollback":
+            # The version is on its way out, but it stays current until the rollback's barrier
+            # commits (over a minute under load): its next wrong answers paged the same person a
+            # second time for a decision already taken. Probes and customers never page about it
+            # again; a staff report still does.
+            for src in ("monitor", "customer"):
+                self.quiet_until[(version, src)] = float("inf")
         if source == "monitor":
             answers = self.answers.get(version)
             if answers is not None and action == "quarantine" and alert.get("machine"):
                 kept = [a for a in answers if a.machine != alert["machine"]]
                 self.answers[version] = deque(kept, maxlen=self.window)
                 (self.per_machine.get(version) or {}).pop(alert["machine"], None)
+                # a broken machine's answers say nothing about the version as a later baseline
+                for key in [k for k in self.tally if k[0] == version and k[2] == alert["machine"]]:
+                    del self.tally[key]
             elif answers is not None:
                 answers.clear()
         elif source == "customer":
@@ -426,6 +529,16 @@ def alert_text(alert: dict[str, Any]) -> str:
     else:
         head = f"Nhân viên báo lỗi {label}: {alert.get('note') or 'không ghi chú'}."
     lines = [f"CẢNH BÁO. {head}"]
+    skipped = int(alert.get("skipped") or 0) if source == "monitor" else 0
+    left_out = [w for w in alert.get("weak") or [] if w.get("skipped")] if skipped else []
+    if left_out:
+        names = ", ".join(KIND_VI.get(w["kind"], w["kind"]) for w in left_out)
+        rates = ", ".join(f"{KIND_VI.get(w['kind'], w['kind'])} sai {w['wrong']}/{w['total']}"
+                          for w in left_out)
+        used = [v for w in left_out for v in w.get("versions") or []]
+        before = ", ".join(f"v{v}" for v in sorted(set(used), reverse=True))
+        lines.append(f"Không tính thêm {skipped} câu sai loại {names}: các bản trước"
+                     f"{f' ({before})' if before else ''} cũng hay sai ({rates}).")
     if alert.get("machines"):
         lines.append(f"Máy trả lời sai: {', '.join(alert['machines'])} "
                      f"(phòng {', '.join(alert.get('rooms') or [])}).")
@@ -447,6 +560,20 @@ def alert_text(alert: dict[str, Any]) -> str:
         lines.append("Không có bản tốt gần đây để quay về.")
     lines.append("Nút hết hạn sau 10 phút.")
     return "\n".join(lines)
+
+
+def good_before(view: dict[str, Any]) -> list[int]:
+    """Versions that were current before the current one, newest first, neither revoked nor
+    rolled back from by a person: where a kind the rollback targets have too few answers of
+    looks for what the model already gets wrong (``AlertBook.weak_kinds``)."""
+    current = int(view.get("current") or 0)
+    dead = {int(v) for v in view.get("deaths") or {}}
+    abandoned = {int(v) for v in view.get("abandoned") or []}
+    before: list[int] = []
+    for version in reversed([int(v) for v in view.get("history") or []]):
+        if version != current and version not in before and version not in dead | abandoned:
+            before.append(version)
+    return before
 
 
 def staff_alert(book: AlertBook, view: dict[str, Any], version: int, note: str,
@@ -642,13 +769,32 @@ class Monitor:
         if result.ok is None:
             return event
         label = ((view.get("versions") or {}).get(str(version)) or {}).get("label") or f"v{version}"
-        context = {"current": current, "label": label, "targets": rollback_targets_of(view)}
+        context = {"current": current, "label": label, "targets": rollback_targets_of(view),
+                   "before": good_before(view)}
         example = {"question": bank_probe.question, "answer": reply.answer[:300],
                    "expected": bank_probe.expect, "machine": machine, "why": result.why}
-        alert = self.book.add_probe(version, machine, room, bool(result.ok), example, context)
+        alert = self.book.add_probe(version, machine, room, bool(result.ok), example, context,
+                                    kind=bank_probe.kind)
         if alert is not None:
             self.log.emit("bug_alert", **alert)
         return event
+
+
+def _past_probes(path: str) -> list[dict[str, Any]]:
+    """The ``probe_result`` events of one JSONL log file (none if it does not exist yet)."""
+    events: list[dict[str, Any]] = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if '"probe_result"' not in line:
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue  # a torn last line
+    except OSError:
+        pass
+    return events
 
 
 async def run_service(spec_path: str, logs: str, node_id: str = "monitor") -> None:
@@ -666,6 +812,7 @@ async def run_service(spec_path: str, logs: str, node_id: str = "monitor") -> No
     except ValueError:
         judge = make_judge("rules")
     monitor = Monitor(spec, node_id, net, sink, judge)
+    monitor.book.learn(_past_probes(os.path.join(logs, f"{node_id}.jsonl")))
     tail = LogTail(logs, from_end=True)
     await monitor.start()
     try:

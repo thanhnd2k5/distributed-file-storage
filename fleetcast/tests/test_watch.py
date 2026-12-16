@@ -307,3 +307,152 @@ def test_monitor_failure_only_loses_alerts():
     assert wrong.ok is False and wrong.by == "hard_checks"
     prompt = parse_prompt(chatbot.prompt_text("gon"))
     assert prompt["COMPANY"] == "Mây Ngàn"
+
+
+# -- known weak kinds: alert on regressions against the versions before ------------------------
+def _book(**kwargs):
+    now = [1000.0]
+    return AlertBook(window=10, threshold=3, app_hosts=3, clock=lambda: now[0], **kwargs)
+
+
+def _baseline(book, version=16):
+    """A good version as the live 1.5B model answers it: contact and office often wrong, the
+    rest right (measured: contact 48 %, office 72 %, price/speed/compare/switch 0 %)."""
+    for i in range(10):
+        machine = ("A4", "B4", "C4")[i % 3]
+        book.count(version, machine, "contact", ok=i % 2 == 0)  # 5/10 wrong
+        book.count(version, machine, "office", ok=i % 10 < 3)  # 7/10 wrong
+        for kind in ("price", "speed", "compare", "switch"):
+            book.count(version, machine, kind, ok=True)
+
+
+def _ask(book, version, rows, ctx):
+    alerts = []
+    for machine, room, ok, kind in rows:
+        example = {"question": f"câu {kind}", "answer": "sai" if not ok else "đúng", "expected": "đáp án",
+                   "machine": machine}
+        alert = book.add_probe(version, machine, room, ok, example, ctx, kind=kind)
+        if alert is not None:
+            alerts.append(alert)
+    return alerts
+
+
+def test_good_version_wrong_only_where_the_versions_before_are_weak_pages_nobody():
+    book = _book()
+    _baseline(book, 16)
+    assert set(book.weak_kinds([16])) == {"contact", "office"}
+    ctx = {"current": 17, "label": "v17", "targets": [16], "before": [16]}
+    rows = [("A4", "A", False, "contact"), ("B4", "B", True, "price"), ("C4", "C", False, "office"),
+            ("A4", "A", False, "office"), ("B4", "B", False, "contact"), ("C4", "C", True, "compare"),
+            ("A4", "A", False, "contact"), ("B4", "B", True, "switch"), ("C4", "C", False, "office"),
+            ("A4", "A", True, "speed")]
+    assert _ask(book, 17, rows, ctx) == []  # 6/10 wrong, all of them contact/office
+    assert book.alerts == {}
+    # still recorded: the tally (dashboard and later baselines) keeps every wrong answer
+    assert sum(w for (v, k, _), (_, w) in book.tally.items() if v == 17 and k in ("contact", "office")) == 6
+
+
+def test_leaky_version_wrong_on_compare_and_switch_alerts_rollback_and_says_what_it_left_out():
+    book = _book()
+    _baseline(book, 16)
+    ctx = {"current": 18, "label": "v18", "targets": [16], "before": [16]}
+    rows = [("A4", "A", False, "contact"), ("B4", "B", False, "compare"), ("C4", "C", True, "price"),
+            ("A4", "A", False, "switch"), ("C4", "C", False, "office"), ("B4", "B", False, "compare")]
+    alerts = _ask(book, 18, rows, ctx)
+    assert len(alerts) == 1
+    alert = alerts[0]
+    assert alert["suggest"] == "rollback" and alert["target"] == 16
+    assert alert["wrong"] == 3 and alert["total"] == 6 and alert["rooms"] == ["A", "B"]
+    assert alert["skipped"] == 2 and alert["baseline"] == [16]
+    weak = {w["kind"]: w for w in alert["weak"]}
+    assert set(weak) == {"contact", "office"}
+    assert weak["contact"] == {"kind": "contact", "wrong": 5, "total": 10, "versions": [16], "skipped": 1}
+    assert weak["office"]["wrong"] == 7 and weak["office"]["skipped"] == 1
+    assert all(ex["question"] in ("câu compare", "câu switch") for ex in alert["examples"])
+    text = alert_text(alert)
+    assert "sai 3/6" in text
+    assert ("Không tính thêm 2 câu sai loại tổng đài, tư vấn văn phòng: các bản trước (v16) "
+            "cũng hay sai (tổng đài sai 5/10, tư vấn văn phòng sai 7/10).") in text
+    assert "quay lui về v16" in text
+
+
+def test_without_a_baseline_every_wrong_answer_counts_as_before():
+    book = _book()
+    ctx = {"current": 5, "label": "v5", "targets": [4, 3], "before": [4, 3]}  # never probed
+    rows = [("A4", "A", False, "contact"), ("B4", "B", True, "price"), ("B4", "B", False, "office")]
+    assert _ask(book, 5, rows, ctx) == []
+    alert = book.add_probe(5, "C4", "C", False, {"question": "q"}, ctx, kind="contact")
+    assert alert is not None and alert["wrong"] == 3 and alert["total"] == 4
+    assert alert["skipped"] == 0 and alert["weak"] == [] and alert["suggest"] == "rollback"
+    assert "Không tính" not in alert_text(alert)
+    # too few answers of a kind in the versions before: not weak either
+    thin = _book()
+    for ok in (False, False, True, False):  # 3/4 wrong, but only 4 answers (WEAK_MIN = 5)
+        thin.count(4, "A4", "contact", ok)
+    assert thin.weak_kinds([4]) == {}
+
+
+def test_a_short_lived_rollback_target_borrows_from_older_good_versions():
+    book = _book()
+    _baseline(book, 15)
+    book.count(16, "A4", "contact", True)  # v16 was current a minute: 2 contact answers, both right
+    book.count(16, "B4", "contact", True)
+    weak = book.weak_kinds([16], [16, 15])
+    assert weak["contact"] == {"wrong": 5, "total": 12, "versions": [16, 15]}
+    assert book.weak_kinds([16]) == {}  # the targets alone know too little
+    # enough answers in the targets: older versions are not looked at
+    for _ in range(5):
+        book.count(16, "C4", "office", True)
+    assert "office" not in book.weak_kinds([16], [16, 15])
+
+
+def test_quarantine_ignores_weak_kind_noise_on_the_other_machines():
+    book = _book()
+    _baseline(book, 16)
+    ctx = {"current": 17, "label": "v17", "targets": [16], "before": [16]}
+    rows = [("A4", "A", True, "price"), ("A4", "A", False, "contact"), ("A4", "A", True, "speed"),
+            ("A4", "A", True, "compare"), ("C4", "C", True, "price"), ("C4", "C", True, "switch"),
+            ("C4", "C", True, "speed"), ("B4", "B", False, "price"), ("B4", "B", False, "compare"),
+            ("B4", "B", False, "switch")]
+    alerts = _ask(book, 17, rows, ctx)
+    assert len(alerts) == 1 and alerts[0]["suggest"] == "quarantine" and alerts[0]["machine"] == "B4"
+    assert alerts[0]["skipped"] == 1
+    book.act(alerts[0]["alert_id"], "quarantine")
+    assert not any(v == 17 and m == "B4" for v, _, m in book.tally)  # B4's answers say nothing of v17
+
+
+def test_a_restarted_monitor_learns_the_baseline_from_its_own_log(tmp_path):
+    from fleetcast.monitor import _past_probes, good_before
+
+    log = tmp_path / "monitor.jsonl"
+    lines = [{"ev": "monitor_state", "on": True}]
+    lines += [{"ev": "probe_result", "version": 16, "machine": "A4", "room": "A", "kind": "contact",
+               "ok": i % 2 == 0} for i in range(10)]
+    lines += [{"ev": "probe_result", "version": 16, "machine": "A4", "kind": "price", "ok": None}]
+    log.write_text("\n".join(json.dumps(e) for e in lines) + "\n{\"ev\": \"probe_res", encoding="utf-8")
+    book = _book()
+    assert book.learn(_past_probes(str(log))) == 10  # no verdict (ok None) and a torn line skipped
+    assert book.weak_kinds([16]) == {"contact": {"wrong": 5, "total": 10, "versions": [16]}}
+    assert book.answers == {} and book.alerts == {}  # history never raises an alert by itself
+    assert _past_probes(str(tmp_path / "missing.jsonl")) == []
+    view = {"current": 6, "history": [1, 2, 3, 4, 5, 3, 6], "deaths": {"2": {}}, "abandoned": [4]}
+    assert good_before(view) == [3, 5, 1]
+
+
+def test_a_version_a_person_rolled_back_from_never_pages_again_while_still_current():
+    # live run: v39 stayed current ~90 s while the rollback's barrier retried, and paged again
+    book = _book()
+    ctx = {"current": 39, "label": "v39", "targets": [37], "before": [37]}
+    rows = [("A1", "A", False, "compare"), ("B3", "B", False, "switch"), ("C3", "C", False, "compare")]
+    first = _ask(book, 39, rows, ctx)
+    assert len(first) == 1 and first[0]["suggest"] == "rollback"
+    book.act(first[0]["alert_id"], "rollback")
+    again = rows + [("A3", "A", False, "switch"), ("B4", "B", False, "compare"), ("C1", "C", False, "switch")]
+    assert _ask(book, 39, again, ctx) == []
+    assert book.add_report({"version": 39, "session": "s1", "source": "customer"}, ctx) is None
+    # a failed rollback (ok=False) does not silence anything
+    other = _book()
+    alert = _ask(other, 39, rows, ctx)[0]
+    other.act(alert["alert_id"], "rollback", ok=False)
+    other.alerts[alert["alert_id"]]["expires"] = 0  # the open alert ran out
+    assert _ask(other, 39, rows, ctx) != []

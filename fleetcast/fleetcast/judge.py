@@ -267,6 +267,10 @@ _EVIDENCE = (" For every item first write \"evidence\": in English, at most 25 w
 # Pictures get more thinking: at "low", Haiku sometimes failed a picture it had just described
 # as matching (E9 images: 6/8 at low with pass-first rows, 7/8 with evidence-first rows).
 REVIEW_EFFORT = {"images": "medium"}
+# Eval cases too think at "medium" (Haiku 5.5's own default): at "low" the two orderings disagreed
+# on 2 of 6 cases of a good release in the live demo (v36: a right "300.000" and a right hotline
+# answer), and a case the orderings disagree on fails, so the good release was revoked.
+GRADE_EFFORT = "medium"
 REVIEW_PROMPTS = {
     "container": """You review a container image release before it is rolled out to a fleet of
 production servers. You get the release notes, the new image configuration with its build history
@@ -435,7 +439,7 @@ class ClaudeJudge(Judge):
         ordered = list(reversed(items)) if answer_first else list(items)
         ids = {item.id for item in items}
         return await self._request(SYSTEM_PROMPT, render_cases(ordered, notes, answer_first),
-                                   grade_schema(ids), "cases", ids)
+                                   grade_schema(ids), "cases", ids, effort=GRADE_EFFORT)
 
     async def grade(self, items: list[CaseInput], notes: str = "") -> list[Mark]:
         if not items:

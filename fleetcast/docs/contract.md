@@ -918,6 +918,7 @@ chỉ số mới.
   - `ClaudeJudge` (`claude`): chấm mỗi câu hai lần, lần hai đảo thứ tự câu và đặt câu trả lời
     trước đáp án; câu chỉ đạt khi cả hai lần đều đạt.
     - Model đọc từ `FLEETCAST_JUDGE_MODEL`, mặc định `claude-haiku-5-5`.
+    - Chấm câu ở `effort: medium` (v2.11; trước là `low`).
     - Dùng structured output.
     - Từ chối (`stop_reason == "refusal"`), bị cắt ngang hoặc trả lời sai dạng đều coi là không
       có kết luận.
@@ -1036,7 +1037,7 @@ trễ theo lô 0,5 s) và sự kiện ghi trước lúc mở dấu vết bị b�
 | `FLEETCAST_MIRROR_FRACTION` | cổng | Ghi đè `mirror_fraction` của spec (demo 0,2) |
 | `LLAMA_MAX_TOKENS`, `LLAMA_TIMEOUT` | máy chạy ứng dụng | Giới hạn câu trả lời của mô hình thật (demo 120 token, 60 s) |
 | `FLEETCAST_MONITOR_INTERVAL` | `monitor` | Giây giữa hai vòng thăm dò (mặc định 60; demo 8). Mỗi vòng hỏi mỗi máy chạy ứng dụng một câu |
-| `FLEETCAST_MONITOR_WINDOW`, `FLEETCAST_MONITOR_THRESHOLD` | `monitor` | Cảnh báo khi ít nhất `THRESHOLD` (3) trong `WINDOW` (10) câu thăm dò gần nhất của bản hiện hành sai |
+| `FLEETCAST_MONITOR_WINDOW`, `FLEETCAST_MONITOR_THRESHOLD` | `monitor` | Cảnh báo khi ít nhất `THRESHOLD` (3) trong `WINDOW` (10) câu thăm dò gần nhất của bản hiện hành sai, không tính câu sai thuộc loại các bản trước cũng hay sai (v2.11) |
 | `FLEETCAST_JUDGE` (của `monitor`, đặt từ `FLEETCAST_MONITOR_JUDGE`) | `monitor` | Giám khảo cho câu thăm dò đã qua kiểm cứng: `rules` (mặc định) hoặc `claude` |
 | `FLEETCAST_REPORT_THRESHOLD` | dashboard | Số phiên khách khác nhau bấm "Báo sai" trong 5 phút để có cảnh báo (mặc định 3) |
 | `FLEETCAST_TELEGRAM_TOKEN_FILE`, `FLEETCAST_TELEGRAM_CHATS_FILE` | `telebot` | Token bot và danh sách chat/người dùng được phép (mỗi số một dòng hoặc cách nhau dấu phẩy), mount từ `deploy/keys/telegram_token`, `deploy/keys/telegram_chats` |
@@ -1136,6 +1137,22 @@ ghim chỉ số); bộ kiểm tra xếp `user_reply` của mỗi cổng theo `pi
 nên một câu trả lời chậm 56 s ghi sau câu đến sau nó không còn bị báo là cổng ghim lùi. Dashboard (cụm thật): máy
 lỡ lượt hỏi `Peer/Status` (đang bận gửi khối) vẫn hiện bằng câu trả lời trước trong `PEER_GRACE` = 4 s rồi mới là
 "tắt"; một máy vừa khởi động lại vẫn được đặt lại nhịp chạy chậm như trước.
+Giám sát sau phát hành chỉ báo khi bản mới sai nhiều hơn các bản trước (không đổi dây gRPC, lệnh Raft hay biến môi
+trường): ngưỡng 3/10 chỉ tính câu sai thuộc loại (`probe_result.kind`) **không vốn yếu**. Một loại là vốn yếu khi các
+bản trước, gộp lại, có ít nhất `WEAK_MIN` = 5 câu loại đó đã chấm và sai từ `WEAK_RATE` = 20 % trở lên. "Các bản
+trước" là các bản có thể quay lui về (`targets`); loại nào ở đó chưa đủ 5 câu thì lấy thêm các bản tốt cũ hơn,
+mới trước (đã chạy, không bị thu hồi, không bị người quay lui khỏi). Loại không đủ dữ liệu thì vẫn tính như cũ. Đo
+trên cụm thật: tổng đài sai 48 %, tư vấn văn phòng 72 % ở mọi bản, và 13/15 cảnh báo là bản tốt bị báo vì hai loại
+này. Phát lại 5.287 câu đã đo qua luật mới thì chỉ còn 2 cảnh báo thật (bản lọt lưới), bật cùng lúc như trước.
+`bug_alert` của bộ giám sát có thêm `skipped`, `weak`, `baseline` (`docs/log.md`), và tin Telegram có thêm câu
+"Không tính thêm N câu sai loại …: các bản trước (vK, …) cũng hay sai (…)". Quyết định cách ly cũng bỏ qua câu
+loại vốn yếu ở các máy khác. Dịch vụ `monitor` đọc lại `probe_result` của chính nó lúc khởi động, nên khởi động
+lại không mất dữ liệu các bản trước.
+Khi người đã bấm quay lui khỏi một bản, bộ giám sát và phản ánh của khách không báo lại bản đó nữa, kể cả khi nó
+còn là bản hiện hành trong lúc rào của bản quay lui đang chạy (đo trên cụm thật: v39 báo lần hai 70 s sau khi đã
+bấm). Giám khảo Claude chấm câu ở `effort: medium` thay vì `low`: ở `low`, 2/6 lần chấm lại sáu câu đúng của một
+bản tốt (v36) có câu hai lần chấm không khớp nên cả bản bị thu hồi; ở `medium` là 0/6, mỗi lần chấm 2,5–3,1 s,
+và ba câu sai (tổng đài, tốc độ, lộ lời nhắc) vẫn trượt cả 3/3 lần.
 
 **v2.10**, mọi máy chạy trợ lý (`apps`; không đổi dây gRPC, lệnh Raft, bất biến hay dạng spec):
 `demo_spec(apps="none"|"last"|"all")`, mặc định `"last"` như cũ (`app_last=False` vẫn là
