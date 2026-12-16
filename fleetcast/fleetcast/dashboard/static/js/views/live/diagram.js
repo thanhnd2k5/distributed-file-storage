@@ -5,7 +5,9 @@
  *   createDiagram(host, { onNode(id) }) → {
  *     root,
  *     setTopology(topo) → bool   build nodes and groups (topology of demo/model.js topologyFromFrame)
- *     paint(views, { touched })  views[id] = { parts: [{ t, tone }], vc, ring: { p, c } | null, lead, off, cut }
+ *     paint(views, { touched })  views[id] = { parts: [{ t, tone }], vc, ring: { p, pre?, c } | null, lead, off, cut,
+ *                                busy }: ring.pre the share already held from the previous version (muted), busy a
+ *                                part working right now (a soft pulse)
  *     play(messages, opts)       messages [{ from, to[], label, mk, w, v?, n? }]; waves play one after the
  *                                other, a wave in parallel; opts { instant, onDone } → { finish(), cancel() }
  *     sendChunks(jobs, { onLand })  numbered chunk blocks along the connectors, one hop each: jobs [{ src, dst,
@@ -29,14 +31,16 @@
  *     showJourney(hops | null)   a chunk's hops [{ step, src, dst, kind, state: done | moving | waiting }]: each along
  *                                its route in the hop colour; highlightHop(step | null) brings one hop forward with
  *                                its step number (no number otherwise: thirty numbers at once read as noise)
- *     spotlight(ids | null, half)  the machines and boxes a step of the release involves stay, those it touches in
- *                                the background (half: a Set) step back a little, the rest more (signalling: the
- *                                eye goes where the step happens)
+ *     spotlight(ids | null, half, tags)  the boxes a step of the release involves get an accent outline (tags[gid]: a
+ *                                short word on the box's title, e.g. "đang kiểm định · 14 s"), those it touches in
+ *                                the background (half: a Set) step back a little, the rest a little more; tiles and
+ *                                labels never below 0.7, the wiring that is not the step's recedes to 0.45
  *     setReplay(on), replayDraw(items)  "Mô phỏng": the fleet's own hops are not drawn; items [{ key, src, dst, kind,
  *                                idx, version, p, cur }] are blocks at p (0..1) along their routes; flash(ids)
  *     opts.onRelayout()          after a new layout (a replay that is paused draws itself again)
- *     dock(node, onDock(bool))   keep node in the free slot of the right column (under "Kiểm định"); onDock(false)
- *                                when the layout has no such slot (narrow): the caller places it elsewhere
+ *     dock(node, onDock(bool))   keep node in the cards' column (wide: the fourth column, full height, reserved
+ *                                whether a card shows or not); onDock(false) when the layout has none (narrow): the
+ *                                caller places it elsewhere
  *     wouldDock(extraH)          whether the slot would exist with the canvas extraH px taller
  *     setSelected(id), relayout(), clearFlows(), destroy()
  *   }
@@ -48,11 +52,17 @@
  * phòng → trưởng phòng in purple (arcs over the rooms: the relay), and inside a room in orange (chords across
  * the ring).
  *
- * Wide layout: a top band (người phát hành → Kho gốc, Kiểm định on the right), the rooms side by side under
- * it, the right column holding the free slot and Cổng ← khách hàng; the customers' and the validator's lane
- * runs under the rooms into each app host.
+ * Wide layout (wideLayout): four columns read left to right, as on the architecture slide: the people (người phát
+ * hành, khách hàng, người duyệt), the services stacked (Kiểm định, Cổng, Quan sát), the core (Kho gốc over the
+ * rooms, the trial room first), then the cards' column. One dashed control trunk at the services/core boundary
+ * carries the verdict, Cổng's new version and a person's rollback to Kho gốc; Cổng's bus runs under the rooms.
  *
- * Narrow layout (under ~1100 px): Kho gốc, then Kiểm định, the rooms side by side, Cổng; the diagram scrolls.
+ * Narrow layout (under ~1100 px): the same story top to bottom (Kiểm định, Cổng, Quan sát, then người phát
+ * hành → Kho gốc and the rooms side by side); the diagram scrolls.
+ *
+ * "Quan sát" (topo.watch = { monitor, bot, reviewer }: node ids; absent, no group): the post-release watch path.
+ * Bộ giám sát asks its probes through Cổng, its alert goes to Telegram and on to Người duyệt (the person who
+ * decides), and that person's press comes back to Kho gốc as a Raft command (on the control trunk).
  */
 import { el, setText, injectCSS, prefersReducedMotion } from "../../core.js";
 import { nodeIcon, glyph, categoryOf } from "./icons.js";
@@ -84,12 +94,28 @@ injectCSS("diagram", `
   font-size: var(--dg-fs-grp, 13px); font-weight: 600; color: var(--text-2); white-space: nowrap;
 }
 .dg-grp-h .fc-glyph { flex: none; }
-/* rooms: the leader sits at the top centre of the ring, so the name (and "phòng thử" under it) takes the corner */
+/* wide: the services and Kho gốc carry their title on the top border (the box keeps its height for the tiles) */
+.dg-grp.is-legend > .dg-grp-h { top: -9px; left: 8px; height: 18px; padding: 0 6px; border-radius: 4px; background: var(--bg); line-height: 18px; }
+/* rooms: the leader sits at the top centre of the ring, so the name (and the trial tag under it) takes the corner */
 .dg-grp.is-room .dg-grp-h { height: auto; min-height: var(--dg-gh, 30px); flex-wrap: wrap; align-content: flex-start; row-gap: 4px; padding-top: 6px; }
 .dg-grp-sub { font-weight: 400; color: var(--text-3); }
-.dg.is-narrow .dg-grp.is-room .dg-grp-h > span:first-child { display: none !important; }
+/* the corner is narrow: the name alone on its row, "thử" under it (the room's amber border says the rest) */
+.dg-grp.is-room .dg-grp-h > span:first-child { display: none !important; }
+.dg:not(.is-narrow) .dg-grp.is-room .dg-grp-h { min-height: 0; row-gap: 3px; padding-top: 5px; }
+.dg:not(.is-narrow) .dg-tag-l { display: none; }
+.dg:not(.is-narrow) .dg-tag { height: 18px; padding: 0 6px; font-size: 11px; }
 .dg.is-narrow .dg-tag { padding: 0 5px; }
 .dg.is-narrow .dg-tag i { display: none; }
+/* a step's focus: the boxes it involves get an accent outline and a short tag on their title, nothing fades much */
+.dg-grp.is-focus { border-color: var(--accent, #338ced); box-shadow: 0 0 0 1px var(--accent, #338ced), 0 0 14px color-mix(in srgb, var(--accent, #338ced) 28%, transparent); }
+.dg-grp.is-trial.is-focus { border-color: var(--warning, #fbb315); box-shadow: 0 0 0 1px var(--warning, #fbb315), 0 0 14px color-mix(in srgb, var(--warning, #fbb315) 30%, transparent); }
+.dg-ftag {
+  display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 7px; border-radius: 9px; font-size: 11px; font-weight: 600;
+  color: #fff; background: var(--accent, #338ced); white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.dg-ftag[hidden] { display: none; }
+.dg-ftag i { width: 6px; height: 6px; border-radius: 50%; background: #fff; animation: dg-blink 1.2s ease-in-out infinite; }
+@keyframes dg-blink { 50% { opacity: 0.35; } }
 .dg-tag {
   display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border-radius: var(--r-sm, 4px);
   border: 1px solid var(--warning, #fbb315); font-size: 12px; font-weight: 500; color: var(--text); background: var(--bg);
@@ -110,6 +136,8 @@ injectCSS("diagram", `
 .dg-ring { position: absolute; left: -6px; top: -6px; width: calc(var(--T) + 12px); height: calc(var(--T) + 12px); overflow: visible; }
 .dg-ring rect { fill: none; stroke-width: 3; stroke-linecap: round; }
 .dg-ring .dg-ring-bg { stroke: var(--border-strong, #2e3035); }
+/* chunks the machine already had from the previous version (identical, not sent again): a muted share first */
+.dg-ring .dg-ring-pre { stroke: color-mix(in srgb, var(--text-3) 70%, var(--border-strong, #2e3035)); stroke-linecap: butt; }
 .dg-vdot {
   position: absolute; right: -5px; bottom: -5px; width: 14px; height: 14px; border-radius: 50%;
   background: var(--c, var(--v-none)); border: 2.5px solid var(--bg);
@@ -138,6 +166,8 @@ injectCSS("diagram", `
   font-size: var(--dg-fs-name, 14px); line-height: var(--dg-lh-name, 20px); font-weight: 600;
   color: var(--text); white-space: nowrap; text-align: center;
 }
+/* a name set on two lines where its column is narrow ("Người / phát hành") */
+.dg-node.is-wrap .dg-name { white-space: pre; }
 .dg-st {
   display: flex; justify-content: center; gap: 8px; min-height: var(--dg-lh-st, 18px);
   font-size: var(--dg-fs-st, 13px); line-height: var(--dg-lh-st, 18px); color: var(--text-2); white-space: nowrap;
@@ -164,8 +194,26 @@ injectCSS("diagram", `
   border: 2px solid var(--accent, #338ced); pointer-events: none;
 }
 
-.dg-e { fill: none; stroke: var(--dg-edge); stroke-width: 1.5; stroke-linejoin: round; }
+/* a part that is working right now (the validator asking, the judge marking): a soft pulse round its tile */
+.dg-node.is-busy .dg-tile::before {
+  content: ""; position: absolute; inset: -4px; border-radius: calc(var(--T) * 0.23 + 4px); pointer-events: none;
+  box-shadow: 0 0 0 2px var(--accent, #338ced); animation: dg-busy 1.6s ease-out infinite;
+}
+@keyframes dg-busy {
+  0% { box-shadow: 0 0 0 2px var(--accent, #338ced), 0 0 0 0 color-mix(in srgb, var(--accent, #338ced) 50%, transparent); }
+  100% { box-shadow: 0 0 0 2px var(--accent, #338ced), 0 0 0 10px transparent; }
+}
+/* people (no box of their own) in a step's focus: an accent ring round the tile */
+.dg-node.is-focus .dg-tile::before {
+  content: ""; position: absolute; inset: -4px; border-radius: calc(var(--T) * 0.23 + 4px); pointer-events: none;
+  box-shadow: 0 0 0 2px var(--accent, #338ced), 0 0 12px color-mix(in srgb, var(--accent, #338ced) 40%, transparent);
+}
+
+.dg-e { fill: none; stroke: var(--dg-edge); stroke-width: 1.5; stroke-linejoin: round; transition: opacity 300ms var(--ease, ease); }
 .dg-e.is-ctl { stroke-dasharray: 5 5; }
+/* the alert's way to a person: Bộ giám sát → Telegram → Người duyệt */
+.dg-e.is-alert { stroke: color-mix(in srgb, var(--dg-rev) 60%, var(--dg-edge)); }
+.dg-head.is-alert { fill: color-mix(in srgb, var(--dg-rev) 60%, var(--dg-edge)); }
 .dg-e.is-bus { stroke: var(--dg-grp-line); stroke-width: 1.5; }
 .dg-head { fill: var(--dg-edge); }
 .dg-fp { fill: none; stroke-width: 3.5; stroke-linecap: round; stroke-linejoin: round; transition: opacity 700ms var(--ease, ease); }
@@ -230,12 +278,15 @@ injectCSS("diagram", `
 /* past the few blocks a viewer can follow: off the diagram (the narration line counts them) */
 .dg-pk.is-over { opacity: 0; pointer-events: none; transition: none; }  /* out at once (no ghost fading out), back in softly */
 .dg-ctrail.is-over { opacity: 0; transition: none; }
-/* a step of the release: what it does not involve steps back */
-.dg-node, .dg-grp { transition: opacity 300ms var(--ease, ease); }
-.dg-node.is-back { opacity: 0.3; }
-.dg-grp.is-back { opacity: 0.45; }
-.dg-node.is-half { opacity: 0.6; }
-.dg-grp.is-half { opacity: 0.7; }
+/* a step of the release: what it does not involve steps back a little. Tiles and labels never go below 0.7 (a
+   faded diagram read as broken); the wiring recedes further, the step's own parts are outlined instead */
+.dg-node, .dg-grp { transition: opacity 300ms var(--ease, ease), box-shadow 300ms var(--ease, ease); }
+.dg-node.is-back { opacity: 0.7; }
+.dg-grp.is-back { opacity: 0.7; }
+.dg-node.is-half { opacity: 0.85; }
+.dg-grp.is-half { opacity: 0.85; }
+.dg.has-spot .dg-e:not(.is-lit):not(.is-relay) { opacity: 0.45; }
+.dg.has-spot .dg-head:not(.is-lit) { opacity: 0.45; }
 .dg-ctrail.is-out { opacity: 0; }
 .dg-pk.is-dim { opacity: 0.6; }
 .dg-pk.is-out { opacity: 0; }
@@ -254,8 +305,8 @@ injectCSS("diagram", `
 .dg-qs-ring { fill: none; stroke: var(--accent, #338ced); stroke-width: 2; opacity: 0; }
 /* a chunk's journey: each hop along its route in the hop colour; the rest of the wiring recedes. A step number
    shows only for the hop whose timeline row is hovered (a number on every hop was unreadable) */
-.dg.has-journey .dg-e:not(.is-relay) { opacity: 0.3; }
-.dg.has-journey .dg-e.is-relay { opacity: 0.25; }
+.dg.has-journey .dg-e:not(.is-relay), .dg.has-journey .dg-head { opacity: 0.45; }
+.dg.has-journey .dg-e.is-relay { opacity: 0.3; }
 .dg-jr { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; opacity: 0.9; transition: opacity 200ms var(--ease, ease), stroke-width 200ms var(--ease, ease); }
 .dg-jr.is-cross { stroke-width: 3.5; }
 .dg-jr.is-moving { stroke-dasharray: 6 5; opacity: 0.75; }
@@ -297,24 +348,27 @@ injectCSS("diagram", `
 .dg-legend svg { flex: none; }
 @media (prefers-reduced-motion: reduce) {
   html:not([data-motion="full"]) :is(.dg-fp, .dg-pill, .dg-tile > svg.fc-tile, .dg-pk .pk-body, .dg-jr, .dg-jm) { transition: none; }
+  html:not([data-motion="full"]) :is(.dg-node.is-busy .dg-tile::before, .dg-ftag i) { animation: none; }
 }
 [data-motion="reduced"] :is(.dg-pk .pk-body, .dg-jr, .dg-jm) { transition: none; }
+[data-motion="reduced"] :is(.dg-node.is-busy .dg-tile::before, .dg-ftag i) { animation: none; }
 `);
 
 const SVG = (tag, attrs, ...kids) => el(`svg:${tag}`, attrs, ...kids);
-const NAME = { publisher: "Người phát hành", customer: "Khách hàng", judge: "Giám khảo" };
+const NAME = { publisher: "Người phát hành", customer: "Khách hàng", judge: "Giám khảo", monitor: "Bộ giám sát", telegram: "Telegram", reviewer: "Người duyệt" };
 const FLOW_VAR = { data: "var(--dg-data)", req: "var(--dg-req)", ctl: "var(--dg-ctl)", rev: "var(--dg-rev)" };
 /** Labels worth showing even where space is tight. */
 const KEY_LABELS = new Set(["trial", "eval", "eval-reply", "judge", "verdict-pass", "verdict-fail", "prepare", "vote-yes",
-  "vote-wait", "vote-no", "commit-tx", "abort-tx", "revoke", "death", "ask", "read", "raft"]);
+  "vote-wait", "vote-no", "commit-tx", "abort-tx", "revoke", "death", "ask", "read", "raft", "alert", "rollback", "quarantine"]);
 const BULK = new Set(["chunk", "upload", "read", "shadow", "repair", "push"]);
 
-/** Which colour family a message belongs to. */
+/** Which colour family a message belongs to. A probe is a question (it goes through Cổng like a customer's), an
+ *  alert is drawn like a revocation, a person's rollback or quarantine is a Raft command (control). */
 export function flowKind(mk) {
   switch (mk) {
     case "upload": case "chunk": case "trial": case "repair": case "push": return "data";
-    case "ask": case "read": case "eval": case "eval-reply": case "shadow": return "req";
-    case "revoke": case "death": return "rev";
+    case "ask": case "read": case "eval": case "eval-reply": case "shadow": case "probe": return "req";
+    case "revoke": case "death": case "alert": return "rev";
     default: return "ctl";
   }
 }
@@ -412,51 +466,33 @@ function nodeBox(cx, cy, T, cw, lab = "b") {
 const rowW = (n, T, cw) => 2 * GP + n * (T + LG + cw) + Math.max(0, n - 1) * HG;
 
 /**
- * A row group (Kho gốc, Kiểm định, Cổng): labels beside the tiles and a bus under them that every line in or
- * out of the group runs along, so no line crosses a label.
+ * A room's machines on a ring: slot 0 at the top (the leader), the others clockwise, R across and Ry down (Ry = R
+ * is a circle). dy is measured from the top slot's centre. Labels go under the tiles, the leader's beside it (to the
+ * right), so the chords from the leader never cross a label.
  */
-function rowGroup(L, gid, ids, x, y, T, cw, GH, busLine) {
-  const w = rowW(ids.length, T, cw);
-  const cy = y + GH + T / 2;
-  const busY = y + GH + T + 8;
-  const h = GH + T + 16;
-  ids.forEach((id, i) => {
-    const x0 = x + GP + i * (T + LG + cw + HG);
-    L.nodes[id] = nodeBox(x0 + T / 2, cy, T, cw, "r");
-  });
-  L.groups[gid] = { x, y, w, h };
-  L.inner[gid] = { type: "bus", y: busY };
-  if (busLine && ids.length > 1) {
-    const xs = ids.map((id) => L.nodes[id].cx);
-    L.statics.push({ pts: [{ x: xs[0], y: busY }, { x: xs[xs.length - 1], y: busY }], cls: "is-ctl" });
-    for (const xx of xs) L.statics.push({ pts: [{ x: xx, y: cy + T / 2 }, { x: xx, y: busY }], cls: "is-ctl" });
-  }
-  return { x, y, w, h, cy, busY, r: x + w, b: y + h };
-}
-
-/**
- * A room's machines on a circle of radius R: slot 0 at the top (the leader), the others clockwise. dy is
- * measured from the top slot's centre. Labels go under the tiles, the leader's beside it (to the right), so
- * the chords from the leader never cross a label.
- */
-function ringGeom(n, T, cw, R, f) {
+function ringGeom(n, T, cw, R, f, Ry = R) {
   const slots = [];
   for (let k = 0; k < n; k++) {
     const a = -Math.PI / 2 + (k * 2 * Math.PI) / Math.max(1, n);
-    slots.push({ k, a, dx: n > 1 ? R * Math.cos(a) : 0, dy: n > 1 ? R + R * Math.sin(a) : 0 });
+    slots.push({ k, a, dx: n > 1 ? R * Math.cos(a) : 0, dy: n > 1 ? Ry + Ry * Math.sin(a) : 0 });
   }
   const maxDy = Math.max(0, ...slots.map((s) => s.dy));
   const pad = 10;
   return { slots, w: 2 * R + cw + 2 * pad, h: 8 + T + maxDy + 5 + f.nl + f.sl + 6 };
 }
 
+/** How far down a ring reaches (Ry): four machines or fewer sit on a flatter ring, as flat as the labels allow (the
+ *  leader's label beside it clears the next tile, the bottom label clears the two at the sides); the rooms then
+ *  leave the services' column the height it needs. */
+const ringRy = (n, T, f, R) => (n <= 4 ? Math.min(R, Math.max(T / 2 + 22, f.nl + f.sl + 6)) : R);
+
 /**
- * Place one room at (x, top): its nodes, ring, and the two ports (leader's top, app host's foot). head: a row
- * for the room's name above the ring (narrow rooms have no corner wide enough for it).
+ * Place one room at (x, top): its nodes, ring, and its ports (the leader's top, the app host's foot, the machine
+ * furthest left). head: a row for the room's name above the ring (narrow rooms have no corner wide enough for it).
  */
-function placeRoom(L, room, x, top, T, cw, R, f, head = 0) {
+function placeRoom(L, room, x, top, T, cw, R, f, head = 0, Ry = R) {
   const ids = room.machines;
-  const g = ringGeom(ids.length, T, cw, R, f);
+  const g = ringGeom(ids.length, T, cw, R, f, Ry);
   g.h += head;
   const cx = x + g.w / 2;
   const lcy = top + head + 8 + T / 2;
@@ -465,7 +501,7 @@ function placeRoom(L, room, x, top, T, cw, R, f, head = 0) {
   const take = (s) => free.splice(free.indexOf(s), 1)[0];
   const at = {};
   if (ids.length) at[ids[0]] = take(free[0]);
-  // the app host sits at the foot of the ring, facing the customers' and the validator's lane
+  // the app host sits at the foot of the ring, facing the customers' lane
   for (const id of ids.slice(1)) {
     if (!apps.has(id) || !free.length) continue;
     at[id] = take(free.reduce((b, s) => (Math.sin(s.a) > Math.sin(b.a) + 1e-6 ? s : b), free[0]));
@@ -478,15 +514,26 @@ function placeRoom(L, room, x, top, T, cw, R, f, head = 0) {
   const gid = `room:${room.id}`;
   L.groups[gid] = { x, y: top, w: g.w, h: g.h, hw: head ? g.w - 12 : Math.max(64, g.w / 2 - T / 2 - 14) };
   L.inner[gid] = { type: "ring" };
-  if (ids.length > 2) L.rings.push({ cx, cy: lcy + R, r: R });
+  if (ids.length > 2) L.rings.push({ cx, cy: lcy + Ry, r: R, ry: Ry, gid });
   const lead = ids[0];
   const low = ids.find((id) => apps.has(id) && id !== lead)
     || ids.slice().sort((a, b) => L.nodes[b].cy - L.nodes[a].cy)[0];
+  // the machine furthest to the left: the validator's line (wide) comes in at its tile
+  const left = ids.length > 1 ? ids.slice(1).reduce((b, id) => (L.nodes[id].cx < L.nodes[b].cx - 0.5 ? id : b)) : lead;
   return {
     x, y: top, w: g.w, h: g.h, b: top + g.h, cx,
     top: lead ? { node: lead, x: cx, y: lcy - T / 2 } : null,
     low: low ? { node: low, x: L.nodes[low].cx, y: L.nodes[low].cy + T / 2 } : null,
+    left: left ? { node: left, x: L.nodes[left].cx - T / 2, y: L.nodes[left].cy } : null,
   };
+}
+
+/** The tile row of the leftmost machine of a ring of n (relative to the room's top), for laying out before placing. */
+function leftDy(n, T, R, Ry) {
+  if (n < 2) return 8 + T / 2;
+  const slots = ringGeom(n, T, 0, R, { nl: 0, sl: 0 }, Ry).slots.slice(1);
+  const s = slots.reduce((b, x) => (x.dx < b.dx - 0.5 ? x : b), slots[0]);
+  return 8 + T / 2 + s.dy;
 }
 
 /** A cubic arc from a to b that rises by h (as points: pathD draws polylines). */
@@ -522,6 +569,9 @@ function groupsOf(topo) {
     rooms: (topo.rooms || []).map((r) => ({
       id: r.id, trial: !!r.trial, machines: (r.machines || []).map((m) => m.id), apps: (r.machines || []).filter((m) => m.app).map((m) => m.id),
     })),
+    // the post-release watch: [monitor, bot], or none; the person its alert goes to
+    watch: topo.watch ? [topo.watch.monitor || "monitor", topo.watch.bot || "telebot"] : [],
+    reviewer: topo.watch ? topo.watch.reviewer || "reviewer" : "",
   };
 }
 
@@ -530,14 +580,65 @@ function widths(T, f) {
   return {
     M: Math.max(T + 12, textW(10, f.st)),                        // machines: "chưa có bản" (may spill a little)
     O: Math.max(textW(8, f.name), textW(8, f.st)) + 6,          // origins: "origin-3", "follower"
-    G: Math.max(textW(9, f.name), textW(11, f.st)) + 6,         // validator, judge
-    W: Math.max(textW(4, f.name), textW(11, f.st)) + 4,         // gateways
-    P: textW(15, f.name) + 6,                                   // "Người phát hành"
-    C: Math.max(textW(10, f.name), textW(12, f.st)) + 6,        // "Khách hàng", "0 câu đã hỏi"
+    G: Math.max(textW(9, f.name), textW(11, f.st)) + 6,         // validator, judge (narrow)
+    W: Math.max(textW(4, f.name), textW(11, f.st)) + 4,         // gateways (narrow)
+    P: textW(15, f.name) + 6,                                   // "Người phát hành" (narrow, beside the tile)
+    C: Math.max(textW(10, f.name), textW(12, f.st)) + 6,        // "Khách hàng", "hỏi 12 câu" (narrow)
+    X: Math.max(textW(11, f.name), textW(12, f.st)) + 6,        // "Bộ giám sát", "chờ cảnh báo" (narrow)
+    // wide, the services' column: one label width for its three groups, so their tiles line up (Bộ giám sát
+    // sits right under a gateway); a status past twelve characters drops its second part ("14 s", "8 s/lượt")
+    K: Math.max(textW(11, f.name), textW(12, f.st)) + 4,
+    // wide, the people's column: labels under the tiles, eleven characters ("Người phát hành" on two lines)
+    Q: Math.max(T + 12, textW(11, f.st) + 4),
   };
 }
 
-/** The relay arcs between the room leaders (the A–C arc rises above the others) and their group edges. */
+/**
+ * Wide: a group whose title sits on its top border, its nodes in a row with labels beside them and a bus under the
+ * tiles that every line in or out of the group runs along (so no line crosses a label). w: the box width (the
+ * column's), at least what the row needs.
+ */
+const PT = 12;  // from a legend-titled group's top border to its tiles
+function legendRow(L, gid, ids, x, y, T, cw, w, busLine) {
+  const cy = y + PT + T / 2;
+  const busY = y + PT + T + 7;
+  const h = PT + T + 14;
+  ids.forEach((id, i) => { L.nodes[id] = nodeBox(x + GP + i * (T + LG + cw + HG) + T / 2, cy, T, cw, "r"); });
+  w = Math.max(w || 0, rowW(ids.length, T, cw));
+  L.groups[gid] = { x, y, w, h, legend: true };
+  L.inner[gid] = { type: "bus", y: busY };
+  if (busLine && ids.length > 1) {
+    const xs = ids.map((id) => L.nodes[id].cx);
+    L.statics.push({ pts: [{ x: xs[0], y: busY }, { x: xs[xs.length - 1], y: busY }], cls: "is-ctl", gs: [gid] });
+    for (const xx of xs) L.statics.push({ pts: [{ x: xx, y: cy + T / 2 }, { x: xx, y: busY }], cls: "is-ctl", gs: [gid] });
+  }
+  return { x, y, w, h, cy, busY, r: x + w, b: y + h };
+}
+
+/**
+ * A row group (narrow: Kho gốc, Kiểm định, Cổng, Quan sát): the name in a header row, labels beside the tiles and a
+ * bus under them that every line in or out of the group runs along, so no line crosses a label.
+ */
+function rowGroup(L, gid, ids, x, y, T, cw, GH, busLine) {
+  const w = rowW(ids.length, T, cw);
+  const cy = y + GH + T / 2;
+  const busY = y + GH + T + 8;
+  const h = GH + T + 16;
+  ids.forEach((id, i) => {
+    const x0 = x + GP + i * (T + LG + cw + HG);
+    L.nodes[id] = nodeBox(x0 + T / 2, cy, T, cw, "r");
+  });
+  L.groups[gid] = { x, y, w, h };
+  L.inner[gid] = { type: "bus", y: busY };
+  if (busLine && ids.length > 1) {
+    const xs = ids.map((id) => L.nodes[id].cx);
+    L.statics.push({ pts: [{ x: xs[0], y: busY }, { x: xs[xs.length - 1], y: busY }], cls: "is-ctl", gs: [gid] });
+    for (const xx of xs) L.statics.push({ pts: [{ x: xx, y: cy + T / 2 }, { x: xx, y: busY }], cls: "is-ctl", gs: [gid] });
+  }
+  return { x, y, w, h, cy, busY, r: x + w, b: y + h };
+}
+
+/** The relay arcs between the room leaders (the first–last arc rises above the others) and their group edges. */
 function relayArcs(L, G, rooms, T, hAdj, hFar, E) {
   if (rooms.length < 2) return;
   L.relay = { arcs: [] };
@@ -557,120 +658,174 @@ function relayArcs(L, G, rooms, T, hAdj, hFar, E) {
 }
 
 /**
- * Wide: one band across the top (người phát hành → Kho gốc … Kiểm định), the rooms side by side under it as
- * rings, the right column holding the free slot and, at the bottom, Cổng ← khách hàng.
+ * Wide: four columns, read left to right as on the architecture slide (outside world → services → core), then the
+ * cards:
  *
- *   [Người phát hành] → [Kho gốc]  ─ ─ phán quyết ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─  [Kiểm định]
- *                          │ (blue: kho gốc → trưởng phòng)                       │
- *        ┌─────────────────┼─────────────┐                                       │  [ free slot ]
- *        │   ╭── purple arcs between the leaders (relay) ──╮                    │
- *      (A ring)          (B ring)          (C ring)                              │  [Cổng] ← khách
- *        └──────── teal lane under the rooms: cổng / validator → app host ───────┘
+ *   BÊN NGOÀI       DỊCH VỤ                 LÕI                                         THẺ
+ *   Người phát hành ──────────────────────► [Kho gốc · Raft]                            (dock,
+ *                                       ┆ (trunk)  │ blue: kho gốc → trưởng phòng        full
+ *                   [Kiểm định] ────────┼──► (Phòng A, thử)  (Phòng B)  (Phòng C)         height)
+ *   Khách hàng ───► [Cổng] ─────────────┼─┐        ▲            ▲           ▲
+ *                     ▲ probes          ┆ └────────┴────────────┴───────────┘ under the rooms
+ *   Người duyệt ◄── [Quan sát: Telegram ◄ Bộ giám sát]
+ *
+ * Every control line (the verdict, the new version for Cổng, a person's rollback) meets one dashed trunk at the
+ * boundary of services and core, which rises to Kho gốc's left edge and is labelled once. Kiểm định sits where its
+ * bus runs straight into the trial room's leftmost machine (the trial room is the first room); Bộ giám sát sits
+ * right under a gateway, so its probe line goes straight up. The cards' column is reserved at full height whether
+ * a card shows or not, so nothing moves when one appears.
  */
+const DOCK_MIN = 250, DOCK_MAX = 340;
 function wideLayout(topo, W, H) {
   const G = groupsOf(topo);
   const nR = G.rooms.length;
   if (!nR) return null;
-  const nO = Math.max(1, G.origins.length), nG = G.gate.length, nW = Math.max(1, G.gateways.length);
-  const maxM = Math.max(1, ...G.rooms.map((r) => r.machines.length));
-  for (const T of [40, 36, 32, 28].filter((t) => t <= MAX_T)) {
+  // the trial room first: the validator's line comes in from the left
+  const ti0 = G.rooms.findIndex((r) => r.trial);
+  const roomsG = ti0 > 0 ? [G.rooms[ti0], ...G.rooms.filter((_, i) => i !== ti0)] : G.rooms;
+  const nO = Math.max(1, G.origins.length);
+  const maxM = Math.max(1, ...roomsG.map((r) => r.machines.length));
+  const nFirst = Math.max(1, roomsG[0].machines.length);
+  const watchIds = G.watch.length ? [G.watch[1], G.watch[0]] : [];  // Telegram first: it faces Người duyệt
+  // the largest tiles that fit; then rooms whose machine labels keep to eight characters ("chờ khối", "sẵn sàng")
+  for (const [T, tight] of [[40, false], [36, false], [40, true], [36, true], [32, true], [28, true]]) {
     const f = fonts(T);
-    const GH = f.gh;
     const cw = widths(T, f);
-    const R0 = (cw.M + T) / 2 + 6 + (maxM > 4 ? (maxM - 4) * T * 0.35 : 0);
-    const r1H = GH + T + 16;
-    const hAdj = 24, hFar = nR > 2 ? 42 : 24;
-    const zone0 = 22 + 0.75 * hFar + 8;
-    const bot = 16;
-    const room0 = ringGeom(maxM, T, cw.M, R0, f);
-    const needH = r1H + zone0 + room0.h + bot;
-    const oW = rowW(nO, T, cw.O), gW = nG ? rowW(nG, T, cw.G) : 0, wW = rowW(nW, T, cw.W);
-    const pubW = T + LG + cw.P, custW = T + LG + cw.C;
-    const rgap0 = 16;
-    const leftW0 = Math.max(nR * room0.w + (nR - 1) * rgap0, pubW + 22 + oW);
-    const rightMin = Math.max(gW, wW + 28 + custW, 240);
-    const needW = 6 + leftW0 + 48 + rightMin + 6;
-    if (needW > W || needH > H) continue;
-    // a natural size: the room past it is whitespace around the centred diagram (relayout)
-    W = Math.min(W, needW + SPARE_W);
-    H = Math.min(H, needH + SPARE_H);
-    // spare room: rounder rings and a taller relay zone, wider gaps between rooms; the rest widens the slot
-    const spareH = H - needH;
-    const dR = Math.max(0, Math.min(14, spareH * 0.25, (W - needW) / (2 * nR)));
-    const R = R0 + dR;
-    const room = ringGeom(maxM, T, cw.M, R, f);
-    const extraW = W - needW - nR * (room.w - room0.w);
-    const rgap = rgap0 + Math.max(0, Math.min(36, extraW * 0.12));
-    const zone = zone0 + Math.max(0, Math.min(18, (spareH - (room.h - room0.h)) * 0.3));
-    const y0 = Math.max(0, Math.min(18, (H - (r1H + zone + room.h + bot)) / 2));
+    const cwM = tight ? textW(8, f.st) + 2 : cw.M;
+    const R0 = (cwM + T) / 2 + 6 + (maxM > 4 ? (maxM - 4) * T * 0.35 : 0);
+    const hAdj = 24, hFar = nR > 2 ? 36 : 24;
+    const gH = PT + T + 14;  // every legend-titled group (Kho gốc, Kiểm định, Cổng, Quan sát)
+    const gap1 = 14;         // between the services' groups (clear of the next one's title)
+    // across
+    const c0w = cw.Q;
+    const c1x = 6 + c0w + 10;
+    const W1 = Math.max(...[G.gate.length, Math.max(1, G.gateways.length), watchIds.length].filter(Boolean).map((n) => rowW(n, T, cw.K)));
+    const xT = c1x + W1 + 12;   // the control trunk
+    const xD = xT + 8;          // where Cổng's bus goes down to run under the rooms
+    const c2x = xT + 16;
+    const oW = rowW(nO, T, cw.O);
+    const roomW = (R) => ringGeom(maxM, T, cwM, R, f).w;
+    const rgap0 = 10;
+    const needW = c2x + Math.max(nR * roomW(R0) + (nR - 1) * rgap0, oW) + 14 + DOCK_MIN + 6;
+    if (needW > W) continue;
+    // down: Kho gốc, the zone of the blue trunk and the relay arcs, the rooms, the bus under them; the services'
+    // column hangs from the trial room's leftmost machine; the people sit level with their groups
+    const plan = (Ry, zone, oy) => {
+      const ogY = oy + 9;                       // the Kho gốc title sits above its border
+      const top = ogY + gH + zone;
+      const roomH = ringGeom(maxM, T, cwM, R0, f, Ry).h;
+      const yBot = top + roomH + 10;
+      const ly = top + leftDy(nFirst, T, R0, Ry);
+      const gateY = G.gate.length ? ly - (PT + T + 7) : top + 10;
+      const gwY = G.gate.length ? gateY + gH + gap1 : gateY;
+      const waY = gwY + gH + gap1;
+      const col1B = watchIds.length ? waY + gH : gwY + gH;
+      const lastCy = (watchIds.length ? waY : gwY) + PT + T / 2;
+      const peopleB = lastCy + T / 2 + 5 + f.nl + f.sl;
+      return { ogY, top, yBot, gateY, gwY, waY, need: Math.max(yBot + 8, col1B + 4, peopleB + 4) };
+    };
+    const Ry0 = ringRy(maxM, T, f, R0);
+    const zone0 = 18 + 0.75 * hFar;  // Kho gốc's foot → the rooms' top: the blue trunk, room for a block over the arcs
+    const p0 = plan(Ry0, zone0, 0);
+    if (p0.need > H) continue;
+    // spare height: a rounder ring and a taller relay zone, then whitespace above (about a third of what is left)
+    const spH = H - p0.need;
+    const Ry = Math.min(R0, Ry0 + Math.min(10, spH * 0.25));
+    const zone = zone0 + Math.min(12, spH * 0.2);
+    const p1 = plan(Ry, zone, 0);
+    const p = plan(Ry, zone, Math.max(0, Math.min(24, (H - p1.need) * 0.3)));
+    // spare width: the cards' column first (up to DOCK_MAX), then rounder rings and wider gaps between rooms; the
+    // rest is whitespace around the centred diagram
+    const spW = W - needW;
+    const dock = DOCK_MIN + Math.min(DOCK_MAX - DOCK_MIN, spW);
+    const rest = spW - (dock - DOCK_MIN);
+    const R = R0 + Math.max(0, Math.min(10, rest * 0.04));
+    const room = ringGeom(maxM, T, cwM, R, f, Ry);
+    const rgap = rgap0 + Math.max(0, Math.min(30, (rest - nR * 2 * (R - R0)) * 0.15));
+    const c2w = Math.max(nR * room.w + (nR - 1) * rgap, oW);
+    const dockX = c2x + c2w + 14;
+    const width = Math.min(W, dockX + dock + 6);
 
-    const L = { T, f, wide: true, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, width: W, height: H };
+    const L = { T, f, wide: true, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, width, height: H };
     const E = (a, b, pts, pa, pb, kind, opts = {}) => L.edges.push(Object.assign({ a, b, pts, pa, pb, kind }, opts));
-    const x0 = 6;
     const pubId = topo.publisher || "publisher";
-    // the top band
-    const og = rowGroup(L, "origins", G.origins, x0 + pubW + 22, y0, T, cw.O, GH, true);
-    L.nodes[pubId] = nodeBox(x0 + pubW - T / 2, og.cy, T, cw.P, "l");
-    const roomsW = nR * room.w + (nR - 1) * rgap;
-    const leftR = x0 + Math.max(roomsW, pubW + 22 + og.w);
-    const xr = leftR + 12, xr2 = xr + 10, xr3 = xr2 + 10, rightX = xr3 + 16;
-    const gg = nG ? rowGroup(L, "gate", G.gate, W - 6 - gW, y0, T, cw.G, GH, true) : null;
-    // the rooms
-    const top = y0 + r1H + zone;
-    const rooms = G.rooms.map((r, i) => placeRoom(L, r, x0 + i * (room.w + rgap), top, T, cw.M, R, f));
-    const roomsB = Math.max(...rooms.map((r) => r.b));
-    const yBot = roomsB + 10;
-    // Cổng at the foot of the right column, level with the rooms' foot; the customer beside it
-    const gw = rowGroup(L, "gateways", G.gateways, rightX, roomsB - (GH + T + 16), T, cw.W, GH, false);
-    L.nodes.customer = nodeBox(gw.r + 28 + T / 2, gw.cy, T, cw.C, "r");
+    const cx0 = 6 + c0w / 2;
+    // core: Kho gốc, the rooms under it (the trial room first)
+    const og = legendRow(L, "origins", G.origins, c2x, p.ogY, T, cw.O, 0, true);
+    const rooms = roomsG.map((r, i) => placeRoom(L, r, c2x + i * (room.w + rgap), p.top, T, cwM, R, f, 0, Ry));
+    const yBot = Math.max(...rooms.map((r) => r.b)) + 10;
+    // services: Kiểm định level with the trial room, Cổng, Quan sát (Telegram, Bộ giám sát)
+    const gg = G.gate.length ? legendRow(L, "gate", G.gate, c1x, p.gateY, T, cw.K, W1, false) : null;
+    const gw = legendRow(L, "gateways", G.gateways, c1x, p.gwY, T, cw.K, W1, false);
+    const wa = watchIds.length ? legendRow(L, "watch", watchIds, c1x, p.waY, T, cw.K, W1, false) : null;
+    // outside: each person level with what they use
+    L.nodes[pubId] = Object.assign(nodeBox(cx0, og.cy, T, c0w, "b"), { wrap: true });
+    L.nodes.customer = nodeBox(cx0, gw.cy, T, c0w, "b");
+    if (wa) L.nodes[G.reviewer] = nodeBox(cx0, wa.cy, T, c0w, "b");
     const pub = L.nodes[pubId];
     const cust = L.nodes.customer;
-    const yTrunk = y0 + r1H + 14;
-    const xDrop = og.x + og.w / 2;
 
-    E("publisher", "origins", [{ x: pub.cx + T / 2, y: og.cy }, { x: og.x, y: og.cy }], { solo: true }, { x: og.x, y: og.cy }, "data", { arrow: "b", draw: true });
+    E("publisher", "origins", [{ x: pub.cx + T / 2, y: og.cy }, { x: og.x, y: og.cy }], { solo: true }, { x: og.x, y: og.cy, side: "l" }, "data", { arrow: "b", draw: true });
+    const xDrop = og.x + og.w / 2;
+    const yTrunk = og.b + 12;
     rooms.forEach((rm, i) => {
-      const gid = `room:${G.rooms[i].id}`;
+      const gid = `room:${roomsG[i].id}`;
       if (rm.top) {
         E("origins", gid, [{ x: xDrop, y: og.busY }, { x: xDrop, y: yTrunk }, { x: rm.top.x, y: yTrunk }, { x: rm.top.x, y: rm.top.y }],
           { x: xDrop, y: og.busY }, rm.top, "data", { arrow: "b", draw: true });
       }
+      // Cổng's bus: out of its right side, past the trunk, under the rooms, up into each room's foot
       if (rm.low) {
-        E("gateways", gid, [{ x: gw.x, y: gw.busY }, { x: xr2, y: gw.busY }, { x: xr2, y: yBot }, { x: rm.low.x, y: yBot }, { x: rm.low.x, y: rm.low.y }],
-          { x: gw.x, y: gw.busY }, rm.low, "req", { arrow: "b", draw: true });
+        E("gateways", gid, [{ x: gw.r, y: gw.busY }, { x: xD, y: gw.busY }, { x: xD, y: yBot }, { x: rm.low.x, y: yBot }, { x: rm.low.x, y: rm.low.y }],
+          { x: gw.r, y: gw.busY, side: "r" }, rm.low, "req", { arrow: "b", draw: true });
       }
     });
-    relayArcs(L, G, rooms, T, hAdj, hFar, E);
-    const ti = Math.max(0, G.rooms.findIndex((r) => r.trial));
-    const trial = rooms[ti];
-    if (gg) {
+    relayArcs(L, { rooms: roomsG }, rooms, T, hAdj, hFar, E);
+    const first = rooms[0];
+    if (gg && first.left) {
+      // the validator's questions: along Kiểm định's bus, straight into the trial room's leftmost machine
       const v = L.nodes[G.gate[0]];
-      const yg = gg.b + 9;
-      if (trial && trial.low) {
-        E("gate", `room:${G.rooms[ti].id}`, [{ x: v.cx, y: gg.b }, { x: v.cx, y: yg }, { x: xr, y: yg }, { x: xr, y: yBot }, { x: trial.low.x, y: yBot }, { x: trial.low.x, y: trial.low.y }],
-          { x: v.cx, y: gg.b }, trial.low, "req", { arrow: "b", draw: true });
-      }
-      E("origins", "gate", [{ x: og.r, y: og.busY }, { x: gg.x, y: gg.busY }], { x: og.r, y: og.busY }, { x: gg.x, y: gg.busY }, "ctl", { draw: true, ctl: true });
-      const lx0 = xr3 + 8, lx1 = gg.x - 8;
-      if (lx1 - lx0 > 160) L.labels.push({ x: (lx0 + lx1) / 2, y: og.busY, text: "phán quyết gửi về kho gốc" });
+      E("gate", `room:${roomsG[0].id}`, [{ x: gg.r, y: gg.busY }, { x: first.left.x, y: gg.busY }], { x: gg.r, y: gg.busY, side: "r" }, first.left, "req",
+        { arrow: "b", draw: true, drawPts: [{ x: v.cx, y: v.cy + T / 2 }, { x: v.cx, y: gg.busY }, { x: first.left.x, y: gg.busY }] });
     }
-    const yw = gw.y - 8;
-    E("origins", "gateways", [{ x: og.r, y: og.busY }, { x: xr3, y: og.busY }, { x: xr3, y: yw }, { x: gw.x + 6, y: yw }, { x: gw.x + 6, y: gw.y }],
-      { x: og.r, y: og.busY }, { x: gw.x + 6, y: gw.y }, "ctl", { draw: true, ctl: true });
-    E("gateways", "customer", [{ x: gw.r, y: gw.busY }, { x: cust.cx, y: gw.busY }, { x: cust.cx, y: cust.cy + T / 2 }],
-      { x: gw.r, y: gw.busY }, { solo: true }, "req", { arrow: "a", draw: true });
-    // the free slot of the right column, between "Kiểm định" and "Cổng"
-    const st = (gg ? gg.b : y0) + 20;
-    const sb = gw.y - 14;
-    if (sb - st >= 88) L.slot = { x: rightX, y: st, w: W - rightX - 6, h: sb - st };
+    E("customer", "gateways", [{ x: cust.cx + T / 2, y: gw.cy }, { x: gw.x, y: gw.cy }], { solo: true }, { x: gw.x, y: gw.cy, side: "l" }, "req", { arrow: "b", draw: true });
+    if (wa) {
+      const [botId, monId] = watchIds;
+      const bot = L.nodes[botId], mon = L.nodes[monId];
+      // probes: straight up from Bộ giám sát into the gateway above it
+      const above = G.gateways.map((id) => L.nodes[id]).find((n) => Math.abs(n.cx - mon.cx) < 1);
+      E("watch", "gateways", [{ x: mon.cx, y: mon.cy - T / 2 }, { x: mon.cx, y: gw.b }], { node: monId, x: mon.cx, y: mon.cy - T / 2 }, { x: mon.cx, y: gw.b }, "req",
+        { arrow: "b", draw: true, drawPts: above ? [{ x: mon.cx, y: mon.cy - T / 2 }, { x: mon.cx, y: above.cy + T / 2 }] : null });
+      // the alert: Bộ giám sát → Telegram along the bus under them, then on to Người duyệt
+      L.statics.push({ pts: [{ x: mon.cx, y: mon.cy + T / 2 }, { x: mon.cx, y: wa.busY }, { x: bot.cx, y: wa.busY }, { x: bot.cx, y: bot.cy + T / 2 }], cls: "is-alert", arrow: true, gs: ["watch"] });
+      const rev = L.nodes[G.reviewer];
+      E("watch", "reviewer", [{ x: wa.x, y: wa.cy }, { x: rev.cx + T / 2, y: wa.cy }], { x: wa.x, y: wa.cy, side: "l" }, { solo: true }, "rev",
+        { arrow: "b", draw: true, cls: "is-alert", drawPts: [{ x: bot.cx - T / 2, y: wa.cy }, { x: rev.cx + T / 2, y: wa.cy }] });
+    }
+    // the control trunk: one dashed line from Kho gốc's left edge down the boundary, a stub into each service
+    const ends = [gg && ["gate", gg], ["gateways", gw], wa && ["watch", wa]].filter(Boolean);
+    for (const [gid, g] of ends) {
+      E("origins", gid, [{ x: og.x, y: og.busY }, { x: xT, y: og.busY }, { x: xT, y: g.cy }, { x: g.r, y: g.cy }],
+        { x: og.x, y: og.busY, side: "l" }, { x: g.r, y: g.cy, side: "r" }, "ctl", { ctl: true });
+    }
+    const [lastGid, last] = ends[ends.length - 1];
+    L.statics.push({ pts: [{ x: og.x, y: og.busY }, { x: xT, y: og.busY }, { x: xT, y: last.cy }, { x: last.r, y: last.cy }], cls: "is-ctl", gs: ["origins", lastGid] });
+    for (const [gid, g] of ends.slice(0, -1)) L.statics.push({ pts: [{ x: g.r, y: g.cy }, { x: xT, y: g.cy }], cls: "is-ctl", gs: ["origins", gid] });
+    // its one label, in the services' column just left of it, under Kho gốc's row
+    const labW = textW(16, 12) + 12;
+    L.labels.push({ x: xT - 6 - labW / 2, y: (og.b + (gg || gw).y - 9) / 2, text: "Raft, điều khiển" });
+    // the cards' column, full height
+    L.slot = { x: dockX, y: 4, w: width - 6 - dockX, h: H - 8 };
+    L.columns = { c0: [6, 6 + c0w], c1: [c1x, c1x + W1], trunk: xT, c2: [c2x, c2x + c2w], dock: [dockX, width - 6] };
     return L;
   }
   return null;
 }
 
 /**
- * Narrow (under ~1100 px): Kho gốc on top, Kiểm định under it on the right, the rooms side by side as rings,
- * then Cổng and the customer; the diagram scrolls.
+ * Narrow (under ~1100 px): the same story top to bottom: the services (Kiểm định; Cổng ← khách hàng; Quan sát →
+ * người duyệt), then the core (người phát hành → Kho gốc, the rooms side by side as rings); the diagram scrolls.
+ * Control lines run down the left edge, the questions to the machines down the right edge and under the rooms.
  */
 function narrowLayout(topo, W) {
   const G = groupsOf(topo);
@@ -696,40 +851,49 @@ function narrowLayout(topo, W) {
   const L = { T, f, wide: false, nodes: {}, groups: {}, edges: [], statics: [], labels: [], inner: {}, rings: [], relay: null, width: W, height: 0 };
   const E = (a, b, pts, pa, pb, kind, opts = {}) => L.edges.push(Object.assign({ a, b, pts, pa, pb, kind }, opts));
   const pubId = topo.publisher || "publisher";
+  let y = 0;
+  // services: Kiểm định
+  const gg = G.gate.length ? rowGroup(L, "gate", G.gate, X0, y, T, cw.G, GH, true) : null;
+  if (gg) y = gg.b + 14;
+  // Cổng, the customer beside it
+  const gw = rowGroup(L, "gateways", G.gateways, X0, y, T, cw.W, GH, false);
+  L.nodes.customer = nodeBox(gw.r + 24 + T / 2, gw.cy, T, cw.C, "r");
+  const cust = L.nodes.customer;
+  y = gw.b + 14;
+  // Quan sát (Telegram, Bộ giám sát), the person its alert goes to beside it
+  let wa = null;
+  if (G.watch.length) {
+    wa = rowGroup(L, "watch", [G.watch[1], G.watch[0]], X0, y, T, cw.X, GH, false);
+    L.nodes[G.reviewer] = nodeBox(wa.r + 24 + T / 2, wa.cy, T, cw.C, "r");
+    y = wa.b + 18;
+  }
+  // core: người phát hành → Kho gốc (the publisher goes above when both do not fit)
   const pubW = T + LG + cw.P;
   const oW = rowW(Math.max(1, G.origins.length), T, cw.O);
-  // row 1: publisher → Kho gốc (the publisher goes above when both do not fit)
   const side = X0 + pubW + 16 + oW <= X1;
   let og;
   if (side) {
-    og = rowGroup(L, "origins", G.origins, X0 + pubW + 16, 0, T, cw.O, GH, true);
+    og = rowGroup(L, "origins", G.origins, X0 + pubW + 16, y, T, cw.O, GH, true);
     L.nodes[pubId] = nodeBox(X0 + pubW - T / 2, og.cy, T, cw.P, "l");
     const pub = L.nodes[pubId];
-    E("publisher", "origins", [{ x: pub.cx + T / 2, y: og.cy }, { x: og.x, y: og.cy }], { solo: true }, { x: og.x, y: og.cy }, "data", { arrow: "b", draw: true });
+    E("publisher", "origins", [{ x: pub.cx + T / 2, y: og.cy }, { x: og.x, y: og.cy }], { solo: true }, { x: og.x, y: og.cy, side: "l" }, "data", { arrow: "b", draw: true });
   } else {
-    L.nodes[pubId] = nodeBox(X0 + T / 2, T / 2, T, cw.P, "r");
+    L.nodes[pubId] = nodeBox(X0 + 12 + T / 2, y + T / 2, T, cw.P, "r");
     const pub = L.nodes[pubId];
-    og = rowGroup(L, "origins", G.origins, X0, T + 18, T, cw.O, GH, true);
-    E("publisher", "origins", [{ x: pub.cx, y: pub.cy + T / 2 }, { x: pub.cx, y: og.y - 7 }, { x: og.x + 5, y: og.y - 7 }, { x: og.x + 5, y: og.y }],
-      { solo: true }, { x: og.x + 5, y: og.y }, "data", { arrow: "b", draw: true });
+    og = rowGroup(L, "origins", G.origins, X0, y + T + 18, T, cw.O, GH, true);
+    E("publisher", "origins", [{ x: pub.cx, y: pub.cy + T / 2 }, { x: pub.cx, y: og.y }],
+      { solo: true }, { x: pub.cx, y: og.y }, "data", { arrow: "b", draw: true });
   }
-  // row 2: Kiểm định, right-aligned
-  const gW = G.gate.length ? rowW(G.gate.length, T, cw.G) : 0;
-  const gg = G.gate.length ? rowGroup(L, "gate", G.gate, X1 - gW, og.b + 16, T, cw.G, GH, true) : null;
   // the rooms, centred
   const hAdj = 24, hFar = nR > 2 ? 42 : 24;
-  const yTrunk = (gg ? gg.b : og.b) + 14;
+  const yTrunk = og.b + 14;
   const top = yTrunk + 12 + 0.75 * hFar + 10;
   const roomsW = nR * room.w + (nR - 1) * 8;
   const rx0 = Math.max(X0, (W - roomsW) / 2);
   const rooms = G.rooms.map((r, i) => placeRoom(L, r, rx0 + i * (room.w + 8), top, T, cw.M, R, f, GH - 4));
   const roomsB = rooms.length ? Math.max(...rooms.map((r) => r.b)) : top;
   const yBot = roomsB + 10;
-  // last row: Cổng and the customer
-  const gw = rowGroup(L, "gateways", G.gateways, X0, yBot + 14, T, cw.W, GH, false);
-  L.nodes.customer = nodeBox(gw.r + 24 + T / 2, gw.cy, T, cw.C, "r");
-  const cust = L.nodes.customer;
-  L.height = gw.b + 10;
+  L.height = yBot + 12;
   const xDrop = G.origins.length ? L.nodes[G.origins[0]].cx : og.x + og.w / 2;
   rooms.forEach((rm, i) => {
     const gid = `room:${G.rooms[i].id}`;
@@ -737,26 +901,39 @@ function narrowLayout(topo, W) {
       E("origins", gid, [{ x: xDrop, y: og.busY }, { x: xDrop, y: yTrunk }, { x: rm.top.x, y: yTrunk }, { x: rm.top.x, y: rm.top.y }],
         { x: xDrop, y: og.busY }, rm.top, "data", { arrow: "b", draw: true });
     }
+    // Cổng's bus: out of its right side, down the right edge, under the rooms, up into each room's foot
     if (rm.low) {
-      E("gateways", gid, [{ x: gw.x + 5, y: gw.y }, { x: gw.x + 5, y: yBot }, { x: rm.low.x, y: yBot }, { x: rm.low.x, y: rm.low.y }],
-        { x: gw.x + 5, y: gw.y }, rm.low, "req", { arrow: "b", draw: true });
+      E("gateways", gid, [{ x: gw.r, y: gw.busY }, { x: xR, y: gw.busY }, { x: xR, y: yBot }, { x: rm.low.x, y: yBot }, { x: rm.low.x, y: rm.low.y }],
+        { x: gw.r, y: gw.busY, side: "r" }, rm.low, "req", { arrow: "b", draw: true });
     }
   });
   relayArcs(L, G, rooms, T, hAdj, hFar, E);
   const ti = Math.max(0, G.rooms.findIndex((r) => r.trial));
   const trial = rooms[ti];
-  if (gg) {
-    const gx = gg.x + 5;
-    E("origins", "gate", [{ x: gx, y: og.b }, { x: gx, y: gg.y }], { x: gx, y: og.b }, { x: gx, y: gg.y }, "ctl", { draw: true, ctl: true });
-    if (trial && trial.low) {
-      E("gate", `room:${G.rooms[ti].id}`, [{ x: gg.r, y: gg.busY }, { x: xR, y: gg.busY }, { x: xR, y: yBot }, { x: trial.low.x, y: yBot }, { x: trial.low.x, y: trial.low.y }],
-        { x: gg.r, y: gg.busY }, trial.low, "req", { arrow: "b", draw: true });
-    }
+  if (gg && trial && trial.low) {
+    // the validator's questions join Cổng's lane down the right edge
+    E("gate", `room:${G.rooms[ti].id}`, [{ x: gg.r, y: gg.busY }, { x: xR, y: gg.busY }, { x: xR, y: yBot }, { x: trial.low.x, y: yBot }, { x: trial.low.x, y: trial.low.y }],
+      { x: gg.r, y: gg.busY, side: "r" }, trial.low, "req", { arrow: "b", draw: true });
   }
-  E("origins", "gateways", [{ x: og.x, y: og.busY }, { x: xL, y: og.busY }, { x: xL, y: gw.busY }, { x: gw.x, y: gw.busY }],
-    { x: og.x, y: og.busY }, { x: gw.x, y: gw.busY }, "ctl", { draw: true, ctl: true });
-  E("gateways", "customer", [{ x: gw.r, y: gw.busY }, { x: cust.cx, y: gw.busY }, { x: cust.cx, y: cust.cy + T / 2 }],
-    { x: gw.r, y: gw.busY }, { solo: true }, "req", { arrow: "a", draw: true });
+  E("customer", "gateways", [{ x: cust.cx - T / 2, y: gw.cy }, { x: gw.r, y: gw.cy }], { solo: true }, { x: gw.r, y: gw.cy, side: "r" }, "req", { arrow: "b", draw: true });
+  // control: from Kho gốc's left edge up the left edge into each service's left side
+  const ends = [gg && ["gate", gg], ["gateways", gw], wa && ["watch", wa]].filter(Boolean);
+  for (const [gid, g] of ends) {
+    E("origins", gid, [{ x: og.x, y: og.busY }, { x: xL, y: og.busY }, { x: xL, y: g.cy }, { x: g.x, y: g.cy }],
+      { x: og.x, y: og.busY, side: "l" }, { x: g.x, y: g.cy, side: "l" }, "ctl", { ctl: true });
+  }
+  const [firstGid, firstEnd] = ends[0];
+  L.statics.push({ pts: [{ x: og.x, y: og.busY }, { x: xL, y: og.busY }, { x: xL, y: firstEnd.cy }, { x: firstEnd.x, y: firstEnd.cy }], cls: "is-ctl", gs: ["origins", firstGid] });
+  for (const [gid, g] of ends.slice(1)) L.statics.push({ pts: [{ x: xL, y: g.cy }, { x: g.x, y: g.cy }], cls: "is-ctl", gs: ["origins", gid] });
+  if (wa) {
+    const [botId, monId] = [G.watch[1], G.watch[0]];
+    const bot = L.nodes[botId], mon = L.nodes[monId];
+    E("watch", "gateways", [{ x: mon.cx, y: mon.cy - T / 2 }, { x: mon.cx, y: gw.b }], { node: monId, x: mon.cx, y: mon.cy - T / 2 }, { x: mon.cx, y: gw.b }, "req", { arrow: "b", draw: true });
+    L.statics.push({ pts: [{ x: mon.cx, y: mon.cy + T / 2 }, { x: mon.cx, y: wa.busY }, { x: bot.cx, y: wa.busY }, { x: bot.cx, y: bot.cy + T / 2 }], cls: "is-alert", arrow: true, gs: ["watch"] });
+    const rev = L.nodes[G.reviewer];
+    E("watch", "reviewer", [{ x: wa.r, y: wa.busY }, { x: rev.cx, y: wa.busY }, { x: rev.cx, y: rev.cy + T / 2 }], { x: wa.r, y: wa.busY, side: "r" }, { solo: true }, "rev",
+      { arrow: "b", draw: true, cls: "is-alert" });
+  }
   return L;
 }
 
@@ -871,8 +1048,9 @@ export function createDiagram(host, opts = {}) {
       slash: SVG("svg", { class: "dg-slash", viewBox: "0 0 24 24", hidden: true }),
     };
     p.ringBg = SVG("rect", { class: "dg-ring-bg", x: "1.5", y: "1.5", rx: "11", pathLength: "100" });
+    p.ringPre = SVG("rect", { class: "dg-ring-pre", x: "1.5", y: "1.5", rx: "11", pathLength: "100" });
     p.ringFg = SVG("rect", { x: "1.5", y: "1.5", rx: "11", pathLength: "100" });
-    p.ring.append(p.ringBg, p.ringFg);
+    p.ring.append(p.ringBg, p.ringPre, p.ringFg);
     p.slash.append(SVG("path", { d: "M3 21 21 3", stroke: "currentColor", "stroke-width": "2.2", "stroke-linecap": "round" }));
     p.tile.append(p.ring, p.slash, p.vdot, p.crown);
     p.lab = el("div", { class: "dg-lab" }, p.name, p.st);
@@ -886,15 +1064,19 @@ export function createDiagram(host, opts = {}) {
         }
       },
     }, p.tile, p.lab);
-    nodes.set(id, { id, kind, group, node, p, key: "", lab: "b" });
+    nodes.set(id, { id, kind, group, node, p, key: "", lab: "b", name });
     nodeLayer.append(node);
   }
 
   function makeGroup(gid, label, kind, extra = {}) {
+    // a step's focus names what the box is doing in a short tag on its title (spotlight)
+    const ftag = el("span", { class: "dg-ftag", hidden: true }, el("i"), el("span"));
     const head = el("div", { class: "dg-grp-h" }, el("span", { style: { color: categoryOf(kind), display: "inline-flex" } }, glyph(kind, 16)), label,
       extra.sub ? el("span", { class: "dg-grp-sub" }, extra.sub) : null,
-      extra.tag ? el("span", { class: "dg-tag" }, el("i"), extra.tag) : null);
+      // "phòng thử" where the room has a row for its name; "thử" in a wide layout's narrow corner
+      extra.tag ? el("span", { class: "dg-tag" }, el("i"), el("span", { class: "dg-tag-l" }, "phòng "), extra.tag) : null, ftag);
     const g = el("div", { class: ["dg-grp", extra.trial && "is-trial", extra.cluster && "is-cluster", extra.room && "is-room"], "aria-hidden": "true" }, head);
+    g._ftag = ftag;
     groupEls.set(gid, g);
     groupLayer.append(g);
   }
@@ -912,8 +1094,9 @@ export function createDiagram(host, opts = {}) {
     const G = groupsOf(topo);
     makeGroup("origins", "Kho gốc", "origin", { sub: `Raft, ${G.origins.length} nút`, cluster: true });
     if (G.gate.length) makeGroup("gate", "Kiểm định", "validator");
-    for (const r of G.rooms) makeGroup(`room:${r.id}`, `Phòng ${r.id}`, "room", r.trial ? { trial: true, tag: "phòng thử", room: true } : { room: true });
+    for (const r of G.rooms) makeGroup(`room:${r.id}`, `Phòng ${r.id}`, "room", r.trial ? { trial: true, tag: "thử", room: true } : { room: true });
     makeGroup("gateways", "Cổng", "gateway");
+    if (G.watch.length) makeGroup("watch", "Quan sát", "monitor");
     makeNode(topo.publisher || "publisher", "operator", "publisher", NAME.publisher);
     for (const id of G.origins) makeNode(id, "origin", "origins", id);
     if (topo.validator) makeNode(topo.validator, "validator", "gate", "Validator");
@@ -921,6 +1104,12 @@ export function createDiagram(host, opts = {}) {
     for (const r of topo.rooms || []) for (const m of r.machines || []) makeNode(m.id, m.app ? "app" : "machine", `room:${r.id}`, m.id);
     for (const id of G.gateways) makeNode(id, "gateway", "gateways", id);
     makeNode("customer", "customer", "customer", NAME.customer);
+    if (G.watch.length) {
+      makeNode(G.watch[0], "monitor", "watch", NAME.monitor);
+      makeNode(G.watch[1], "telegram", "watch", NAME.telegram);
+      // the person the alert goes to: the human in the loop of a rollback
+      makeNode(G.reviewer, "reviewer", "reviewer", NAME.reviewer);
+    }
     relayout();
     if (selected) setSelected(selected);
     applySpot();
@@ -957,6 +1146,7 @@ export function createDiagram(host, opts = {}) {
       const b = L.groups[gid];
       g.hidden = !b;
       if (b) Object.assign(g.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` });
+      g.classList.toggle("is-legend", !!(b && b.legend));
       const head = g.firstElementChild;
       if (head) head.style.maxWidth = b && b.hw ? `${b.hw}px` : "";
     }
@@ -965,6 +1155,8 @@ export function createDiagram(host, opts = {}) {
       n.node.hidden = !b;
       if (!b) continue;
       Object.assign(n.node.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px` });
+      n.node.classList.toggle("is-wrap", !!b.wrap);
+      setText(n.p.name, b.wrap ? String(n.name).replace(" ", "\n") : n.name);
       n.lab = b.lab || "b";
       n.node.classList.toggle("is-lab-r", n.lab === "r");
       n.node.classList.toggle("is-lab-l", n.lab === "l");
@@ -977,12 +1169,22 @@ export function createDiagram(host, opts = {}) {
     }
     // lines at rest
     staticG.replaceChildren();
-    for (const c of L.rings) staticG.append(SVG("circle", { class: "dg-e is-ring", cx: c.cx.toFixed(1), cy: c.cy.toFixed(1), r: c.r.toFixed(1) }));
-    for (const s of L.statics) staticG.append(SVG("path", { class: `dg-e ${s.cls || ""}`, d: pathD(s.pts) }));
+    // each line at rest knows the boxes it joins (data-gs), so a step's focus keeps its own wiring at full strength
+    for (const c of L.rings) {
+      const ry = c.ry || c.r;
+      staticG.append(SVG("ellipse", { class: "dg-e is-ring", "data-gs": c.gid || "", cx: c.cx.toFixed(1), cy: c.cy.toFixed(1), rx: c.r.toFixed(1), ry: ry.toFixed(1) }));
+    }
+    for (const s of L.statics) {
+      const gs = (s.gs || []).join(" ");
+      staticG.append(SVG("path", { class: `dg-e ${s.cls || ""}`, "data-gs": gs, d: pathD(s.pts) }));
+      if (s.arrow) staticG.append(SVG("path", { class: `dg-head ${s.cls || ""}`, "data-gs": gs, d: arrowHead(s.pts) }));
+    }
     for (const e of L.edges) {
       if (!e.draw) continue;
-      staticG.append(SVG("path", { class: `dg-e${e.ctl ? " is-ctl" : ""}`, d: pathD(e.pts) }));
-      if (e.arrow) staticG.append(SVG("path", { class: "dg-head", d: arrowHead(e.arrow === "b" ? e.pts : e.pts.slice().reverse()) }));
+      const pts = e.drawPts || e.pts;
+      const gs = `${e.a} ${e.b}`;
+      staticG.append(SVG("path", { class: `dg-e${e.ctl ? " is-ctl" : ""}${e.cls ? ` ${e.cls}` : ""}`, "data-gs": gs, d: pathD(pts) }));
+      if (e.arrow) staticG.append(SVG("path", { class: `dg-head${e.cls ? ` ${e.cls}` : ""}`, "data-gs": gs, d: arrowHead(e.arrow === "b" ? pts : pts.slice().reverse()) }));
     }
     relayG.replaceChildren();
     hotKey = "";
@@ -990,6 +1192,7 @@ export function createDiagram(host, opts = {}) {
     placeDock();
     for (const n of nodes.values()) if (!n.node.hidden) fit(n);
     labelLayer.replaceChildren(...(L.wide ? L.labels : []).map((l) => el("div", { class: "dg-lane-label", style: { left: `${l.x}px`, top: `${l.y}px` } }, l.text)));
+    applySpot();
     drawJourney();
     if (opts.onRelayout) { try { opts.onRelayout(); } catch (err) { console.error(err); } }
   }
@@ -1014,9 +1217,16 @@ export function createDiagram(host, opts = {}) {
       n.p.slash.toggleAttribute("hidden", !v.cut);
       n.p.ring.toggleAttribute("hidden", !v.ring);
       if (v.ring) {
-        n.p.ringFg.setAttribute("stroke-dasharray", `${(Math.max(0, Math.min(1, v.ring.p)) * 100).toFixed(1)} 100`);
+        // ring = { p: share held, pre: the part of it the machine already had (reused chunks), c }: the reused share
+        // in a muted shade first, then what arrived, so a ring reads "8 có sẵn + 4 arriving", never a jump to full
+        const pp = Math.max(0, Math.min(1, v.ring.p));
+        const pre = Math.max(0, Math.min(pp, Number(v.ring.pre) || 0));
+        n.p.ringPre.setAttribute("stroke-dasharray", `${(pre * 100).toFixed(1)} 100`);
+        n.p.ringFg.setAttribute("stroke-dasharray", `${((pp - pre) * 100).toFixed(1)} 100`);
+        n.p.ringFg.setAttribute("stroke-dashoffset", (-pre * 100).toFixed(1));
         n.p.ringFg.style.stroke = v.ring.c;
       }
+      n.node.classList.toggle("is-busy", !!v.busy);
       n.node.classList.toggle("is-off", !!v.off);
       n.node.classList.toggle("is-cut", !!v.cut);
       const words = [n.p.name.textContent, v.lead ? "trưởng" : "", ...parts.map((x) => x.t)].filter(Boolean);
@@ -1032,18 +1242,22 @@ export function createDiagram(host, opts = {}) {
     for (let i = spans.length - 1; i > 0 && n.p.st.scrollWidth > room; i--) spans[i].hidden = true;
   }
 
-  /* ---- the step of the release: its machines and boxes stay, the rest steps back */
+  /* ---- the step of the release: its boxes are outlined (a short tag says what they do), the rest steps back a
+   *      little; tiles and labels stay readable (≥ 0.7), only the wiring that is not the step's recedes */
   let spot = null;
   let half = null;
+  let tags = null;
   let spotKey = "";
-  function spotlight(ids, mid) {
+  function spotlight(ids, mid, tagMap) {
     const next = ids && ids.size ? ids : null;
     const nextHalf = next && mid && mid.size ? mid : null;
-    const key = next ? `${[...next].sort().join(",")}|${nextHalf ? [...nextHalf].sort().join(",") : ""}` : "";
+    const nextTags = next && tagMap ? tagMap : null;
+    const key = next ? `${[...next].sort().join(",")}|${nextHalf ? [...nextHalf].sort().join(",") : ""}|${nextTags ? JSON.stringify(nextTags) : ""}` : "";
     if (key === spotKey) return;
     spotKey = key;
     spot = next;
     half = nextHalf;
+    tags = nextTags;
     applySpot();
   }
   function applySpot() {
@@ -1054,6 +1268,8 @@ export function createDiagram(host, opts = {}) {
       const mid = !on && !!half && half.has(n.id);
       n.node.classList.toggle("is-back", !on && !mid);
       n.node.classList.toggle("is-half", mid);
+      // people have no box of their own: their tile carries the outline
+      n.node.classList.toggle("is-focus", !!spot && on && !groupEls.has(n.group));
       if (on && n.group) lit.add(n.group);
       if (mid && n.group) dim.add(n.group);
     }
@@ -1061,6 +1277,17 @@ export function createDiagram(host, opts = {}) {
       const on = !spot || lit.has(gid);
       g.classList.toggle("is-half", !on && dim.has(gid));
       g.classList.toggle("is-back", !on && !dim.has(gid));
+      g.classList.toggle("is-focus", !!spot && on);
+      const t = (tags && tags[gid]) || "";
+      if (g._ftag) {
+        g._ftag.hidden = !t;
+        if (t) setText(g._ftag.lastChild, t);
+      }
+    }
+    root.classList.toggle("has-spot", !!spot);
+    for (const p of staticG.querySelectorAll("[data-gs]")) {
+      const gs = p.getAttribute("data-gs").split(" ").filter(Boolean);
+      p.classList.toggle("is-lit", !!spot && gs.length > 0 && gs.every((g) => lit.has(g)));
     }
   }
 
@@ -1089,7 +1316,13 @@ export function createDiagram(host, opts = {}) {
     const inner = L.inner[gid] || {};
     if (inner.type !== "bus") return [];
     const T = L.T;
-    return [{ x: nb.cx, y: nb.cy + T / 2 }, { x: nb.cx, y: inner.y }, { x: port.x, y: inner.y }, { x: port.x, y: port.y }];
+    const g = L.groups[gid];
+    // a port on the left side, level with the tiles: straight in when the node is the first one (no label between)
+    if (port.side === "l" && Math.abs(port.y - nb.cy) < 1 && g && nb.cx - T / 2 - g.x <= GP + 1) return [{ x: nb.cx - T / 2, y: nb.cy }, { x: port.x, y: port.y }];
+    if (Math.abs(port.y - inner.y) < 1) return [{ x: nb.cx, y: nb.cy + T / 2 }, { x: nb.cx, y: inner.y }, { x: port.x, y: port.y }];
+    // a port on a side above the bus: along the bus, up the group's padding (clear of the labels), out
+    const px = port.side === "l" ? port.x + 6 : port.side === "r" ? port.x - 6 : port.x;
+    return [{ x: nb.cx, y: nb.cy + T / 2 }, { x: nb.cx, y: inner.y }, { x: px, y: inner.y }, { x: px, y: port.y }, { x: port.x, y: port.y }];
   }
 
   function internal(a, b, gid) {
@@ -1180,7 +1413,7 @@ export function createDiagram(host, opts = {}) {
     }
     for (const [gid, g] of groupEls) {
       const b = L.groups[gid];
-      if (b && !g.hidden) out.push({ x: b.x + 4, y: b.y, w: Math.min(b.w - 8, 240), h: L.f.gh });
+      if (b && !g.hidden) out.push(b.legend ? { x: b.x + 4, y: b.y - 10, w: Math.min(b.w - 8, 240), h: 20 } : { x: b.x + 4, y: b.y, w: Math.min(b.w - 8, 240), h: L.f.gh });
     }
     return out;
   }
@@ -1386,17 +1619,17 @@ export function createDiagram(host, opts = {}) {
     return ctl;
   }
 
-  /* ---- the free slot under "Kiểm định" */
+  /* ---- the cards' column (wide): its whole height, so a card that grows (the event list) scrolls inside it */
   function placeDock() {
     if (!dockNode) return;
     const b = L && L.slot;
     if (b) {
       if (dockNode.parentNode !== canvas) canvas.append(dockNode);
       dockNode.classList.add("dg-dock");
-      Object.assign(dockNode.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, maxHeight: `${b.h}px` });
+      Object.assign(dockNode.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px`, maxHeight: `${b.h}px` });
     } else {
       dockNode.classList.remove("dg-dock");
-      Object.assign(dockNode.style, { left: "", top: "", width: "", maxHeight: "" });
+      Object.assign(dockNode.style, { left: "", top: "", width: "", height: "", maxHeight: "" });
     }
     if (onDock) onDock(!!b);
   }
@@ -2021,7 +2254,8 @@ export function createDiagram(host, opts = {}) {
 
 /* ----------------------------------------------------------------- legend */
 
-/** The small key under the diagram: version dots, the moving chunk blocks by the hop they make, flow colours. */
+/** The small key under the diagram: version dots, the moving chunk blocks by the hop they make, flow colours
+ *  (opts.relay, opts.apps, opts.watch: "Quan sát" is on the diagram). */
 export function legend(currentVersion, versionColor, opts = {}) {
   const item = (mark, text) => el("span", { class: "dg-lg" }, mark, text);
   const sep = () => el("span", { class: "dg-lg-sep", "aria-hidden": "true" });
@@ -2039,7 +2273,8 @@ export function legend(currentVersion, versionColor, opts = {}) {
     sep(),
     item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-req)" } }), "Câu hỏi"),
     item(el("i", { class: "dg-lg-line is-ctl", style: { "--c": "var(--dg-ctl)" } }), "Raft, điều khiển"),
-    item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-rev)" } }), "Thu hồi"),
+    // the watch's alert travels in the revocation colour
+    item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-rev)" } }), opts.watch ? "Thu hồi, cảnh báo" : "Thu hồi"),
     opts.relay ? item(el("i", { class: "dg-lg-line is-relay", style: { "--c": "var(--cat-network)" } }), "Relay liên phòng: bật") : null,
     opts.apps ? sep() : null,
     opts.apps ? item(nodeIcon("app", 14), opts.apps) : null,

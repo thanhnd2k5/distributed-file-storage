@@ -3,12 +3,17 @@
  * architecture diagram (diagram.js sendChunks); this module turns frame.flows into hops and keeps the
  * compact machine × chunk matrix in a collapsible card.
  *
- *   createChunkPanel({ onJobs, onChange, onPick, mini }) → { root, update(frame), landed(job), moving, lastFlowAt, open, version, destroy() }
+ *   createChunkPanel({ onJobs, onChange, onPick, mini }) → { root, update(frame), landed(job), heldOf(id), moving, lastFlowAt,
+ *                                                            open, version, destroy() }
  *     onJobs(jobs)   new hops since the last frame, oldest first: [{ src, dst, idx, key, version, id, from }]
  *                    (src as in the frame: "@origin", "@push", "publisher" or a node id; from: a push's leader;
  *                    id: the hop's transfer id, the same as in frame.transfers)
  *     landed(job)    the tile of a hop has arrived: its matrix cell fills
  *     onPick(idx)    a chunk's column was clicked: show that chunk's journey
+ *     heldOf(id)     what machine id holds of the shown release as the screen shows it: { v, n, got, pre, have }:
+ *                    got leaves out chunks whose block is still on its way on the diagram (the count follows the
+ *                    landing, never ahead of it), pre the chunks it already had from the previous version (reused:
+ *                    identical, never sent), have what the server says it holds
  *     moving         chunks of the shown release moved in the last few seconds, are on their way
  *                    (frame.transfers) or tiles are still flying
  *
@@ -23,6 +28,12 @@
  * per-row counts or key; the summary line carries the count of machines holding every chunk.
  *
  * With reduced motion nothing travels: cells fill directly.
+ *
+ *   createChunkStrip({ onPick }) → { root, update(frame, sel), destroy() }
+ *     "Hành trình khối": one numbered square per chunk of the current (or last) release, the new chunks in the
+ *     version's colour, the reused ones (every machine already had them) muted, "có sẵn"; a click (or Enter) asks for
+ *     that chunk's journey: onPick({ idx, version }). It stays in the cards' column, so the trace is one click away
+ *     without having to catch a moving block. sel: the chunk whose journey is open (outlined).
  */
 import { el, icon, setText, injectCSS, prefersReducedMotion, versionColor, fmt } from "../../core.js";
 
@@ -54,6 +65,24 @@ injectCSS("live-chunks", `
 .ck-c { height: 10px; border-radius: 2px; box-shadow: inset 0 0 0 1px var(--border); background: transparent; }
 .ck-c.is-have { background: var(--c); box-shadow: none; }
 .ck-c.is-reused { background: repeating-linear-gradient(135deg, var(--v-none) 0 2px, color-mix(in srgb, var(--v-none) 55%, var(--panel)) 2px 4px); box-shadow: none; }
+/* "Hành trình khối": every chunk of the release as a numbered square */
+.cks { flex: none; padding: 9px 10px 9px 12px; }
+.cks-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
+.cks-t { font-size: var(--fs-md); line-height: var(--lh-md); font-weight: 600; color: var(--text); }
+.cks-s { font-size: var(--fs-sm); line-height: var(--lh-sm); color: var(--text-2); font-variant-numeric: tabular-nums; }
+.cks-s i { display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: 50%; background: var(--c); }
+.cks-grid { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; }
+.cks-b {
+  min-width: 24px; height: 22px; padding: 0 4px; border: 0; border-radius: 4px; cursor: pointer;
+  background: var(--c); color: #fff; font: inherit; font-size: 11px; font-weight: 700; line-height: 22px;
+  font-variant-numeric: tabular-nums; text-align: center;
+}
+[data-theme="dark"] .cks-b:not(.is-reused) { background: color-mix(in srgb, var(--c) 62%, #000); }
+.cks-b.is-reused { background: color-mix(in srgb, var(--text-3) 18%, var(--panel)); color: var(--text-2); box-shadow: inset 0 0 0 1px var(--border-strong); font-weight: 600; }
+.cks-b:hover { filter: brightness(1.12); }
+.cks-b:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cks-b.is-sel { outline: 2px solid var(--text); outline-offset: 1px; }
+.cks-hint { margin-top: 7px; font-size: 12px; line-height: 16px; color: var(--text-3); }
 .ck-c.is-arriving { box-shadow: inset 0 0 0 1.5px var(--c); animation: ck-wait 1s ease-in-out infinite; }
 .ck-c.is-pop { animation: ck-pop 420ms var(--ease); }
 @keyframes ck-wait { 50% { opacity: 0.45; } }
@@ -207,7 +236,7 @@ export function createChunkPanel(opts = {}) {
     const c = versionColor(rc.version);
     const key = el("div", { class: "ck-key" },
       el("span", null, el("i", { class: "ck-c is-have", style: { "--c": c } }), "đã nhận"),
-      el("span", null, el("i", { class: "ck-c is-reused" }), "đã có từ trước"),
+      el("span", null, el("i", { class: "ck-c is-reused" }), "có sẵn từ bản trước"),
       el("span", null, el("i", { class: "ck-c is-arriving", style: { "--c": c } }), "đang tới"),
       el("span", null, el("i", { class: "ck-c" }), "chưa có"));
     mx.replaceChildren(...out, key);
@@ -294,10 +323,24 @@ export function createChunkPanel(opts = {}) {
     }
   }
 
+  function heldOf(id) {
+    const rc = live && live.release_chunks;
+    if (!cells || !rc || Number(rc.version) !== cells.version) return null;
+    const own = new Set((rc.have || {})[id] || []);
+    let got = 0, pre = 0;
+    for (const c of cells.chunks) {
+      if (!own.has(c.index) || pending.has(`${id}:${c.index}`)) continue;  // its block has not landed on the diagram yet
+      got += 1;
+      if (c.reused) pre += 1;
+    }
+    return { v: cells.version, n: cells.n, got, pre, have: own.size };
+  }
+
   const api = {
     root,
     update,
     landed,
+    heldOf,
     lastFlowAt: -1e9,
     get moving() { return inFlightTiles > 0 || sending.size > 0 || performance.now() - api.lastFlowAt < 3000; },
     get open() { return open; },
@@ -309,4 +352,51 @@ export function createChunkPanel(opts = {}) {
     },
   };
   return api;
+}
+
+export function createChunkStrip(opts = {}) {
+  let last = null;  // the release shown: { version, chunks } (kept once the frame no longer lists it)
+  let key = "";
+  const sum = el("span", { class: "cks-s" });
+  const grid = el("div", { class: "cks-grid", role: "list", "aria-label": "Các khối của bản phát hành" });
+  const root = el("section", { class: "card cks", hidden: true, "aria-label": "Hành trình khối" },
+    el("div", { class: "cks-head" }, el("span", { class: "cks-t" }, "Hành trình khối"), sum),
+    grid,
+    el("div", { class: "cks-hint" }, "Bấm một khối để xem nó đi đường nào"));
+  grid.addEventListener("click", (e) => {
+    const b = e.target && e.target.closest ? e.target.closest(".cks-b[data-i]") : null;
+    if (b && last && opts.onPick) opts.onPick({ idx: Number(b.getAttribute("data-i")), version: last.version });
+  });
+
+  function build() {
+    const v = last.version;
+    const c = versionColor(v);
+    const reused = last.chunks.filter((x) => x.reused).length;
+    sum.replaceChildren(el("i", { style: { "--c": c } }), `v${v}: ${last.chunks.length - reused} mới${reused ? `, ${reused} có sẵn` : ""}`);
+    grid.replaceChildren(...last.chunks.map((x) => el("button", {
+      type: "button", role: "listitem", class: ["cks-b", x.reused && "is-reused"], "data-i": String(x.index), style: { "--c": c },
+      title: x.reused ? `Khối ${x.index}: có sẵn từ bản trước, không gửi lại` : `Khối ${x.index}: khối mới của v${v}`,
+      "aria-label": `Xem hành trình khối ${x.index}${x.reused ? " (có sẵn từ bản trước)" : ""}`,
+    }, String(x.index))));
+  }
+
+  function update(f, sel) {
+    const rc = f && f.release_chunks;
+    if (rc && (rc.chunks || []).length) last = { version: Number(rc.version) || 0, chunks: rc.chunks.slice().sort((a, b) => a.index - b.index) };
+    root.hidden = !last;
+    if (!last) return;
+    const k = JSON.stringify([last.version, last.chunks.map((x) => (x.reused ? 1 : 0))]);
+    if (k !== key) { key = k; build(); }
+    for (const b of grid.children) {
+      const on = !!sel && Number(sel.version) === last.version && Number(sel.idx) === Number(b.getAttribute("data-i"));
+      if (b.classList.contains("is-sel") !== on) b.classList.toggle("is-sel", on);
+    }
+  }
+
+  return {
+    root,
+    update,
+    get version() { return last ? last.version : 0; },
+    destroy() { root.remove(); },
+  };
 }

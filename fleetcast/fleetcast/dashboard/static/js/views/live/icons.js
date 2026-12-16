@@ -6,7 +6,8 @@
  *   glyph(kind, size = 16)     → <svg> line glyph only, in currentColor (group headers, small labels)
  *   CATEGORY[kind]             → the CSS colour of a kind's category (var(--cat-…) with a fallback)
  *
- * Kinds: operator, origin, validator, judge, gateway, machine, app, customer, room.
+ * Kinds: operator, origin, validator, judge, gateway, machine, app, customer, room, monitor (the post-release
+ * monitor), telegram (the bot that brings its alert to a person), reviewer (that person, who decides).
  */
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -24,6 +25,8 @@ export const CATEGORY = Object.freeze({
 const KIND_CATEGORY = {
   operator: "people", customer: "people", origin: "storage", machine: "compute", room: "compute",
   app: "app", gateway: "network", validator: "gate", judge: "gate",
+  // the monitor checks answers after a release, as the validator does before it; the bot is the way to a person
+  monitor: "gate", telegram: "people", reviewer: "people",
 };
 
 /** Line drawings on a 24 grid (stroke only). */
@@ -44,6 +47,12 @@ const PATHS = {
   app: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 8.5h18"/><path d="M12 11l1.2 2.6 2.6 1.2-2.6 1.2L12 18.6 10.8 16l-2.6-1.2 2.6-1.2z"/>',
   // a person
   customer: '<circle cx="12" cy="8" r="4"/><path d="M4.5 21c.7-4.1 3.7-6.5 7.5-6.5s6.8 2.4 7.5 6.5"/>',
+  // an open eye: the monitor that keeps watching the answers after a release
+  monitor: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>',
+  // a paper plane: a message sent to the person on call
+  telegram: '<path d="M21 3.5 3 10.6l6.6 2.8L12.4 20z"/><path d="M21 3.5 9.6 13.4"/>',
+  // a person with a tick: the one on duty who approves (or refuses) what the alert suggests
+  reviewer: '<circle cx="10" cy="8" r="4"/><path d="M3 21c.7-4.1 3.4-6.5 7-6.5 1.6 0 3 .4 4.1 1.2"/><path d="m15 18.5 2 2 4-4.2"/>',
   // four boxes: a room of machines
   room: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
   // small marks used on tiles and in legends

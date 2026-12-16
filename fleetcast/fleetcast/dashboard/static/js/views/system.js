@@ -2,9 +2,11 @@
  * "Hệ thống": the live fleet drawn as an architecture diagram (js/views/live/diagram.js).
  *
  *   banner    one sentence: what the system is doing now (from the frame's release lifecycle, Raft, isolation)
- *   diagram   category tiles in group boxes (Kho gốc, Kiểm định, Phòng A/B/C, Cổng) and the two people
- *             (người phát hành, khách hàng), joined by fixed connectors; one status line per node, a version
- *             dot, a download ring, a crown on leaders, a red slash on isolated nodes
+ *   diagram   category tiles in group boxes (Kho gốc, Kiểm định, Phòng A/B/C, Cổng, Quan sát) and the people
+ *             (người phát hành, khách hàng, người duyệt), joined by fixed connectors; one status line per node, a
+ *             version dot, a download ring (chunks kept from the previous version in a muted share first), a
+ *             crown on leaders, a red slash on isolated nodes; a step of a release outlines its boxes and names
+ *             what they do, the rest steps back a little (never faded out)
  *   flows     dots that travel along the connectors with a label: while a scene or release trace runs, the
  *             newest beats of GET /api/story; otherwise built from frame changes (gói, ghi Raft, phòng thử,
  *             bộ đề, phán quyết, hỏi sẵn sàng, sẵn sàng, chốt, thu hồi, leader mới, khối, câu hỏi khách)
@@ -14,33 +16,40 @@
  *   chunks    one view: numbered chunk tiles travel on the diagram's own connectors (kho gốc → room leader in
  *             blue, room leader → room leader on the relay arcs in purple, inside a room's ring in orange); a hop
  *             the server reports in progress (frame.transfers) moves with the real transfer, every
- *             machine shows a ring of the chunks it holds; the machine × chunk matrix is a collapsible card in
- *             card (js/views/live/chunks.js) in the diagram's free slot while chunks move
+ *             machine shows a ring of the chunks it holds (its count follows the blocks as they land); the
+ *             machine × chunk matrix is a collapsible card (js/views/live/chunks.js) in the cards' column while
+ *             chunks move, and "Hành trình khối" (every chunk of the release, new and kept) stays at its foot
  *   narration one line above the diagram naming the chunk hop worth watching (a relay hop first, then one from
  *             the origins, then one inside a room), with its bytes so far and how many others move or wait; its
  *             chunk number is a button that opens the chunk's journey
- *   journey   click a block (or Enter), a column of "Khối trên từng máy" or the narration's chunk number: the slot
- *             shows "Hành trình khối N" (live/trace.js, GET /api/chunks/trace) instead of the matrix, every other
- *             block steps back and the chunk's hops are drawn with their step numbers; "Tất cả khối" or Esc closes
- *   replay    "Thời gian thực | Mô phỏng" in the toolbar: "Mô phỏng" plays a recorded release step by step
- *             (live/replay.js, GET /api/sim/run) with "Danh sách sự kiện" under the diagram; the rest of the page
- *             stays live
+ *   journey   click a block (or Enter), a square of "Hành trình khối", a column of "Khối trên từng máy" or the
+ *             narration's chunk number: a side panel shows "Hành trình khối N" (live/trace.js, GET
+ *             /api/chunks/trace), every other block steps back and the chunk's hops are drawn with their step
+ *             numbers; "Tất cả khối" or Esc closes
+ *   replay    "Thời gian thực | Mô phỏng" in the toolbar (or "Xem lại từng bước" in the banner once a release is
+ *             in or rolled back): "Mô phỏng" plays a recorded release step by step (live/replay.js, GET
+ *             /api/sim/run) with "Danh sách sự kiện" in the cards' column; the rest of the page stays live
  *   relay     "Relay liên phòng: bật" in the legend once a chunk goes from one room to another
- *   judge     a compact card in the free slot under "Kiểm định" (validation.js createVerdictCard): one dot per
- *             question, the current question and answer, the verdict; "Xem từng câu" opens the full exchange
- *             in the drawer; a held verdict puts a "Tiếp" button in the banner
+ *   judge     a compact card in the cards' column (validation.js createVerdictCard) for the whole trial: one dot
+ *             per question, the current question and answer, the verdict; "Xem từng câu" opens the full exchange
+ *             in the drawer; a held verdict puts a "Tiếp" button in the banner. The validator's and the judge's
+ *             tiles and the banner count the seconds of the current step (a slow judge reads as working)
  *   toolbar   the operator's controls (js/views/live/toolbar.js): "Phát hành bản mới", the presenting switches,
  *             the judge, "Sự cố", and "Duyệt tay" / "Thu hồi" for the release in flight
  *   package   after an upload a small card shows the package being cut and sent to the origins (split.js, mini)
  *             that hides once written to Raft
  *   watch     "Giám sát sau phát hành" (watch.js): wrong probes by version and machine, customer reports, and a
- *             pending alert with "Duyệt thay trên màn hình"; an alert takes the slot first (after an upload)
+ *             pending alert with "Duyệt thay trên màn hình"; an alert takes the slot first (after an upload).
+ *             On the diagram the same path is the "Quan sát" group (frame.watch): Bộ giám sát → Cổng once a probe
+ *             round, Bộ giám sát → Telegram → Người duyệt for an alert, the person's press back to Telegram and
+ *             Telegram (or Người phát hành, when decided on the screen) → the Raft leader for "quay lui" /
+ *             "cách ly"; an open alert keeps that path lit
  */
 import { el, icon, setText, injectCSS, versionColor, VERSION_OTHER, prefersReducedMotion } from "../core.js";
 import { STORY, pullStory, topologyFromFrame, kindWord } from "./demo/model.js";
 import { createDiagram, legend, appsLine } from "./live/diagram.js";
 import { releases, inFlight, storyLine, holdOf, heldWords, continueHeld, uploadProgress } from "./live/release.js";
-import { createChunkPanel } from "./live/chunks.js";
+import { createChunkPanel, createChunkStrip } from "./live/chunks.js";
 import { createValidation, createVerdictCard } from "./live/validation.js";
 import { createToolbar } from "./live/toolbar.js";
 import { createSplit } from "./live/split.js";
@@ -65,8 +74,28 @@ injectCSS("system", `
 .v-system .sy-dock { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
 .v-system .sy-dock[hidden] { display: none; }
 .v-system .sy-dock > * { flex: none; }
+/* "Hành trình khối" ends the column and stays in view when the cards above it scroll */
+.v-system .sy-dock > .cks { order: 2; margin-top: auto; position: sticky; bottom: 0; z-index: 1; }
+/* "Mô phỏng": the event list takes the column's height and scrolls inside it (never folded, never pushing the
+   diagram) */
+.v-system .sy-evcard { flex: 1 1 auto; min-height: 180px; display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.v-system .sy-evcard[hidden] { display: none; }
+.v-system .sy-ev-h { flex: none; padding: 9px 12px 4px; }
+.v-system .sy-ev-t { font-size: var(--fs-md); line-height: var(--lh-md); font-weight: 600; }
+.v-system .sy-ev-s { font-size: 12px; line-height: 16px; color: var(--text-3); }
+.v-system .sy-evcard .rp-body { flex: 1 1 auto; min-height: 0; border-top: 0; }
+.v-system .sy-evcard .rp-filters { padding: 4px 12px 6px; gap: 2px 10px; }
+.v-system .sy-evcard .rp-list { max-height: none; }
+.v-system .sy-evcard .rp-row, .v-system .sy-evcard .rp-th { grid-template-columns: 40px minmax(0, 0.9fr) minmax(0, 0.8fr) minmax(0, 1.3fr); column-gap: 6px; }
+.v-system .sy-evcard .rp-row > :nth-child(4), .v-system .sy-evcard .rp-th > :nth-child(4) { display: none; }
+.v-system .sy-main > .sy-dock .sy-evcard { max-height: 320px; }
+.v-system .sy-narr.is-sim .rp-fold { display: none; }
+.v-system .sy-replay { height: 30px; padding: 0 12px; flex: none; gap: 6px; font-weight: 600; }
 .v-system .sy-dock.dg-dock .card { box-shadow: var(--shadow-overlay); }
 .v-system .sy-dock.dg-dock .vc { box-shadow: inset 3px 0 0 var(--vc-tone, var(--cat-gate)), var(--shadow-overlay); }
+/* the column is narrow: the judge's name gives way before "Xem từng câu" and the close button */
+.v-system .sy-dock .vc-n { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.v-system .sy-dock .vc-h > .btn { flex: none; }
 /* no slot in the diagram (narrow): below it, in the flow */
 .v-system .sy-main > .sy-dock { flex: none; max-height: 45%; overflow-y: auto; margin-top: 8px; }
 .v-system .sy-dr-val { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
@@ -146,7 +175,8 @@ injectCSS("system", `
 .v-system .sy-dr-ring .bg { stroke: var(--grid); }
 .v-system .sy-dr-src { display: flex; flex-direction: column; gap: 2px; font-weight: 400; }
 .v-system .sy-dr-src span { display: inline-flex; align-items: center; gap: 6px; }
-.v-system .sy-dr-src b { width: 14px; height: 10px; border-radius: 2px; background: var(--k); flex: none; }
+.v-system .sy-dr-src b { width: 14px; height: 10px; border-radius: 2px; background: var(--k, var(--border-strong)); flex: none; }
+.v-system .sy-dr-src b.is-kept { background: repeating-linear-gradient(135deg, var(--v-none, #8a8f98) 0 2px, color-mix(in srgb, var(--v-none, #8a8f98) 55%, var(--panel)) 2px 4px); }
 .v-system .sy-dr-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 6px 0 10px; }
 .v-system .sy-dr-h2 { flex: none; padding: 10px 14px 2px; font-size: var(--fs-sm); line-height: var(--lh-sm); font-weight: 600; color: var(--text-2); }
 .v-system .sy-dr-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; padding: 5px 14px; font-size: var(--fs-base); line-height: 22px; color: var(--text); }
@@ -175,12 +205,30 @@ const CHAT_GAP_MS = 4000;
 /** Story messages too small to draw (Raft acknowledgements and commit notices, room heartbeats), and chunk
  *  transfers, which travel as numbered tiles of their own (from frame.flows). */
 const STORY_NOISE = new Set(["ack", "commit", "room", "chunk", "push", "repair"]);
+/** The "Quan sát" tiles: the ids the live monitor and Telegram bot log as (the sim's monitor logs as "_monitor"), and
+ *  the person on duty the alert reaches through Telegram (a tile of its own: the human in the loop of a rollback). */
+const WATCH = { monitor: "monitor", bot: "telebot", reviewer: "reviewer" };
+const WATCH_RECENT_MS = 90000;  // a decision stays on the Telegram tile this long (as on the watch card)
+const ACT_WORD = { rollback: "quay lui", quarantine: "cách ly", ignore: "bỏ qua" };
+const actKey = (a) => `${a.alert_id}|${a.action}|${a.ts}`;
 
 /* Per-node timelines survive tab switches (until the page reloads). */
 const memory = {
   timelines: new Map(), seen: new Set(), seenOrder: [], presenter: false, firstSeen: new Map(),
   valClosed: 0, pkg: null, relaySeen: false, sources: new Map(), storyFed: new Set(), mode: "live", run: 0,
+  stepSeen: new Map(), introduced: 0,
 };
+
+/** Whole seconds since this screen first saw a step begin (key: release and step); a step already under way when
+ *  the screen opened counts from then. The trial shows it, so a slow judge reads as working, not as a stuck page. */
+function secondsIn(key) {
+  const now = Date.now();
+  if (!memory.stepSeen.has(key)) {
+    memory.stepSeen.set(key, now);
+    if (memory.stepSeen.size > 100) memory.stepSeen.delete(memory.stepSeen.keys().next().value);
+  }
+  return Math.max(0, Math.floor((now - memory.stepSeen.get(key)) / 1000));
+}
 
 const LOADED_AT = Date.now();
 
@@ -259,8 +307,29 @@ function eventWord(e) {
     case "partition": return "mạng bị chia";
     case "heal": return "mạng nối lại";
     case "revoked": case "death_applied": return `xoá v${a.version || ""} (thu hồi)`;
+    // the post-release watch (a right probe is not worth a line: one a few seconds for every machine)
+    case "monitor_state": return a.on === "True" ? `bật thăm dò${a.interval ? `, ${a.interval} s/lượt` : ""}` : "tắt thăm dò";
+    case "probe_result": return a.ok === "False" ? `${a.machine || "một máy"} trả lời sai câu thăm dò (v${a.version || ""})` : "";
+    case "bug_alert": return `cảnh báo v${a.version || ""}${a.source === "customer" ? " (khách báo sai)" : a.source === "staff" ? " (nhân viên báo lỗi)" : ""}`;
+    case "telegram_alert_sent": return `gửi cảnh báo v${a.version || ""} tới ${a.chats || 0} chat`;
+    case "bug_alert_action": {
+      const what = `${ACT_WORD[a.action] || "xử lý"}${a.action === "rollback" && a.to ? ` về v${a.to}` : a.action === "quarantine" && a.machine ? ` ${a.machine}` : ""}`;
+      const where = a.via === "telegram" ? "qua Telegram" : "trên màn hình";
+      return a.ok === "False" ? `${what} không được (${where})` : `${what} ${where}`;
+    }
+    case "telegram_on": return "bật, chờ cảnh báo";
+    case "telegram_off": return "tắt: chưa có token";
+    case "telegram_unreachable": return "không tới được Telegram, đang thử lại";
+    case "telegram_reachable": return "tới được Telegram";
     default: return "";
   }
+}
+
+/** Whose timeline an event's line goes to: the sim's monitor logs as "_monitor"; a decision on an alert, and an
+ *  alert the dashboard raised (customers' or staff reports), belong to the Telegram tile. */
+function lineNode(e) {
+  if (e.ev === "bug_alert_action" || (e.ev === "bug_alert" && e.node === "dashboard")) return WATCH.bot;
+  return e.node === "_monitor" ? WATCH.monitor : e.node;
 }
 
 /** Story labels in the screen's own words: sentence case, no " · ". */
@@ -278,8 +347,12 @@ function normLabel(s) {
 /** A download ring in the version colour; versions past the fixed palette (grey) use the data colour. */
 const ringColor = (v) => (versionColor(v) === VERSION_OTHER ? "var(--accent)" : versionColor(v));
 
-/** What every node of the diagram shows now: status parts, version dot, ring, crown, off / cut. */
-function nodeViews(f, topo) {
+/**
+ * What every node of the diagram shows now: status parts, version dot, ring, crown, off / cut, busy.
+ * opt.held(id) → { v, n, got, pre } | null: the chunk panel's count for the release on screen (it follows the blocks
+ * as they land; pre: chunks the machine already had from the previous version), used for the rings.
+ */
+function nodeViews(f, topo, opt = {}) {
   const out = {};
   const raft = f.raft || {};
   const cur = Number(raft.current) || 0;
@@ -318,6 +391,13 @@ function nodeViews(f, topo) {
         break;
       }
     }
+    // the release on screen: its count follows the blocks as they land (a machine never reads 12/12 while a block
+    // is still on its way to it), and what it already had from the previous version fills a muted share at once
+    const hv = opt.held ? opt.held(p.id) : null;
+    if (hv && hv.n && hv.v > v && !dead.includes(hv.v)) {
+      if (hv.got < hv.n) dl = { v: hv.v, have: hv.got, total: hv.n, pre: hv.pre };
+      else if (dl && dl.v === hv.v) dl = null;
+    }
     const loaded = (p.loaded || []).map(Number);
     const has = (x) => { const pr = prog[x]; return !!(pr && pr[1] > 0 && pr[0] >= pr[1]); };
     let parts = [];
@@ -326,18 +406,20 @@ function nodeViews(f, topo) {
     else if (cut) parts = [{ t: "bị cô lập", tone: "critical" }];
     else if (tx && v !== tx.version) {
       const pr = prog[tx.version];
-      if (has(tx.version)) parts = [{ t: "sẵn sàng ✓", tone: "good" }];
-      else if (pr && pr[1]) {
-        ring = { p: pr[0] / pr[1], c: ringColor(tx.version) };  // the ring round the tile says it, once (no "tải 5/12" too)
-      } else parts = [{ t: "chờ khối", tone: "warning" }];
+      const h = hv && hv.v === tx.version && hv.n ? hv : null;
+      if (h ? h.got >= h.n : has(tx.version)) parts = [{ t: "sẵn sàng", tone: "good" }];
+      // the ring round the tile says it, once (no "tải 5/12" too)
+      else if (h) ring = { p: h.got / h.n, pre: h.pre / h.n, c: ringColor(tx.version) };
+      else if (pr && pr[1]) ring = { p: pr[0] / pr[1], c: ringColor(tx.version) };
+      else parts = [{ t: "chờ khối", tone: "warning" }];
     } else if (dl) {
-      ring = { p: dl.have / dl.total, c: ringColor(dl.v) };
-    } else if (trialV && trialV !== v && loaded.includes(trialV)) parts = [{ t: `chạy thử v${trialV}`, tone: "warning" }];
+      ring = { p: dl.have / dl.total, pre: (dl.pre || 0) / dl.total, c: ringColor(dl.v) };
+    } else if (trialV && trialV !== v && loaded.includes(trialV)) parts = [{ t: `thử v${trialV}`, tone: "warning" }];
     else if (p.quarantined) parts = [{ t: "cách ly", tone: "warning" }];
     else if (p.stalled) parts = [{ t: "kẹt tải", tone: "warning" }];
     else if (p.slow) parts = [{ t: "chậm", tone: "muted" }];
-    else if (trialV && trialV > v && has(trialV)) parts = [{ t: `có sẵn v${trialV}`, tone: "muted" }];
-    else if (!v) parts = [{ t: "chưa có bản", tone: "muted" }];
+    else if (trialV && trialV > v && has(trialV)) parts = [{ t: `đủ v${trialV}`, tone: "muted" }];
+    else if (!v) parts = [{ t: "chưa có", tone: "muted" }];
     else if (cur && v !== cur) parts = [{ t: `chạy v${v}`, tone: "strong" }];
     out[p.id] = { parts, vc: !off && v ? versionColor(v) : null, ring, lead: leaders[p.group] === p.id && !off, off, cut, v };
   }
@@ -360,39 +442,164 @@ function nodeViews(f, topo) {
   {
     const off = val.alive === false;
     const cut = !off && (!!val.cut || isolated.has(vid));
+    const ts = judging ? trialStep(f) : null;
     let parts;
     if (off) parts = [{ t: "tắt", tone: "critical" }];
     else if (cut) parts = [{ t: "bị cô lập", tone: "critical" }];
     else if (val.blocked) parts = [{ t: "giám khảo lỗi", tone: "critical" }];
-    else if (judging) {
-      const ev = judging.eval;
-      if (!ev || !ev.stage || ev.stage === "waiting") parts = [{ t: "chờ máy thử", tone: "muted" }];
-      else if (ev.stage === "reading") parts = [{ t: "đọc bộ đề", tone: "strong" }];
-      else if (ev.total && ev.answered < ev.total) parts = [{ t: `hỏi ${ev.answered}/${ev.total} câu`, tone: "strong" }];
-      else parts = [{ t: "gửi chấm", tone: "strong" }];
-    } else if (newest && newest.decided) parts = [{ t: `đã ký v${newest.v}`, tone: "muted" }];
+    else if (ts) parts = ts.val;
+    else if (newest && newest.decided) parts = [{ t: `đã ký v${newest.v}`, tone: "muted" }];
     else parts = [{ t: "chờ bản mới", tone: "muted" }];
-    out[vid] = { parts, vc: judging ? versionColor(judging.v) : null, off, cut };
+    out[vid] = { parts, vc: judging ? versionColor(judging.v) : null, off, cut, busy: !off && !cut && !!ts && ts.who === "validator" };
   }
   {
     const d = fl && fl.decided ? fl.decided : newest && newest.decided && !fl ? newest.decided : null;
+    const ts = judging && !judging.decided ? trialStep(f) : null;
     let parts;
-    if (judging && !judging.decided) {
-      const st = judging.eval && judging.eval.stage;
-      parts = st === "judging" || st === "judged" || st === "asking"
-        ? [{ t: "đang chấm", tone: "strong" }]
-        : [{ t: val.judge || "chờ validator", tone: "muted" }];
-    } else if (d) {
+    if (ts && ts.judge) parts = ts.judge;
+    else if (judging && !judging.decided) parts = [{ t: val.judge || "chờ validator", tone: "muted" }];
+    else if (d) {
       const pass = d.verdict === "pass";
       parts = [{ t: `${pass ? "đạt" : "trượt"} ${d.passed}/${d.total}`, tone: pass ? "good" : "critical" }];
     } else parts = [{ t: val.judge || "chờ validator", tone: "muted" }];
-    out[topo.judge || "judge"] = { parts };
+    out[topo.judge || "judge"] = { parts, busy: !!ts && ts.who === "judge" };
   }
+  // the people's column is narrow (wide layout): eleven characters at most
   out[topo.publisher || "publisher"] = {
-    parts: fl ? [{ t: `đang phát v${fl.v}`, tone: "strong" }] : newest ? [{ t: `bản gần nhất v${newest.v}`, tone: "muted" }] : [],
+    parts: fl ? [{ t: `phát v${fl.v}`, tone: "strong" }] : newest ? [{ t: `đã phát v${newest.v}`, tone: "muted" }] : [],
     vc: fl ? versionColor(fl.v) : null,
   };
-  out.customer = { parts: [{ t: `${asked} câu đã hỏi`, tone: "muted" }] };
+  out.customer = { parts: [{ t: `hỏi ${asked} câu`, tone: "muted" }] };
+  if (topo.watch && f.watch) Object.assign(out, watchViews(f.watch, topo.watch));
+  return out;
+}
+
+/**
+ * The trial of the release in flight, step by step, with the seconds this screen has watched the step so far: who
+ * works (busy: "validator" | "judge" | ""), the validator's and the judge's status, the banner's sentence and the
+ * short tag on Kiểm định's title. The steps: the trial room loads the version, the validator reads the question set,
+ * asks question k of n (each answer starts the next count), the judge marks them all, the verdict goes to Raft.
+ * Null when no trial runs (or its verdict is in).
+ */
+function trialStep(f) {
+  const fl = inFlight(releases(f));
+  if (!fl || (fl.stage !== "trial" && fl.stage !== "judging") || fl.decided) return null;
+  const ev = fl.eval || {};
+  const st = ev.stage || "waiting";
+  const total = Number(ev.total) || 0;
+  const answered = Number(ev.answered) || 0;
+  let step = "load";
+  if (st === "judging" || st === "judged") step = "judge";
+  else if (st === "decided" || st === "no_verdict") step = "done";
+  else if (st === "reading") step = "read";
+  else if (st === "asking" || (total && answered > 0)) step = total && answered >= total ? "judge" : "ask";
+  const sec = `${secondsIn(`${fl.v}@${fl.index}:${step}:${step === "ask" ? answered : ""}`)} s`;
+  const v = `v${fl.v}`;
+  const room = f.trial_group || "A";
+  const time = { t: sec, tone: "muted" };
+  switch (step) {
+    case "load":
+      return { who: "", val: [{ t: "chờ nạp", tone: "muted" }, time], judge: null, tag: `chờ nạp · ${sec}`,
+        banner: `${v} đang được nạp vào máy thử ở phòng ${room} · ${sec}.` };
+    case "read":
+      return { who: "validator", val: [{ t: "đọc bộ đề", tone: "strong" }, time], judge: null, tag: `đọc bộ đề · ${sec}`,
+        banner: `Đang kiểm định ${v}: validator đọc bộ đề · ${sec}.` };
+    case "ask":
+      return { who: "validator", val: [{ t: `câu ${answered + 1}/${total}`, tone: "strong" }, time], judge: null,
+        tag: `câu ${answered + 1}/${total} · ${sec}`, banner: `Đang kiểm định ${v}: câu ${answered + 1}/${total} · ${sec}.` };
+    case "judge":
+      return { who: "judge", val: [{ t: "chờ chấm", tone: "muted" }], judge: [{ t: "đang chấm", tone: "strong" }, time],
+        tag: `đang chấm · ${sec}`, banner: `Đang kiểm định ${v}: giám khảo đang chấm${total ? ` ${total} câu` : ""} · ${sec}.` };
+    default:
+      return { who: "", val: [{ t: "ghi phán quyết", tone: "strong" }], judge: [{ t: "đã chấm", tone: "muted" }], tag: "ghi phán quyết",
+        banner: `Đang kiểm định ${v}: đã chấm, đang ghi phán quyết · ${sec}.` };
+  }
+}
+
+/** Is the monitor probing, and how often (s)? Sim: its own monitor; live: the monitor's last monitor_state. */
+function probingOf(w) {
+  const local = (w && w.probing) || {};
+  const mon = (w && w.monitor) || {};
+  return { on: !!(local.local ? local.on : mon.on), every: Number(local.local ? local.interval : mon.interval) || 0 };
+}
+
+/**
+ * The "Quan sát" tiles. Bộ giám sát: the wrong share behind its open alert, else probing and its pace, else off.
+ * Telegram: an alert waiting for a person, else the latest decision (90 s, as on the watch card), else waiting.
+ * Each status stays short: the column is narrow, and a second part drops first when it does not fit.
+ */
+function watchViews(w, ids) {
+  const { on, every } = probingOf(w);
+  const al = w.pending || null;
+  let mon;
+  if (al && al.source === "monitor") mon = [{ t: `v${al.version} sai ${al.wrong}/${al.total}`, tone: "critical" }];
+  else if (on) mon = [{ t: "thăm dò", tone: "strong" }, { t: every ? `${String(every).replace(".", ",")} s/lượt` : "", tone: "muted" }];
+  else mon = [{ t: "tắt thăm dò", tone: "muted" }];
+  const act = (w.actions || [])[0];
+  const recent = !!act && act.ok !== false && Date.now() - Number(act.ts || 0) < WATCH_RECENT_MS;
+  let bot;
+  if (al) bot = [{ t: "chờ người bấm", tone: "warning" }];
+  else if (recent) {
+    const what = act.action === "rollback" ? "đã quay lui" : act.action === "quarantine" ? `đã cách ly ${act.machine || ""}`.trim() : "đã bỏ qua";
+    const who = act.via === "telegram" ? `bởi ${act.name || act.by || "người trực"}` : "trên màn hình";
+    bot = [{ t: what, tone: act.action === "ignore" ? "muted" : "good" }, { t: who, tone: "muted" }];
+  } else bot = [{ t: "chờ cảnh báo", tone: "muted" }];
+  // Người duyệt mirrors the press on Telegram (a decision made on the screen was someone else's)
+  let rev;
+  if (al) rev = [{ t: "chờ bấm", tone: "warning" }];
+  else if (recent && act.via === "telegram") rev = [{ t: `bấm ${ACT_WORD[act.action] || "xử lý"}`, tone: act.action === "ignore" ? "muted" : "good" }];
+  else rev = [{ t: "đang trực", tone: "muted" }];
+  const out = { [ids.monitor]: { parts: mon }, [ids.bot]: { parts: bot } };
+  if (ids.reviewer) out[ids.reviewer] = { parts: rev };
+  return out;
+}
+
+/**
+ * The "Quan sát" path between two frames (was, cur: diff's summaries; fresh: the new log events):
+ *   a probe round   Bộ giám sát → the gateway of the newest probe_reply (else the first gateway), at most once a
+ *                   round (o.sinceProbe ms since the last one drawn; the monitor asks every app host at once, so one
+ *                   flow per probe would be a dozen), and none while a release step is in flight (the diagram is
+ *                   about that step then)
+ *   an alert        frame.watch.pending with a new alert_id: Bộ giám sát → Telegram in the alert colour (a
+ *                   customers' or staff alert, which the dashboard raises, only flashes Telegram), then Telegram →
+ *                   Người duyệt
+ *   a decision      a new frame.watch.actions row, rollback or quarantine, ok: Người duyệt → Telegram (the press) and
+ *                   Telegram → the Raft leader (o.leader) for via "telegram"; Người phát hành → the leader for via
+ *                   "dashboard" ("Duyệt thay trên màn hình")
+ * State comes from frame.watch (the server builds it from probe_result, bug_alert and bug_alert_action), so a
+ * burst of events past the frame's 40-line event strip loses nothing; only the probe's gateway needs the strip.
+ * → { msgs: [{ from, to, label, mk, v }], probed, flash: [ids] }
+ */
+function watchMessages(f, fresh, was, cur, topo, o) {
+  const out = { msgs: [], probed: false, flash: [] };
+  const ids = topo && topo.watch;
+  const w = f && f.watch;
+  if (!ids || !w || !was) return out;
+  const { every } = probingOf(w);
+  const replies = (fresh || []).filter((e) => e.ev === "probe_reply" && o.gws.includes(e.node));
+  if ((cur.probes > was.probes || replies.length) && o.sinceProbe > Math.max(3000, (every || 8) * 700) && !releaseSpot(f, topo)) {
+    const gw = replies.length ? replies[replies.length - 1].node : o.gws[0];
+    if (gw) {
+      out.probed = true;
+      out.msgs.push({ from: ids.monitor, to: gw, label: "câu thăm dò", mk: "probe" });
+    }
+  }
+  const al = w.pending;
+  if (al && cur.alert && cur.alert !== was.alert) {
+    if (al.source === "monitor") out.msgs.push({ from: ids.monitor, to: ids.bot, label: `cảnh báo: v${al.version} sai ${al.wrong}/${al.total}`, mk: "alert", v: al.version });
+    else out.flash.push(ids.bot);
+    // Telegram brings it to the person on duty
+    if (ids.reviewer) out.msgs.push({ from: ids.bot, to: ids.reviewer, label: "cảnh báo", mk: "alert", v: al.version });
+  }
+  for (const a of (w.actions || []).slice().reverse()) {
+    if (was.acts.has(actKey(a)) || a.ok === false || (a.action !== "rollback" && a.action !== "quarantine")) continue;
+    const viaBot = a.via === "telegram";
+    // a press on Telegram: the person's button first, then the bot's Raft command
+    if (viaBot && ids.reviewer) out.msgs.push({ from: ids.reviewer, to: ids.bot, label: `bấm ${ACT_WORD[a.action]}`, mk: a.action });
+    const from = viaBot ? ids.bot : topo.publisher || "publisher";
+    const label = a.action === "rollback" ? `quay lui${a.to ? ` về v${a.to}` : ""}` : `cách ly ${a.machine || ""}`.trim();
+    if (o.leader) out.msgs.push({ from, to: o.leader, label, mk: a.action });
+  }
   return out;
 }
 
@@ -404,15 +611,16 @@ function nodeViews(f, topo) {
  * them and lets the rest step back, so the eye goes where the step happens (signalling).
  *   upload: người phát hành + kho gốc · trial/judging: kho gốc + the trial room + validator + giám khảo, the
  *   other rooms half (their chunks load in the background) · approved/barrier: kho gốc + every room
- * Returns { on, half } (Sets) or null.
+ * Returns { on, half (Sets), tags: { gid: a short word on that box's title } } or null. "Quan sát" is in none of
+ * them, so it steps back (a little) during these steps.
  */
-function spotOf(f, topo) {
+function releaseSpot(f, topo) {
   if (!f || !topo) return null;
   const ids = new Set(topo.origins || []);
   const rooms = topo.rooms || [];
   const addRoom = (r) => { for (const m of (r && r.machines) || []) ids.add(m.id); };
   const up = uploadProgress(f);
-  if (up && up.stage && up.stage !== "written") { ids.add(topo.publisher || "publisher"); return { on: ids }; }
+  if (up && up.stage && up.stage !== "written") { ids.add(topo.publisher || "publisher"); return { on: ids, tags: { origins: "nhận gói" } }; }
   const fl = inFlight(releases(f));
   if (!fl) return null;
   if (fl.stage === "uploaded" || fl.stage === "trial" || fl.stage === "judging") {
@@ -421,10 +629,34 @@ function spotOf(f, topo) {
     if (fl.stage !== "uploaded") { if (topo.validator) ids.add(topo.validator); ids.add(topo.judge || "judge"); }
     const half = new Set();
     for (const r of rooms) if (r !== trial) for (const m of r.machines || []) half.add(m.id);
-    return { on: ids, half };
+    const ts = fl.stage === "uploaded" ? null : trialStep(f);
+    return { on: ids, half, tags: ts ? { gate: ts.tag } : { origins: "gửi phòng thử" } };
   }
-  if (fl.stage === "approved" || fl.stage === "barrier") { rooms.forEach(addRoom); return { on: ids }; }
+  if (fl.stage === "approved" || fl.stage === "barrier") { rooms.forEach(addRoom); return { on: ids, tags: { origins: fl.stage === "barrier" ? "đang chốt" : "mở rào" } }; }
   return null;
+}
+
+/**
+ * What the diagram keeps lit: the release step's parts (releaseSpot); while an alert waits for a person, the
+ * watch path too: with no release in flight that is Bộ giám sát, Telegram, Người duyệt, Cổng, Kho gốc and the
+ * machines that answered wrong (the customer for customers' reports), the other machines half.
+ */
+function spotOf(f, topo) {
+  const spot = releaseSpot(f, topo);
+  const ids = topo && topo.watch;
+  const al = ids && f && f.watch ? f.watch.pending : null;
+  if (!al) return spot;
+  if (spot) {
+    for (const id of [ids.monitor, ids.bot, ids.reviewer]) if (id) spot.on.add(id);
+    spot.tags = Object.assign({}, spot.tags, { watch: "chờ người bấm" });
+    return spot;
+  }
+  const on = new Set([ids.monitor, ids.bot, ids.reviewer, ...(topo.gateways || []), ...(topo.origins || [])].filter(Boolean));
+  for (const m of [...(al.machines || []), al.machine]) if (m) on.add(m);
+  if (al.source === "customer") on.add("customer");
+  const half = new Set();
+  for (const r of topo.rooms || []) for (const m of r.machines || []) if (!on.has(m.id)) half.add(m.id);
+  return { on, half, tags: { watch: `v${al.version} sai, chờ người bấm` } };
 }
 
 function bannerOf(f) {
@@ -461,11 +693,12 @@ function bannerOf(f) {
     switch (fl.stage) {
       case "uploaded": text = `${v} vừa vào kho gốc và đang được đưa sang phòng thử ${trialRoom}.`; break;
       case "trial":
-      case "judging":
-        if (ev && ev.total && ev.answered < ev.total) text = `${v} đang thử ở phòng ${trialRoom}, validator đã hỏi ${ev.answered}/${ev.total} câu.`;
-        else if (ev && (ev.stage === "judging" || ev.stage === "judged" || ev.stage === "asking")) text = `${v} đang thử ở phòng ${trialRoom}, giám khảo đang chấm ${ev.total || ""} câu.`.replace("  ", " ");
-        else text = `${v} đang được nạp vào máy thử ở phòng ${trialRoom}.`;
+      case "judging": {
+        // the step and its seconds, ticking (a judge that takes a while reads as working, not as a stuck screen)
+        const ts = trialStep(f);
+        text = ts ? ts.banner : `${v} đang được nạp vào máy thử ở phòng ${trialRoom}.`;
         break;
+      }
       case "approved": text = fl.decided ? `${v} đạt ${fl.decided.passed}/${fl.decided.total}. Kho gốc sắp hỏi cả đội máy đã sẵn sàng chưa.` : `${v} đã được duyệt. Kho gốc sắp hỏi cả đội máy đã sẵn sàng chưa.`; break;
       case "barrier": text = `${v} đang chốt: ${fl.ready}/${(fl.tx && fl.tx.participants) || peers.length} máy đã đủ khối và sẵn sàng.`; break;
       default: text = `${v} đang được phát hành.`;
@@ -501,6 +734,7 @@ export function mount(container, ctx = {}) {
   let prev = null;             // what the last frame said (for diffs)
   let storyK = { id: null, k: 0 };
   let lastChat = 0;
+  let lastProbe = 0;           // when the last probe round was drawn
   let relayShown = false;
   const show = (node, on) => { if (node.hidden === on) node.hidden = !on; };
 
@@ -520,7 +754,12 @@ export function mount(container, ctx = {}) {
       try { await continueHeld(holdOf(live).waiting); } finally { goBusy = false; goBtn.disabled = false; }
     },
   }, icon("play", 16), "Tiếp");
-  banner.append(goBtn);
+  // a release just in (or just rolled back): its recorded run, step by step, in "Mô phỏng"
+  const replayBtn = el("button", {
+    class: "btn btn--sm sy-replay", type: "button", hidden: true,
+    onclick: () => { const v = Number(replayBtn._v) || 0; if (v) { memory.run = v; setMode("sim"); } },
+  }, icon("play", 14), "Xem lại từng bước");
+  banner.append(goBtn, replayBtn);
   container.append(el("header", { class: "sy-head" }, el("h1", ctx.title || "Hệ thống"), banner, mode, presBtn));
 
   /* ---- operator toolbar and the uploaded package */
@@ -571,26 +810,21 @@ export function mount(container, ctx = {}) {
     onPick: (ev) => selectChunk({ idx: ev.chunk, version: ev.version }),
     onNarrate: (n) => { if (memory.mode === "sim") paintNarration(n); },
     onRuns: (runs, v) => { memory.run = v; toolbar.setSim({ mode: memory.mode, runs, version: v }); },
-    onOpen: (on) => { show(evDrawer, on); if (on) openDrawer(""); },
   });
-  // the controls sit on the narration line (the diagram keeps the whole height); the event list opens on demand
-  // in a side panel over the diagram's right edge, like a node's details
+  // the controls sit on the narration line (the diagram keeps the whole height); the event list lives in the
+  // cards' column for as long as "Mô phỏng" is on: open, scrolling inside its card, beside the diagram it drives
   replay.slot(toolbar.runPicker);
   narr.append(replay.head);
-  const evDrawer = el("aside", { class: "sy-drawer sy-evdrawer", hidden: true, "aria-label": "Danh sách sự kiện" },
-    el("div", { class: "sy-dr-head" },
-      el("div", { style: "flex: 1 1 auto; min-width: 0" }, el("div", { class: "sy-dr-title" }, "Danh sách sự kiện"),
-        el("div", { class: "sy-dr-sub" }, "Bấm một dòng để xem hành trình của khối")),
-      el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng", onclick: () => replay.setOpen(false) }, icon("x", 14))),
+  const evCard = el("section", { class: "card sy-evcard", hidden: true, "aria-label": "Danh sách sự kiện" },
+    el("div", { class: "sy-ev-h" }, el("div", { class: "sy-ev-t" }, "Danh sách sự kiện"),
+      el("div", { class: "sy-ev-s" }, "Bấm một dòng để xem hành trình của khối")),
     replay.body);
-  main.append(evDrawer);
   function paintSimChrome() {
     const sim = memory.mode === "sim";
     replay.head.hidden = !sim;
     narr.classList.toggle("is-sim", sim);
-    if (!sim) replay.setOpen(false);
+    replay.setOpen(sim);
   }
-  paintSimChrome();
 
   /* ---- chunks: tiles on the diagram, the matrix in a small card */
   const chunkPanel = createChunkPanel({
@@ -609,20 +843,24 @@ export function mount(container, ctx = {}) {
       diagram.showJourney(journeyOf(d));
     },
   });
-  // "Hành trình khối N": details on demand, in a side panel over the right column (never inside the diagram)
+  // "Hành trình khối N": in the cards' column (wide), else a side panel over the diagram's edge (paintSide)
   const trDrawer = el("aside", { class: "sy-drawer sy-trdrawer", hidden: true, "aria-label": "Hành trình khối" }, traceCard.root);
   main.append(trDrawer);
-  /* ---- the judge: a compact card under "Kiểm định" (below the diagram where there is no room) */
+  /* ---- the judge: a compact card in the cards' column (below the diagram where there is no room) */
   let cardDocked = false;
   const verdictCard = createVerdictCard({
     onOpen: () => openDrawer("@validation"),
     onClose: () => { memory.valClosed = valVersion(); paint(); },
   });
-  // one small card at a time in the diagram's free slot (under "Kiểm định"): the package being uploaded, else
-  // the judge while it judges, else the chunks while they spread; where the layout has no slot, below the diagram
+  // the cards' column (wide: the diagram's fourth column, reserved; narrow: below the diagram) stacks what is
+  // wanted now: the package being uploaded, an alert waiting for a person, the judge for the whole trial, the
+  // chunks while they spread, the post-release watch, then "Hành trình khối"
   const watchCard = createWatchCard();
+  // "Hành trình khối": every chunk of the current (or last) release, one click from its journey
+  const chunkStrip = createChunkStrip({ onPick: (c) => selectChunk(c) });
   const dockStack = el("div", { class: "sy-dock", "aria-label": "Gói, kiểm định, khối và giám sát" },
-    split.root, watchCard.root, verdictCard.root, chunkPanel.root);
+    split.root, watchCard.root, verdictCard.root, chunkPanel.root, evCard, chunkStrip.root);
+  paintSimChrome();
   diagram.dock(dockStack, (docked) => {
     cardDocked = docked;
     if (!docked) {
@@ -727,7 +965,7 @@ export function mount(container, ctx = {}) {
       const at = now - Math.max(0, (Number(f.t) || 0) - (Number(e.t) || 0)) * 1000;
       // nodes the server's story covers get their lines from it (verbatim, once); the rest get a short word
       const w = memory.storyFed.has(e.node) ? "" : eventWord(e);
-      if (w) note(e.node, w, at);
+      if (w) note(lineNode(e), w, at);
     }
     return fresh;
   }
@@ -769,6 +1007,10 @@ export function mount(container, ctx = {}) {
       ready: new Set(),
       flowSeq: Math.max(0, ...(f.flows || []).map((x) => x.seq || 0)),
       leader, term: raft.term || 0,
+      // the post-release watch: graded probes so far, the open alert, the decisions listed
+      probes: Number((f.watch || {}).probes) || 0,
+      alert: ((f.watch || {}).pending || {}).alert_id || "",
+      acts: new Set(((f.watch || {}).actions || []).map(actKey)),
     };
     if (raft.open_tx) {
       const v = raft.open_tx.version;
@@ -869,9 +1111,17 @@ export function mount(container, ctx = {}) {
         }
       }
     }
+    const wm = watchMessages(f, fresh, prev, cur, topo, { gws, leader, sinceProbe: now - lastProbe });
+    if (wm.probed) lastProbe = now;
+    if (wm.flash.length) diagram.flash(wm.flash);
+    const watch = wm.msgs.map((m) => [msg(m.from, m.to, m.label, m.mk, 0, m.v)]).filter((g) => g[0].to.length);
+    for (const m of wm.msgs) touch([m.from, m.to]);
+    touch(wm.flash);
     prev = cur;
     if (groups.length && !storyActive()) enqueue(groups.filter((g) => g.length));
     if (chat) enqueue([chat]);
+    // no scene story tells the watch's messages, so they play during scenes 10 and 11 too
+    if (watch.length) enqueue(watch);
   }
 
   function touch(ids) {
@@ -1004,7 +1254,7 @@ export function mount(container, ctx = {}) {
       const kind = chunkKind(j.src, src, j.dst, f);
       if (kind === "cross") memory.relaySeen = true;
       // where each machine's chunks came from (the drawer shows it)
-      noteSource(j.dst, kind, src, groups[src]);
+      noteSource(j.dst, kind, src, groups[src], j.idx);
       out.push(Object.assign({}, j, { src, kind }));
     }
     if (out.length) diagram.sendChunks(out, { onLand: (job) => chunkPanel.landed(job) });
@@ -1018,9 +1268,36 @@ export function mount(container, ctx = {}) {
     return `${n(done)}/${n(total)} ${mb ? "MB" : "KB"}`;
   }
 
+  /** A release's first chunk hops: one sentence for a few seconds, what has to be sent and what every machine
+   *  already holds ("v43: 4 khối mới cần gửi, 8 khối giữ nguyên từ bản trước"), before the hops are named. */
+  let lastNarr = null;
+  let introTimer = 0;
+  function introOf(n, f) {
+    if (memory.mode === "sim" || !n.kind || n.kind === "upload") return "";
+    const rc = f.release_chunks;
+    const v = Number(n.version) || (rc ? Number(rc.version) : 0);
+    if (!v || !rc || Number(rc.version) !== v || !(rc.chunks || []).length) return "";
+    const now = Date.now();
+    if (memory.introduced !== v) {
+      memory.introduced = v;
+      memory.introUntil = now + 4500;
+      clearTimeout(introTimer);
+      introTimer = setTimeout(() => { introTimer = 0; if (alive && memory.mode !== "sim") paintNarration(lastNarr); }, 4600);
+    }
+    if (now >= (memory.introUntil || 0)) return "";
+    const kept = rc.chunks.filter((c) => c.reused).length;
+    const fresh = rc.chunks.length - kept;
+    return kept
+      ? `v${v}: ${fresh} khối mới cần gửi, ${kept} khối giữ nguyên từ bản trước (máy đã có, không gửi lại).`
+      : `v${v}: ${fresh} khối cần gửi tới từng máy.`;
+  }
+
   /** The narration line: the hop the diagram names (or the replay's current event), in plain words. */
   function paintNarration(n) {
     const f = live;
+    lastNarr = n;
+    const intro = n && f && !n.text ? introOf(n, f) : "";
+    if (intro) n = { text: intro, v: Number(n.version) || 0 };
     if (!n || !f) {
       narr.setAttribute("data-empty", "");
       narrChip.hidden = true;
@@ -1034,7 +1311,7 @@ export function mount(container, ctx = {}) {
       narr.removeAttribute("data-empty");
       narrChip.hidden = true;
       narrMark.hidden = false;
-      narrMark.style.setProperty("--c", "var(--text-2)");
+      narrMark.style.setProperty("--c", n.v ? versionColor(n.v) : "var(--text-2)");
       narr.setAttribute("title", n.text);
       narrText.replaceChildren(n.text);
       return;
@@ -1076,10 +1353,11 @@ export function mount(container, ctx = {}) {
   }
 
   /** Per machine: counts of chunks by where they came from, for the release shown (the drawer's summary). */
-  function noteSource(dst, kind, src, srcRoom) {
+  function noteSource(dst, kind, src, srcRoom, idx) {
     const v = chunkPanel.version;
     let rec = memory.sources.get(dst);
-    if (!rec || rec.v !== v) { rec = { v, origin: 0, peer: new Map(), cross: new Map(), upload: 0 }; memory.sources.set(dst, rec); }
+    if (!rec || rec.v !== v) { rec = { v, origin: 0, peer: new Map(), cross: new Map(), upload: 0, idx: new Set() }; memory.sources.set(dst, rec); }
+    if (idx !== null && idx !== undefined) rec.idx.add(Number(idx));
     if (kind === "origin") rec.origin += 1;
     else if (kind === "upload") rec.upload += 1;
     else if (kind === "cross") rec.cross.set(srcRoom || src, (rec.cross.get(srcRoom || src) || 0) + 1);
@@ -1109,36 +1387,42 @@ export function mount(container, ctx = {}) {
   }
   function paintSide(f) {
     chunkPanel.update(f);
+    const sim = memory.mode === "sim";
     let wantPkg = split.active && !split.collapsed;
     let wantVal = valWanted(f) && verdictCard.update(f);
     let wantChunks = chunksWanted(f);
     const watch = watchCard.update(f);
     let wantWatch = watch.show;
-    // a chunk's journey was asked for: its side panel covers the right column, so the slot's cards step aside. In
-    // "Mô phỏng" no live card shows: they describe now, not the run being replayed
+    // a chunk's journey: in the cards' column when there is one (beside the diagram it draws on, "Hành trình khối"
+    // still under it for the next chunk), the other cards stepping aside meanwhile; in "Mô phỏng" (the event list
+    // keeps the column) and where there is no column, a side panel over the diagram's edge. In "Mô phỏng" no live
+    // card shows (they describe now, not the run being replayed)
     const wantTrace = traceCard.active;
-    if (wantTrace || memory.mode === "sim") { wantPkg = false; wantVal = false; wantChunks = false; wantWatch = false; }
-    if (cardDocked) {
-      // the slot holds one card: the package, else an alert waiting for a person, else the chunks while they
-      // spread, the judge's once answers come in (or it holds), else the post-release watch
-      const val = f.validation || {};
-      const answered = !!val.verdict || (val.items || []).some((it) => it.state === "answered" || it.state === "judged");
-      const judging = !!wantVal && (!!holdOf(f).waiting || answered || !chunkPanel.moving);
-      if (wantPkg) { wantVal = false; wantChunks = false; wantWatch = false; }
-      else if (watch.urgent) { wantVal = false; wantChunks = false; }
-      else if (judging) { wantChunks = false; wantWatch = false; }
-      else if (wantChunks) { wantVal = false; wantWatch = false; }
-      else if (wantVal) wantWatch = false;
-    }
+    const traceDocked = cardDocked && !sim;
+    const traceHome = traceDocked ? dockStack : trDrawer;
+    if (traceCard.root.parentNode !== traceHome) traceHome.append(traceCard.root);
+    traceCard.root.style.order = "-3";
+    if (sim || (wantTrace && traceDocked)) { wantPkg = false; wantVal = false; wantChunks = false; wantWatch = false; }
+    // every wanted card, stacked in this order (the column is reserved for them, so none waits for another): the
+    // package, an urgent alert, the judge for the whole trial, the chunks, the watch, "Hành trình khối" last
+    watchCard.root.style.order = watch.urgent ? "-1" : "1";
     show(split.root, wantPkg);
     show(watchCard.root, wantWatch);
     show(verdictCard.root, !!wantVal);
     show(chunkPanel.root, wantChunks);
-    show(trDrawer, wantTrace);
+    show(evCard, sim);
+    if (!sim) chunkStrip.update(f, traceCard.active ? traceCard.sel : null);
+    else show(chunkStrip.root, false);
+    const wantStrip = !sim && !chunkStrip.root.hidden;
+    show(trDrawer, wantTrace && !traceDocked);
     if (drawerId === "@validation") valView.update(f);
-    show(dockStack, wantPkg || wantChunks || !!wantVal || wantWatch);
+    show(dockStack, wantPkg || wantChunks || !!wantVal || wantWatch || sim || wantStrip || (wantTrace && traceDocked));
     const held = !!holdOf(f).waiting;
     show(goBtn, held);
+    const rv = sim || held ? 0 : replayable(f);
+    replayBtn._v = rv;
+    show(replayBtn, !!rv);
+    if (rv && replayBtn._t !== rv) { replayBtn._t = rv; replayBtn.title = `Phát lại v${rv} từng bước trong "Mô phỏng"`; }
     // relay between rooms: from the frame when it says so, else once a chunk went from one room to another
     if (!((f.raft && f.raft.versions) || []).length) memory.relaySeen = false;  // a fresh cluster
     else if (!memory.relaySeen && (f.flows || []).length) {
@@ -1153,6 +1437,18 @@ export function mount(container, ctx = {}) {
     }
   }
 
+  /** The release worth replaying from the banner: the newest one, for ten minutes after it went in or was rolled
+   *  back (0: none, or one is still under way). */
+  function replayable(f) {
+    const list = releases(f);
+    if (inFlight(list)) return 0;
+    const r = list[0];
+    if (!r || (r.stage !== "current" && r.stage !== "revoked")) return 0;
+    const key = `replay:${r.v}:${r.stage}`;
+    if (!memory.firstSeen.has(key)) memory.firstSeen.set(key, Date.now());
+    return Date.now() - memory.firstSeen.get(key) < 10 * 60 * 1000 ? r.v : 0;
+  }
+
   /** The topology with each room's leader first (the app host last), so origin → leader is one short hop. */
   function orderedTopology(f) {
     const t = topologyFromFrame(f);
@@ -1162,6 +1458,8 @@ export function mount(container, ctx = {}) {
       const lead = leaders[r.id];
       r.machines.sort((a, b) => (a.id === lead ? -1 : b.id === lead ? 1 : a.app !== b.app ? (a.app ? 1 : -1) : a.id.localeCompare(b.id)));
     }
+    // "Quan sát" (Bộ giám sát, Telegram) and the person on duty when the server reports the post-release watch
+    if (f.watch) t.watch = { monitor: WATCH.monitor, bot: WATCH.bot, reviewer: WATCH.reviewer };
     return t;
   }
 
@@ -1180,14 +1478,19 @@ export function mount(container, ctx = {}) {
       if (until > now) hot.add(id);
       else touched.delete(id);
     }
-    const views = nodeViews(f, topo);
+    const views = viewsOf(f);
     diagram.paint(views, { touched: hot });
     const spot = memory.mode === "sim" || traceCard.active ? null : spotOf(f, topo);
-    diagram.spotlight(spot && spot.on, spot && spot.half);
+    diagram.spotlight(spot && spot.on, spot && spot.half, spot && spot.tags);
     paintHead(f);
     paintLegend(f);
     paintStrip(f);
     if (drawerId) paintDrawer(views);
+  }
+
+  /** The nodes' views, the rings following the chunk panel (what landed on the diagram, what was kept). */
+  function viewsOf(f) {
+    return nodeViews(f, topo, { held: (id) => chunkPanel.heldOf(id) });
   }
 
   function paintHead(f) {
@@ -1203,10 +1506,11 @@ export function mount(container, ctx = {}) {
   function paintLegend(f) {
     const cur = Number((f.raft || {}).current) || 0;
     const apps = appsLine(f);
-    const k = `${cur}|${relayShown}|${apps}`;
+    const watch = !!(topo && topo.watch);
+    const k = `${cur}|${relayShown}|${apps}|${watch}`;
     if (legendRow._k === k) return;
     legendRow._k = k;
-    legendRow.replaceChildren(...legend(cur, versionColor, { relay: relayShown, apps }));
+    legendRow.replaceChildren(...legend(cur, versionColor, { relay: relayShown, apps, watch }));
   }
 
   function paintStrip(f) {
@@ -1246,8 +1550,7 @@ export function mount(container, ctx = {}) {
   let drawerTimer = 0;
   function openDrawer(id) {
     drawerId = id || "";
-    if (drawerId && replay) replay.setOpen(false);  // one side panel at a time
-    if (drawerId && traceCard.active) selectChunk(null);
+    if (drawerId && traceCard.active) selectChunk(null);  // one side panel at a time
     const isVal = drawerId === "@validation";
     diagram.setSelected(isVal ? "" : drawerId);
     show(drawer, !!drawerId);
@@ -1268,7 +1571,7 @@ export function mount(container, ctx = {}) {
       if (live) valView.update(live);
       return;
     }
-    if (drawerId && live && topo) paintDrawer(nodeViews(live, topo));
+    if (drawerId && live && topo) paintDrawer(viewsOf(live));
     if (drawerId) {
       backfill(true);
       drawerTimer = setInterval(() => backfill(false), 6000);  // the server's wording, kept fresh while open
@@ -1339,6 +1642,9 @@ export function mount(container, ctx = {}) {
     if (id === "judge" || id === topo.judge) return "judge";
     if (id === "publisher" || id === topo.publisher) return "publisher";
     if (id === "customer") return "customer";
+    if (topo.watch && id === topo.watch.monitor) return "monitor";
+    if (topo.watch && id === topo.watch.bot) return "telegram";
+    if (topo.watch && id === topo.watch.reviewer) return "reviewer";
     return "peer";
   }
 
@@ -1365,7 +1671,7 @@ export function mount(container, ctx = {}) {
   function sourcesOf(id, v) {
     const seen = memory.sources.get(id);
     if (seen && (!v || seen.v === v) && (seen.origin || seen.peer.size || seen.cross.size)) return seen;
-    const rec = { v, origin: 0, peer: new Map(), cross: new Map(), upload: 0 };
+    const rec = { v, origin: 0, peer: new Map(), cross: new Map(), upload: 0, idx: new Set() };
     for (const x of memory.timelines.get(id) || []) {
       if (!x.sg || (v && x.v && x.v !== v)) continue;
       let m;
@@ -1397,19 +1703,35 @@ export function mount(container, ctx = {}) {
       const rc = f.release_chunks;
       const fl = inFlight(releases(f));
       const rv = Number(rc && rc.version) || (fl ? fl.v : 0);
+      // the count follows the blocks as they land on the diagram (never 12/12 while one is still on its way)
+      const sameRc = !!rc && Number(rc.version) === rv;
+      const hv = sameRc ? chunkPanel.heldOf(peer.id) : null;
+      let k = 0, n = 0;
       if (rv) {
         const pr = (peer.progress || {})[rv];
-        const n = rc && Number(rc.version) === rv ? (rc.chunks || []).length : pr ? pr[1] : 0;
-        const k = rc && Number(rc.version) === rv ? ((rc.have || {})[peer.id] || []).length : pr ? pr[0] : 0;
+        n = hv ? hv.n : sameRc ? (rc.chunks || []).length : pr ? pr[1] : 0;
+        k = hv ? hv.got : sameRc ? ((rc.have || {})[peer.id] || []).length : pr ? pr[0] : 0;
         if (n) rows.push([`Khối của v${rv}`, [ring(k, n, versionColor(rv)), `${k}/${n}`, k >= n ? el("span", { class: "faint" }, "đủ, sẵn sàng") : null]]);
       }
+      // every chunk it holds, accounted for: the hops this screen saw (or the story told), the chunks kept from
+      // the previous version (identical, never sent again), and what arrived before the page was open
       const src = sourcesOf(peer.id, rv);
-      if (src && (src.origin || src.peer.size || src.cross.size)) {
+      const hops = src ? src.origin + [...src.peer.values(), ...src.cross.values()].reduce((a, c) => a + c, 0) : 0;
+      let kept = 0;
+      if (sameRc) {
+        const own = new Set((rc.have || {})[peer.id] || []);
+        kept = (rc.chunks || []).filter((c) => c.reused && own.has(c.index) && !(src && src.idx && src.idx.has(c.index))).length;
+      }
+      kept = Math.max(0, Math.min(kept, k - hops));
+      const before = Math.max(0, k - hops - kept);
+      if (hops || kept || before) {
         const lines = [];
-        const line = (kindKey, text) => lines.push(el("span", null, el("b", { style: { "--k": CHUNK_KIND[kindKey] } }), text));
-        if (src.origin) line("origin", `${src.origin} khối từ kho gốc`);
-        for (const [id, c] of src.peer) line("peer", `${c} khối từ ${id} trong phòng`);
-        for (const [room, c] of src.cross) line("cross", `${c} khối từ phòng ${room} qua relay`);
+        const line = (kindKey, text) => lines.push(el("span", null, el("b", { class: kindKey === "kept" ? "is-kept" : "", style: { "--k": CHUNK_KIND[kindKey] || "" } }), text));
+        if (kept) line("kept", `${kept} khối có sẵn từ bản trước (giống hệt, không tải lại)`);
+        if (src && src.origin) line("origin", `${src.origin} khối từ kho gốc`);
+        if (src) for (const [id, c] of src.peer) line("peer", `${c} khối từ ${id} trong phòng`);
+        if (src) for (const [room, c] of src.cross) line("cross", `${c} khối từ phòng ${room} qua relay`);
+        if (before) line("before", `${before} khối nhận trước khi mở trang`);
         rows.push([rv ? `Khối v${rv} đến từ` : "Khối đến từ", [el("span", { class: "sy-dr-src" }, lines)]]);
       }
     } else if (kind === "origin") {
@@ -1425,10 +1747,37 @@ export function mount(container, ctx = {}) {
       if (state) rows.push(["Trạng thái", state]);
       rows.push(["Trả lời bằng", g.current ? [verDot(g.current), `v${g.current}`] : [el("span", { class: "faint" }, "Chưa có bản hiện hành")]]);
       rows.push(["Đã trả lời", `${g.delivered || 0} câu`]);
+    } else if (kind === "monitor" || kind === "telegram" || kind === "reviewer") {
+      rows.push(...watchRows(kind, f.watch || {}));
     } else {
       const parts = (v.parts || []).map((p) => p.t).filter(Boolean);
       if (state) rows.push(["Trạng thái", state]);
       if (parts.length) rows.push(["Bây giờ", parts.join(", ")]);
+    }
+    return rows;
+  }
+
+  /** The drawer's rows for Bộ giám sát and Telegram, from frame.watch. */
+  function watchRows(kind, w) {
+    const rows = [];
+    const al = w.pending || null;
+    const faint = (t) => [el("span", { class: "faint" }, t)];
+    if (kind === "monitor") {
+      const { on, every } = probingOf(w);
+      rows.push(["Thăm dò", on ? `${every ? `Mỗi ${String(every).replace(".", ",")} s` : "Đều đặn"}, một câu tới từng máy chạy trợ lý` : faint("Đang tắt")]);
+      rows.push(["Đã chấm", `${Number(w.probes) || 0} câu (không tính là khách)`]);
+      for (const x of (w.versions || []).slice(-2)) rows.push([`Sai ở v${x.version}`, `${x.wrong}/${x.ok + x.wrong} câu`]);
+      const mine = al && al.source === "monitor" ? al : null;
+      rows.push(["Cảnh báo", mine ? `v${mine.version} sai ${mine.wrong}/${mine.total}: gợi ý ${mine.suggest === "quarantine" ? `cách ly ${mine.machine}` : mine.target ? `quay lui về v${mine.target}` : "người trực xem"}` : faint("Không có")]);
+      return rows;
+    }
+    rows.push(["Cảnh báo", al ? `v${al.version}, chờ người bấm` : faint("Không có cảnh báo đang chờ")]);
+    if (kind === "reviewer") rows.push(["Cách bấm", "Quay lui, Cách ly hoặc Bỏ qua ngay trong tin nhắn Telegram"]);
+    const act = (w.actions || [])[0];
+    if (act) {
+      const what = `${ACT_WORD[act.action] || "xử lý"}${act.action === "rollback" && act.to ? ` về v${act.to}` : act.action === "quarantine" && act.machine ? ` ${act.machine}` : ""}`;
+      const where = act.via === "telegram" ? "qua Telegram" : "trên màn hình";
+      rows.push(["Quyết định gần nhất", `${what.charAt(0).toUpperCase()}${what.slice(1)}${act.ok === false ? " (không được)" : ""}, bởi ${act.name || act.by || "người trực"} ${where}`]);
     }
     return rows;
   }
@@ -1438,10 +1787,16 @@ export function mount(container, ctx = {}) {
     const kind = kindOf(drawerId);
     const v = views[drawerId] || {};
     const peer = (live.peers || []).find((p) => p.id === drawerId);
-    const names = { publisher: "Người phát hành", judge: "Giám khảo", customer: "Khách hàng", validator: "Validator" };
+    const names = { publisher: "Người phát hành", judge: "Giám khảo", customer: "Khách hàng", validator: "Validator", monitor: "Bộ giám sát", telegram: "Telegram", reviewer: "Người duyệt" };
     setText(drTitle, names[kind] || drawerId);
     const room = peer ? { room: peer.group, app: !!peer.app } : null;
-    setText(drSub, kind === "customer" ? "Khách hàng hỏi trợ lý qua cổng" : kind === "peer" ? `Máy trong phòng ${room.room}` : kindWord(kind, room, topo));
+    const subs = {
+      customer: "Khách hàng hỏi trợ lý qua cổng",
+      monitor: "Hỏi thử các máy chạy trợ lý qua cổng sau mỗi bản, chấm câu trả lời, báo khi sai",
+      telegram: "Gửi cảnh báo cho người trực; người bấm Quay lui hoặc Cách ly",
+      reviewer: "Người trực nhận cảnh báo qua Telegram và quyết định: quay lui, cách ly hay bỏ qua",
+    };
+    setText(drSub, subs[kind] || (kind === "peer" ? `Máy trong phòng ${room.room}` : kindWord(kind, room, topo)));
     const rows = summaryOf(kind, v, live);
     const holder = el("dl", null, ...rows.flatMap(([k, c]) => [el("dt", null, k), el("dd", null, ...(Array.isArray(c) ? c : [c]))]));
     if (drNow._k !== holder.innerHTML) {
@@ -1483,6 +1838,8 @@ export function mount(container, ctx = {}) {
   const onStory = () => { fromStory(); };
   STORY.onChange = onStory;
   let tick = setInterval(paint, 500);  // touched highlights fade even without new frames
+  // the trial's step counts its seconds: repaint each second while one runs, frames or not
+  let clock = setInterval(() => { if (alive && live && trialStep(live)) paint(); }, 1000);
 
   return {
     update(frame) {
@@ -1501,6 +1858,9 @@ export function mount(container, ctx = {}) {
       alive = false;
       clearInterval(tick);
       tick = 0;
+      clearInterval(clock);
+      clock = 0;
+      clearTimeout(introTimer);
       clearTimeout(resizeTimer);
       clearInterval(drawerTimer);
       if (raf) cancelAnimationFrame(raf);
@@ -1512,6 +1872,7 @@ export function mount(container, ctx = {}) {
       replay.destroy();
       diagram.destroy();
       chunkPanel.destroy();
+      chunkStrip.destroy();
       watchCard.destroy();
       toolbar.destroy();
     },
