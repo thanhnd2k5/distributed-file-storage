@@ -1,6 +1,6 @@
 /**
- * The judge's questions as a conversation, and the "Tiếp" bar for a held verdict. Shared by
- * "Quản trị phát hành" (admin.js) and "Hệ thống" (system.js).
+ * The judge's questions as a conversation, and the "Tiếp" bar for a held verdict. Used by
+ * "Hệ thống" (system.js).
  *
  *   createValidation({ compact }) → { root, update(frame), has: bool }
  *       frame.validation = { version, judge, total, items: [{ n, question, answer, expected, host?,
@@ -10,6 +10,12 @@
  *       expected value, the hard check and the judge's mark with its reason. The judge marks every
  *       answer in one request, so marks that arrive together are revealed one by one (REVEAL_MS apart);
  *       the final verdict line comes after the last mark.
+ *
+ *   createVerdictCard({ onOpen, onClose }) → { root, update(frame) → bool (something to show) }
+ *       The compact form for "Hệ thống": one dot per question (hollow: not asked yet, pulsing: being asked,
+ *       grey: answered, green / red: judged, revealed one by one), the current question and the trial
+ *       machine's answer in two short lines, then "Đạt 6/6" / "Trượt 2/6" with the judge's one-line reason.
+ *       onOpen() asks for the full exchange (the page shows createValidation in its drawer).
  *
  *   createHoldBar({ onContinue }) → { root, update(frame) }
  *       frame.hold.waiting = { version, verdict, passed, total }: a large "Tiếp" button with the verdict.
@@ -91,6 +97,38 @@ injectCSS("live-validation", `
 .hb-go svg { width: 20px; height: 20px; }
 .hb.is-in { animation: vd-in 420ms var(--ease) both; }
 [data-motion="reduced"] .hb.is-in { animation: none; }
+/* compact card */
+.vc { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: hidden; padding: 10px 10px 10px 12px;
+  background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--r-card); box-shadow: inset 3px 0 0 var(--vc-tone, var(--cat-gate)); }
+.vc.is-good { --vc-tone: var(--good); }
+.vc.is-bad { --vc-tone: var(--critical); }
+.vc-h { display: flex; align-items: center; gap: 6px; min-height: 24px; }
+.vc-t { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-md); line-height: var(--lh-md); font-weight: 600; color: var(--text); white-space: nowrap; }
+.vc-t i { width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--v-none)); }
+.vc-n { font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.vc-h .btn { margin-left: auto; }
+.vc-h .btn + .btn { margin-left: 0; }
+.vc-dots { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.vc-dot { width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--border-strong); }
+/* docked in the diagram's slot: one line each */
+.dg-dock .vc { gap: 5px; padding: 6px 8px 8px 12px; }
+.dg-dock .vc-dots { gap: 4px; }
+.dg-dock .vc-dot { width: 11px; height: 11px; }
+.dg-dock .vc-line { -webkit-line-clamp: 1; }
+.dg-dock .vc-v { font-size: var(--fs-lg, 18px); line-height: 24px; }
+.vc-dot.is-asking { box-shadow: inset 0 0 0 2px var(--text); animation: vd-dot 1.1s infinite ease-in-out; }
+.vc-dot.is-answered { background: var(--text-3); box-shadow: none; }
+.vc-dot.is-good { background: var(--good); box-shadow: none; }
+.vc-dot.is-bad { background: var(--critical); box-shadow: none; }
+.vc-dot.is-in { animation: vc-pop 360ms var(--ease) both; }
+@keyframes vc-pop { 0% { transform: scale(0.4); } 60% { transform: scale(1.3); } 100% { transform: none; } }
+.vc-line { font-size: var(--fs-sm); line-height: var(--lh-sm); color: var(--text-2); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.vc-line b { color: var(--text); font-weight: 600; }
+.vc-v { font-size: var(--fs-xl); line-height: var(--lh-xl); font-weight: 600; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+.vc-v svg { width: 20px; height: 20px; }
+.vc.is-good .vc-v { color: var(--good); }
+.vc.is-bad .vc-v { color: var(--critical-ink); }
+[data-motion="reduced"] .vc-dot.is-asking, [data-motion="reduced"] .vc-dot.is-in { animation: none; }
 @media (max-width: 640px) {
   .hb { grid-template-columns: 40px minmax(0, 1fr); }
   .hb-go { grid-column: 1 / -1; grid-row: auto; width: 100%; }
@@ -304,6 +342,119 @@ export function createHoldBar(opts = {}) {
     setText(t, words.title);
     setText(s, words.sub);
     go.setAttribute("aria-label", `Tiếp: ${words.pass ? "chia khối" : "thu hồi"} v${w.version}`);
+  }
+
+  return { root, update };
+}
+
+/* ------------------------------------------------------------ compact card */
+
+const VC_REVEAL_MS = 500;
+
+export function createVerdictCard(opts = {}) {
+  const dotV = el("i");
+  const titleT = el("span");
+  const count = el("span", { class: "vc-n" });
+  const more = el("button", { class: "btn btn--ghost btn--sm", type: "button", onclick: () => opts.onOpen && opts.onOpen() }, "Xem từng câu");
+  const close = el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Ẩn khung kiểm định", onclick: () => opts.onClose && opts.onClose() }, icon("x", 14));
+  const dots = el("ol", { class: "vc-dots", "aria-hidden": "true" });
+  const line1 = el("div", { class: "vc-line" });
+  const line2 = el("div", { class: "vc-line" });
+  const verdict = el("div", { class: "vc-v", hidden: true });
+  const root = el("section", { class: "vc", role: "status", "aria-live": "polite", "aria-label": "Kiểm định" },
+    el("div", { class: "vc-h" }, el("span", { class: "vc-t" }, dotV, titleT), count, more, close),
+    dots, verdict, line1, line2);
+
+  let version = 0;
+  const revealAt = new Map();  // "<v>:<n>" → when its mark may show
+  let lastReveal = 0;
+  let timer = 0;
+  let last = null;
+  let firstSeen = true;
+
+  function shownMark(v, it) {
+    if (it.state !== "judged") return false;
+    const k = `${v}:${it.n}`;
+    if (!revealAt.has(k)) {
+      const now = performance.now();
+      const at = firstSeen || prefersReducedMotion() ? now : Math.max(now, lastReveal + VC_REVEAL_MS);
+      lastReveal = at;
+      revealAt.set(k, at);
+    }
+    return performance.now() >= revealAt.get(k);
+  }
+
+  const okOf = (it) => (it.hard && it.hard.ok === false ? false : it.judge ? !!it.judge.ok : it.hard ? !!it.hard.ok : true);
+
+  function update(f) {
+    last = f;
+    const val = f && f.validation;
+    if (!val || !(val.items || []).length) return false;
+    const v = Number(val.version) || 0;
+    if (v !== version) { version = v; dots._k = ""; }
+    const items = val.items || [];
+    const total = Number(val.total) || items.length;
+    const byN = new Map(items.map((it) => [Number(it.n), it]));
+    let pendingReveal = false;
+    let shownAll = true;
+    const states = [];
+    for (let n = 1; n <= total; n++) {
+      const it = byN.get(n);
+      let st = "";
+      if (it) {
+        if (it.state === "asking") st = "asking";
+        else if (it.state === "judged" && shownMark(v, it)) st = okOf(it) ? "good" : "bad";
+        else { st = "answered"; if (it.state === "judged") pendingReveal = true; }
+      }
+      if (st !== "good" && st !== "bad") shownAll = false;
+      states.push(st);
+    }
+    firstSeen = false;
+    const dk = states.join(",");
+    if (dots._k !== dk) {
+      const was = (dots._k || "").split(",");
+      dots._k = dk;
+      dots.replaceChildren(...states.map((st, i) => el("li", { class: ["vc-dot", st && `is-${st}`, (st === "good" || st === "bad") && was[i] !== st && "is-in"] })));
+    }
+    const answered = items.filter((it) => it.state !== "asking").length;
+    dotV.style.setProperty("--c", versionColor(v));
+    setText(titleT, `Kiểm định v${v}`);
+    const judgeName = JUDGE_NAME[val.judge] || val.judge || "Giám khảo";
+    const vd = val.verdict && shownAll && !pendingReveal ? val.verdict : null;
+    root.classList.toggle("is-good", !!vd && vd.verdict === "pass");
+    root.classList.toggle("is-bad", !!vd && vd.verdict !== "pass");
+    if (vd) {
+      const pass = vd.verdict === "pass";
+      setText(count, judgeName);
+      verdict.hidden = false;
+      const vk = `${pass}|${vd.passed}|${vd.total}`;
+      if (verdict._k !== vk) { verdict._k = vk; verdict.replaceChildren(icon(pass ? "circleCheck" : "circleX", 20), `${pass ? "Đạt" : "Trượt"} ${vd.passed}/${vd.total}`); }
+      setText(line1, vd.reason || "");
+      line1.hidden = !vd.reason;
+      line2.hidden = true;
+    } else {
+      verdict.hidden = true;
+      setText(count, `${answered}/${total} câu`);
+      const now = [...items].reverse().find((it) => it.state === "asking" || it.state === "answered") || null;
+      const host = answererOf(f);
+      if (answered >= total && total) {
+        line1.replaceChildren(el("b", null, judgeName), ` đang chấm ${total} câu trả lời`);
+        line1.hidden = false;
+        line2.hidden = true;
+      } else if (now) {
+        line1.replaceChildren(el("b", null, `Câu ${now.n}: `), now.question || "");
+        line2.replaceChildren(el("b", null, `${now.host || host}: `), now.state === "asking" ? "đang trả lời…" : now.answer || "");
+        line1.hidden = false;
+        line2.hidden = false;
+      } else {
+        line1.replaceChildren(`Validator chuẩn bị hỏi ${host}`);
+        line1.hidden = false;
+        line2.hidden = true;
+      }
+    }
+    clearTimeout(timer);
+    if (pendingReveal) timer = setTimeout(() => { if (last) update(last); }, VC_REVEAL_MS);
+    return true;
   }
 
   return { root, update };

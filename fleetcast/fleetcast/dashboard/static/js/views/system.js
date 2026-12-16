@@ -11,18 +11,27 @@
  *   legend    version dots, tile categories, flow colours
  *   strip     the current release in one line and the invariant lights I1–I8
  *   drawer    click a node: that node's own timeline (from the frame's event strip, kept while on screen)
- *   views     "Kiến trúc" (the diagram) or "Chia khối" (js/views/live/chunks.js: rooms as rings, numbered chunk
- *             tiles travelling, machine × chunk matrix); while chunks of the release in flight are moving the
- *             screen follows them automatically unless the presenter picked a view
- *   judge     the validator's questions, A4's answers and the judge's marks (js/views/live/validation.js) in a
- *             side panel while a release is being judged; a held verdict puts a "Tiếp" button in the banner
+ *   chunks    one view: numbered chunk tiles travel on the diagram's own connectors (kho gốc → room leader in
+ *             blue, inside a room in orange, room leader → room leader on the relay lane in purple), every
+ *             machine shows a ring of the chunks it holds; the machine × chunk matrix is a collapsible card in
+ *             card (js/views/live/chunks.js) in the diagram's free slot while chunks move
+ *   relay     "Relay liên phòng: bật" in the legend once a chunk goes from one room to another
+ *   judge     a compact card in the free slot under "Kiểm định" (validation.js createVerdictCard): one dot per
+ *             question, the current question and answer, the verdict; "Xem từng câu" opens the full exchange
+ *             in the drawer; a held verdict puts a "Tiếp" button in the banner
+ *   toolbar   the operator's controls (js/views/live/toolbar.js): "Phát hành bản mới", the presenting switches,
+ *             the judge, "Sự cố", and "Duyệt tay" / "Thu hồi" for the release in flight
+ *   package   after an upload a small card shows the package being cut and sent to the origins (split.js, mini)
+ *             that hides once written to Raft
  */
 import { el, icon, setText, injectCSS, versionColor, VERSION_OTHER, prefersReducedMotion } from "../core.js";
 import { STORY, pullStory, topologyFromFrame, kindWord } from "./demo/model.js";
 import { createDiagram, legend } from "./live/diagram.js";
 import { releases, inFlight, storyLine, holdOf, heldWords, continueHeld, uploadProgress } from "./live/release.js";
-import { createChunkView } from "./live/chunks.js";
-import { createValidation } from "./live/validation.js";
+import { createChunkPanel } from "./live/chunks.js";
+import { createValidation, createVerdictCard } from "./live/validation.js";
+import { createToolbar } from "./live/toolbar.js";
+import { createSplit } from "./live/split.js";
 
 injectCSS("system", `
 .v-system { max-width: none; height: 100%; min-height: 0; gap: 10px; padding: 12px 16px 12px; }
@@ -36,19 +45,23 @@ injectCSS("system", `
 .v-system .sy-mode { font-size: var(--fs-sm); color: var(--text-3); white-space: nowrap; }
 .v-system .sy-body { flex: 1 1 0; min-height: 0; display: flex; gap: 12px; }
 .v-system .sy-main { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.v-system .sy-seg > button { height: 30px; padding: 0 12px; font-size: var(--fs-md); }
 .v-system .sy-go { height: 34px; padding: 0 16px; font-size: var(--fs-base); font-weight: 600; gap: 8px; flex: none; }
 .v-system .sy-go svg { width: 16px; height: 16px; }
-.v-system .sy-val {
-  flex: 0 0 min(400px, 38%); min-height: 0; display: flex; flex-direction: column;
-  background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-card);
-}
-.v-system .sy-val .vd { flex: 1 1 0; }
-.v-system .sy-val-head { flex: none; display: flex; justify-content: flex-end; padding: 6px 6px 0; margin-bottom: -38px; position: relative; z-index: 1; }
+.v-system .sy-dock { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.v-system .sy-dock[hidden] { display: none; }
+.v-system .sy-dock > * { flex: none; }
+.v-system .sy-dock.dg-dock .card { box-shadow: var(--shadow-overlay); }
+.v-system .sy-dock.dg-dock .vc { box-shadow: inset 3px 0 0 var(--vc-tone, var(--cat-gate)), var(--shadow-overlay); }
+/* no slot in the diagram (narrow): below it, in the flow */
+.v-system .sy-main > .sy-dock { flex: none; max-height: 45%; overflow-y: auto; margin-top: 8px; }
+.v-system .sy-dr-val { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.v-system .sy-dr-val .vd { flex: 1 1 0; }
 @media (max-width: 900px) {
   .v-system .sy-body { flex-direction: column; overflow-y: auto; }
   .v-system .sy-main { flex: none; min-height: 420px; }
-  .v-system .sy-val { flex: none; max-height: 70vh; }
+  /* the diagram keeps its height; the cards follow it and the page scrolls */
+  .v-system .sy-main > .dg { flex: none; height: min(72vh, 520px); }
+  .v-system .sy-main > .sy-dock { max-height: none; overflow: visible; }
 }
 .v-system .sy-legend { padding: 0 2px; }
 
@@ -78,16 +91,24 @@ injectCSS("system", `
   display: flex; flex-direction: column; background: var(--raised-2); border: 1px solid var(--border-strong);
   border-radius: var(--r-card); box-shadow: var(--shadow-overlay);
 }
+.v-system .sy-dr-head a.btn { text-decoration: none; flex: none; }
 .v-system .sy-dr-head { flex: none; display: flex; align-items: flex-start; gap: 8px; padding: 12px 8px 10px 14px; border-bottom: 1px solid var(--border); }
 .v-system .sy-dr-title { font-size: var(--fs-lg); line-height: 24px; font-weight: 600; }
 .v-system .sy-dr-sub { font-size: var(--fs-sm); color: var(--text-3); }
-.v-system .sy-dr-now { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
-.v-system .sy-dr-now span {
-  display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: var(--r-sm);
-  border: 1px solid var(--border-strong); font-size: var(--fs-sm); color: var(--text);
-}
+.v-system .sy-dr-now { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; margin: 0; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.v-system .sy-dr-now dt { font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-2); white-space: nowrap; }
+.v-system .sy-dr-now dd { margin: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; font-size: var(--fs-base); line-height: var(--lh-md); color: var(--text); font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+.v-system .sy-dr-now dd i { width: 9px; height: 9px; border-radius: 50%; background: var(--c); flex: none; }
+.v-system .sy-dr-now dd .faint { font-weight: 400; color: var(--text-2); }
+.v-system .sy-dr-ring { flex: none; width: 22px; height: 22px; }
+.v-system .sy-dr-ring circle { fill: none; stroke-width: 3.5; }
+.v-system .sy-dr-ring .bg { stroke: var(--grid); }
+.v-system .sy-dr-src { display: flex; flex-direction: column; gap: 2px; font-weight: 400; }
+.v-system .sy-dr-src span { display: inline-flex; align-items: center; gap: 6px; }
+.v-system .sy-dr-src b { width: 14px; height: 10px; border-radius: 2px; background: var(--k); flex: none; }
 .v-system .sy-dr-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 6px 0 10px; }
-.v-system .sy-dr-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; padding: 5px 14px; font-size: var(--fs-md); line-height: 20px; color: var(--text); }
+.v-system .sy-dr-h2 { flex: none; padding: 10px 14px 2px; font-size: var(--fs-sm); line-height: var(--lh-sm); font-weight: 600; color: var(--text-2); }
+.v-system .sy-dr-row { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 10px; padding: 5px 14px; font-size: var(--fs-base); line-height: 22px; color: var(--text); }
 .v-system .sy-dr-row time { font-size: var(--fs-sm); color: var(--text-3); font-variant-numeric: tabular-nums; }
 .v-system .sy-dr-empty { padding: 12px 14px; font-size: var(--fs-md); color: var(--text-3); }
 @media (max-width: 760px) {
@@ -110,13 +131,14 @@ const TOUCH_MS = 2500;
 const PLAY_GAP_MS = 500;
 const TL_MAX = 80;
 const CHAT_GAP_MS = 4000;
-/** Story messages too small to draw (Raft acknowledgements and commit notices, room heartbeats). */
-const STORY_NOISE = new Set(["ack", "commit", "room"]);
+/** Story messages too small to draw (Raft acknowledgements and commit notices, room heartbeats), and chunk
+ *  transfers, which travel as numbered tiles of their own (from frame.flows). */
+const STORY_NOISE = new Set(["ack", "commit", "room", "chunk", "push", "repair"]);
 
 /* Per-node timelines survive tab switches (until the page reloads). */
 const memory = {
   timelines: new Map(), seen: new Set(), seenOrder: [], presenter: false, firstSeen: new Map(),
-  view: "auto", pickedFor: "", movingUntil: 0, valClosed: 0, heldSeen: 0,
+  valClosed: 0, pkg: null, relaySeen: false, sources: new Map(), storyFed: new Set(),
 };
 
 const LOADED_AT = Date.now();
@@ -352,7 +374,7 @@ function bannerOf(f) {
   const pre = iso.length ? `${iso.join(", ")} đang bị cô lập. ` : "";
   const leaderNew = !!leader && fresh(`leader:${leader}:${raft.term}`, 45000);
 
-  if (!list.length && !cur) return { tone: "", text: `${pre}Chưa có phiên bản nào. Phát hành bản đầu tiên ở màn hình Quản trị phát hành.` };
+  if (!list.length && !cur) return { tone: "", text: `${pre}Chưa có phiên bản nào. Bấm Phát hành bản mới để phát hành bản đầu tiên.` };
   if (!leader) return { tone: "warning", text: `${pre}Kho gốc đang bầu leader mới. Cổng vẫn trả lời bằng ${cur ? `v${cur}` : "bản cũ"}.` };
   const hold = holdOf(f);
   if (hold.waiting) {
@@ -412,6 +434,7 @@ export function mount(container, ctx = {}) {
   let prev = null;             // what the last frame said (for diffs)
   let storyK = { id: null, k: 0 };
   let lastChat = 0;
+  let relayShown = false;
   const show = (node, on) => { if (node.hidden === on) node.hidden = !on; };
 
   /* ---- header */
@@ -431,34 +454,60 @@ export function mount(container, ctx = {}) {
     },
   }, icon("play", 16), "Tiếp");
   banner.append(goBtn);
-  const segBtns = [["arch", "Kiến trúc"], ["chunks", "Chia khối"]].map(([id, word]) => el("button", {
-    type: "button", "aria-pressed": "false", "data-view": id,
-    onclick: () => { memory.view = id; memory.pickedFor = currentRelease(); paint(); },
-  }, word));
-  const seg = el("div", { class: "seg sy-seg", role: "group", "aria-label": "Cách xem" }, segBtns);
-  container.append(el("header", { class: "sy-head" }, el("h1", ctx.title || "Hệ thống"), banner, seg, mode, presBtn));
+  container.append(el("header", { class: "sy-head" }, el("h1", ctx.title || "Hệ thống"), banner, mode, presBtn));
+
+  /* ---- operator toolbar and the uploaded package */
+  const split = createSplit({ mini: true, onClose: () => { memory.pkg = null; }, onChange: () => paint() });
+  if (memory.pkg) split.restore(memory.pkg.name, memory.pkg.reply);
+  const toolbar = createToolbar({ split, onPackage: (pkg) => { memory.pkg = pkg; } });
+  container.append(toolbar.root);
 
   /* ---- diagram + drawer */
   const drTitle = el("div", { class: "sy-dr-title" });
   const drSub = el("div", { class: "sy-dr-sub" });
-  const drNow = el("div", { class: "sy-dr-now" });
+  const drNow = el("dl", { class: "sy-dr-now" });
+  const drH2 = el("div", { class: "sy-dr-h2" }, "Diễn biến");
+  // the full record of one component (its chunks, version, health) on "Thành phần"
+  const drLink = el("a", { class: "btn btn--ghost btn--sm", href: "#/components", hidden: true }, "Xem chi tiết");
   const drList = el("ol", { class: "sy-dr-list" });
   const drEmpty = el("div", { class: "sy-dr-empty" }, "Chưa có sự kiện nào từ lúc mở màn hình này.");
-  const drawer = el("aside", { class: "sy-drawer", hidden: true, "aria-label": "Diễn biến của một nút" },
-    el("div", { class: "sy-dr-head" }, el("div", { style: "flex: 1 1 auto; min-width: 0" }, drTitle, drSub),
+  const valView = createValidation({ compact: true });
+  const drVal = el("div", { class: "sy-dr-val", hidden: true }, valView.root);
+  const drawer = el("aside", { class: "sy-drawer", hidden: true, "aria-label": "Chi tiết" },
+    el("div", { class: "sy-dr-head" }, el("div", { style: "flex: 1 1 auto; min-width: 0" }, drTitle, drSub), drLink,
       el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng", onclick: () => openDrawer("") }, icon("x", 14))),
-    drNow, drEmpty, drList);
+    drNow, drH2, drEmpty, drList, drVal);
   const main = el("div", { class: "sy-main" });
   const diagram = createDiagram(main, { onNode: (id) => openDrawer(drawerId === id ? "" : id) });
-  const chunkView = createChunkView(main);
   main.append(drawer);
-  const valView = createValidation({ compact: true });
-  const valClose = el("button", {
-    class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Ẩn khung kiểm định",
-    onclick: () => { memory.valClosed = valVersion(); paint(); },
-  }, icon("x", 14));
-  const valPanel = el("aside", { class: "sy-val", hidden: true, "aria-label": "Kiểm định" }, el("div", { class: "sy-val-head" }, valClose), valView.root);
-  const body = el("div", { class: "sy-body" }, main, valPanel);
+
+  /* ---- chunks: tiles on the diagram, the matrix in a small card */
+  const chunkPanel = createChunkPanel({
+    mini: true,
+    onJobs: (jobs) => sendChunks(jobs),
+    onChange: () => paint(),
+  });
+  /* ---- the judge: a compact card under "Kiểm định" (below the diagram where there is no room) */
+  let cardDocked = false;
+  const verdictCard = createVerdictCard({
+    onOpen: () => openDrawer("@validation"),
+    onClose: () => { memory.valClosed = valVersion(); paint(); },
+  });
+  // one small card at a time in the diagram's free slot (under "Kiểm định"): the package being uploaded, else
+  // the judge while it judges, else the chunks while they spread; where the layout has no slot, below the diagram
+  const dockStack = el("div", { class: "sy-dock", "aria-label": "Gói, kiểm định và khối" }, split.root, verdictCard.root, chunkPanel.root);
+  diagram.dock(dockStack, (docked) => {
+    cardDocked = docked;
+    if (!docked) {
+      if (dockStack.parentNode === main) {
+        // placed below, it squeezes the diagram: if that is the only reason there is no slot, take it out (the
+        // next layout, at full height, docks it)
+        if (diagram.wouldDock(dockStack.offsetHeight + 8)) dockStack.remove();
+      } else main.insertBefore(dockStack, drawer);
+    }
+    paint();
+  });
+  const body = el("div", { class: "sy-body" }, main);
   const legendRow = el("div", { class: "dg-legend sy-legend", "aria-label": "Chú giải" });
 
   /* ---- strip */
@@ -508,7 +557,8 @@ export function mount(container, ctx = {}) {
     fresh.sort((a, b) => a.t - b.t);
     for (const e of fresh) {
       const at = now - Math.max(0, (Number(f.t) || 0) - (Number(e.t) || 0)) * 1000;
-      const w = eventWord(e);
+      // nodes the server's story covers get their lines from it (verbatim, once); the rest get a short word
+      const w = memory.storyFed.has(e.node) ? "" : eventWord(e);
       if (w) note(e.node, w, at);
     }
     return fresh;
@@ -632,25 +682,6 @@ export function mount(container, ctx = {}) {
       add(msg(cur.leader, others, `leader mới, nhiệm kỳ ${cur.term}`, "raft", 0));
       touch([cur.leader]);
     }
-    // chunk transfers
-    if (cur.flowSeq > prev.flowSeq) {
-      const pairs = new Map();
-      for (const x of f.flows || []) {
-        if (!(x.seq > prev.flowSeq) || !x.src || !x.dst) continue;
-        const from = nodeId(x.src, f);
-        const to = nodeId(x.dst, f);
-        if (!from || !to || from === to) continue;
-        const k = `${from}>${to}`;
-        const p = pairs.get(k) || { from, to, n: 0, v: x.version, kind: x.kind };
-        p.n += 1;
-        pairs.set(k, p);
-      }
-      const list = [...pairs.values()].sort((a, b) => b.n - a.n).slice(0, 14);
-      if (list.length) {
-        add(...list.map((p) => Object.assign(msg(p.from, p.to, `${p.n} khối`, p.kind === "upload" ? "upload" : "chunk", 0, p.v), { n: p.n })));
-        touch(list.flatMap((p) => [p.from, p.to]));
-      }
-    }
     // customer questions (one round trip every few seconds at most)
     let chat = null;
     if (now - lastChat > CHAT_GAP_MS) {
@@ -747,32 +778,40 @@ export function mount(container, ctx = {}) {
     raf = requestAnimationFrame(() => { raf = 0; if (alive && live) paintNow(); });
   }
 
-  /* ---- which view: the presenter's pick, else follow the chunks while they move */
-  function currentRelease() {
-    const fl = live ? inFlight(releases(live)) : null;
-    return fl ? `${fl.v}@${fl.index}` : "";
-  }
-  function chunksMoving(f) {
-    const rc = f.release_chunks;
-    if (!rc) return false;
-    const v = Number(rc.version);
-    const up = uploadProgress(f);
-    if (up && Number(up.version) === v && up.stage !== "written") return true;
-    const fl = inFlight(releases(f));
-    if (!fl || fl.v !== v) return false;
-    const n = (rc.chunks || []).length;
-    const have = rc.have || {};
-    return (f.peers || []).some((p) => p.alive && ((have[p.id] || []).length < n));
-  }
-  function viewOf(f) {
-    if (memory.view !== "auto" && memory.pickedFor && memory.pickedFor !== currentRelease() && currentRelease()) {
-      memory.view = "auto";  // a new release: follow it again
+  /* ---- chunk tiles */
+  function sendChunks(jobs) {
+    const f = live;
+    if (!f) return;
+    const origins = new Set((f.origins || []).map((o) => o.id));
+    const groups = Object.fromEntries((f.peers || []).map((p) => [p.id, p.group]));
+    const out = [];
+    for (const j of jobs) {
+      const src = nodeId(j.src, f);
+      if (!src || !j.dst || src === j.dst) { chunkPanel.landed(j); continue; }
+      let kind;
+      if (j.src === "publisher" || src === (topo && topo.publisher) || src === "publisher") kind = "upload";
+      else if (origins.has(src) || j.src.startsWith("@")) kind = "origin";
+      else if (groups[src] && groups[j.dst] && groups[src] !== groups[j.dst]) kind = "cross";
+      else kind = "peer";
+      if (kind === "cross") memory.relaySeen = true;
+      // where each machine's chunks came from (the drawer shows it)
+      noteSource(j.dst, kind, src, groups[src]);
+      out.push(Object.assign({}, j, { src, kind }));
     }
-    if (memory.view !== "auto") return memory.view;
-    const now = Date.now();
-    if (chunksMoving(f) || performance.now() - chunkView.lastFlowAt < 2500) memory.movingUntil = now + 15000;
-    return now < (memory.movingUntil || 0) ? "chunks" : "arch";
+    if (out.length) diagram.sendChunks(out, { onLand: (job) => chunkPanel.landed(job) });
   }
+
+  /** Per machine: counts of chunks by where they came from, for the release shown (the drawer's summary). */
+  function noteSource(dst, kind, src, srcRoom) {
+    const v = chunkPanel.version;
+    let rec = memory.sources.get(dst);
+    if (!rec || rec.v !== v) { rec = { v, origin: 0, peer: new Map(), cross: new Map(), upload: 0 }; memory.sources.set(dst, rec); }
+    if (kind === "origin") rec.origin += 1;
+    else if (kind === "upload") rec.upload += 1;
+    else if (kind === "cross") rec.cross.set(srcRoom || src, (rec.cross.get(srcRoom || src) || 0) + 1);
+    else rec.peer.set(src, (rec.peer.get(src) || 0) + 1);
+  }
+
   function valVersion() {
     const val = live && live.validation;
     return val ? Number(val.version) || 0 : 0;
@@ -782,35 +821,69 @@ export function mount(container, ctx = {}) {
     if (!val || !(val.items || []).length) return false;
     const v = Number(val.version) || 0;
     if (memory.valClosed === v) return false;
-    const recent = val.verdict ? fresh(`verdict:${v}`, 15000) : false;  // from the moment the verdict first showed
-    if (holdOf(f).waiting) { memory.heldSeen = v; return true; }
-    if (memory.heldSeen === v) return false;  // the presenter pressed Tiếp: make room for the chunks
-    return !val.verdict || recent;
+    if (holdOf(f).waiting) return true;
+    const fl = inFlight(releases(f));
+    if (fl && fl.v === v) return true;
+    return val.verdict ? fresh(`verdict:${v}`, 20000) : false;  // revoked before a verdict: nothing to show
   }
-  let shownView = "";
-  function paintView(f) {
-    const view = viewOf(f);
-    for (const b of segBtns) b.setAttribute("aria-pressed", String(b.dataset.view === view));
-    if (view !== shownView) {
-      shownView = view;
-      diagram.root.hidden = view !== "arch";
-      chunkView.setActive(view === "chunks");
-      show(legendRow, view === "arch");
-      if (view !== "arch" && drawerId) openDrawer("");
+  function chunksWanted(f) {
+    const rc = f.release_chunks;
+    if (!rc) return false;
+    if (chunkPanel.moving) return true;
+    const fl = inFlight(releases(f));
+    return !!fl && fl.v === Number(rc.version) && ["approved", "barrier"].includes(fl.stage);
+  }
+  function paintSide(f) {
+    chunkPanel.update(f);
+    let wantPkg = split.active && !split.collapsed;
+    let wantVal = valWanted(f) && verdictCard.update(f);
+    let wantChunks = chunksWanted(f);
+    if (cardDocked) {
+      // the slot holds one card: the chunks while they spread, the judge's once answers come in (or it holds)
+      const val = f.validation || {};
+      const answered = !!val.verdict || (val.items || []).some((it) => it.state === "answered" || it.state === "judged");
+      const judging = !!wantVal && (!!holdOf(f).waiting || answered || !chunkPanel.moving);
+      if (wantPkg) { wantVal = false; wantChunks = false; }
+      else if (judging) wantChunks = false;
+      else if (wantChunks) wantVal = false;
     }
-    chunkView.update(f);
-    const wantVal = valWanted(f);
-    show(valPanel, wantVal);
-    if (wantVal || valPanel._was) valView.update(f);
-    valPanel._was = wantVal;
+    show(split.root, wantPkg);
+    show(verdictCard.root, !!wantVal);
+    show(chunkPanel.root, wantChunks);
+    if (drawerId === "@validation") valView.update(f);
+    show(dockStack, wantPkg || wantChunks || !!wantVal);
     const held = !!holdOf(f).waiting;
     show(goBtn, held);
+    // relay between rooms: from the frame when it says so, else once a chunk went from one room to another
+    if (!((f.raft && f.raft.versions) || []).length) memory.relaySeen = false;  // a fresh cluster
+    else if (!memory.relaySeen && (f.flows || []).length) {
+      const groups = Object.fromEntries((f.peers || []).map((p) => [p.id, p.group]));
+      memory.relaySeen = f.flows.some((x) => groups[x.src] && groups[x.dst] && groups[x.src] !== groups[x.dst]);
+    }
+    const relay = !!(f.relay ?? (f.spec && f.spec.relay)) || memory.relaySeen;
+    if (relay !== relayShown) {
+      relayShown = relay;
+      diagram.setRelay(relay);
+      legendRow._k = "";
+    }
+  }
+
+  /** The topology with each room's leader first (the app host last), so origin → leader is one short hop. */
+  function orderedTopology(f) {
+    const t = topologyFromFrame(f);
+    const leaders = {};
+    for (const r of (f.raft && f.raft.rooms) || []) leaders[r.room] = r.leader;
+    for (const r of t.rooms) {
+      const lead = leaders[r.id];
+      r.machines.sort((a, b) => (a.id === lead ? -1 : b.id === lead ? 1 : a.app !== b.app ? (a.app ? 1 : -1) : a.id.localeCompare(b.id)));
+    }
+    return t;
   }
 
   function paintNow() {
     const f = live;
-    paintView(f);
-    const t = topologyFromFrame(f);
+    paintSide(f);
+    const t = orderedTopology(f);
     if (t.origins.length || t.rooms.length) {
       if (diagram.setTopology(t)) { playing = null; queue.length = 0; legendRow._k = ""; }
       topo = t;
@@ -842,10 +915,10 @@ export function mount(container, ctx = {}) {
 
   function paintLegend(f) {
     const cur = Number((f.raft || {}).current) || 0;
-    const k = String(cur);
+    const k = `${cur}|${relayShown}`;
     if (legendRow._k === k) return;
     legendRow._k = k;
-    legendRow.replaceChildren(...legend(cur, versionColor));
+    legendRow.replaceChildren(...legend(cur, versionColor, { relay: relayShown }));
   }
 
   function paintStrip(f) {
@@ -881,20 +954,42 @@ export function mount(container, ctx = {}) {
     }
   }
 
-  /* ---- drawer */
+  /* ---- drawer: one node (its summary and timeline), or the judge's full exchange ("@validation") */
+  let drawerTimer = 0;
   function openDrawer(id) {
     drawerId = id || "";
-    diagram.setSelected(drawerId);
+    const isVal = drawerId === "@validation";
+    diagram.setSelected(isVal ? "" : drawerId);
     show(drawer, !!drawerId);
+    show(drVal, isVal);
+    const linkable = !!drawerId && !isVal && ["peer", "origin", "gateway"].includes(kindOf(drawerId));
+    show(drLink, linkable);
+    if (linkable) drLink.setAttribute("href", `#/components?id=${encodeURIComponent(drawerId)}`);
+    for (const n of [drNow, drH2, drList]) show(n, !!drawerId && !isVal);
+    if (isVal) show(drEmpty, false);
     drList._k = "";
+    drNow._k = "";
+    clearInterval(drawerTimer);
+    drawerTimer = 0;
+    if (isVal) {
+      const v = valVersion();
+      setText(drTitle, v ? `Kiểm định v${v}` : "Kiểm định");
+      setText(drSub, "Câu hỏi của validator, câu trả lời của máy thử và điểm của giám khảo");
+      if (live) valView.update(live);
+      return;
+    }
     if (drawerId && live && topo) paintDrawer(nodeViews(live, topo));
-    if (drawerId) backfill();
+    if (drawerId) {
+      backfill(true);
+      drawerTimer = setInterval(() => backfill(false), 6000);  // the server's wording, kept fresh while open
+    }
   }
 
-  /** The last 10 minutes of every node's timeline from GET /api/story?since= (once per ~20 s). */
+  /** The last 10 minutes of every node's timeline from GET /api/story?since=. */
   let backfilledAt = -1e9;
-  async function backfill() {
-    if (performance.now() - backfilledAt < 20000) return;
+  async function backfill(force) {
+    if (!force && performance.now() - backfilledAt < 5000) return;
+    if (force && performance.now() - backfilledAt < 1500) return;
     backfilledAt = performance.now();
     const sinceMs = Date.now() - 10 * 60 * 1000;
     let page = null;
@@ -906,15 +1001,44 @@ export function mount(container, ctx = {}) {
     const base = Number(page.since) || sinceMs;
     const cutoff = base + (Number(page.now) || 0) * 1000;  // the story covers everything up to here
     for (const [node, lines] of Object.entries(page.index)) {
-      const mine = (memory.timelines.get(node) || []).filter((x) => x.at > cutoff);
-      const tl = (lines || []).filter((x) => x && x[2]).map(([, t, text]) => ({ at: base + (Number(t) || 0) * 1000, text: normLabel(String(text)), n: 1 }));
+      // the story's sentences, as the server wrote them; once a node has them, this screen's own short
+      // lines for it (eventWord) would say the same thing twice, so they go
+      const tl = (lines || []).filter((x) => x && x[2]).map(([, t, text]) => ({ at: base + (Number(t) || 0) * 1000, text: String(text), n: 1 }));
+      const fed = tl.length > 0;
+      if (fed) memory.storyFed.add(node);
+      const mine = fed ? [] : (memory.timelines.get(node) || []).filter((x) => x.at > cutoff && !x.sg);
       tl.push(...mine);
       tl.sort((a, b) => a.at - b.at);
-      if (tl.length > TL_MAX) tl.splice(0, tl.length - TL_MAX);
-      memory.timelines.set(node, tl);
+      // the same line again and again (heartbeats, retries): one line with "(n lần)"; chunks received one
+      // after another from the same place: one line that counts them ("Nhận 5 khối của v2 từ B3 (trong phòng)")
+      const out = [];
+      for (const x of tl) {
+        const top = out[out.length - 1];
+        const r = receivedOf(x.text);
+        if (r && top && top.sg === r.key && x.at - top.at < 30000) {
+          top.c += r.n;
+          top.at = x.at;
+          top.text = `Nhận ${top.c} khối${r.rest}`;
+          continue;
+        }
+        if (!r && top && !top.sg && top.text === x.text && x.at - top.at < 30000) { top.n += x.n || 1; top.at = x.at; continue; }
+        out.push(r ? { at: x.at, text: x.text, n: 1, sg: r.key, c: r.n, src: r.src, v: r.v } : Object.assign({}, x));
+      }
+      if (out.length > TL_MAX) out.splice(0, out.length - TL_MAX);
+      memory.timelines.set(node, out);
     }
     drList._k = "";
     paint();
+  }
+
+  /** A story line about chunks received: "Nhận khối 4/9 của v2 từ B3 (trong phòng)", "Nhận 6/9 khối …",
+   *  "Nhận khối 4, 5, 7 trong 9 khối …", "Nhận 6 khối …" → {n, rest: " của v2 từ …", key, src, v}. */
+  function receivedOf(text) {
+    const m = /^Nhận (?:khối (\d+)\/\d+|khối ([\d, ]+) trong \d+ khối|(\d+)\/\d+ khối|(\d+) khối)( của v(\d+))? (từ .+)$/.exec(text || "");
+    if (!m || /chép bù/.test(m[7])) return null;
+    const n = m[1] ? 1 : m[2] ? m[2].split(",").filter((x) => x.trim()).length : Number(m[3] || m[4]) || 0;
+    const rest = `${m[5] || ""} ${m[7]}`;
+    return { n, rest, key: rest, src: m[7], v: Number(m[6]) || 0 };
   }
 
   function kindOf(id) {
@@ -928,35 +1052,122 @@ export function mount(container, ctx = {}) {
     return "peer";
   }
 
+  const CHUNK_KIND = {
+    origin: "var(--cat-storage)", peer: "var(--cat-compute)", cross: "var(--cat-network)", upload: "var(--cat-people)",
+  };
+
+  /** A small ring: k of n. */
+  function ring(k, n, c) {
+    const r = 8.5;
+    const C = 2 * Math.PI * r;
+    const frac = n ? Math.max(0, Math.min(1, k / n)) : 0;
+    const svg = el("svg:svg", { class: "sy-dr-ring", viewBox: "0 0 22 22", "aria-hidden": "true" },
+      el("svg:circle", { class: "bg", cx: "11", cy: "11", r: String(r) }),
+      el("svg:circle", { cx: "11", cy: "11", r: String(r), stroke: c, "stroke-dasharray": `${(C * frac).toFixed(1)} ${C.toFixed(1)}`, transform: "rotate(-90 11 11)", "stroke-linecap": "round" }));
+    return svg;
+  }
+
+  function verDot(v) {
+    return el("i", { style: { "--c": versionColor(v) } });
+  }
+
+  /** Where a machine's chunks of version v came from: what this screen saw fly, else the story's lines. */
+  function sourcesOf(id, v) {
+    const seen = memory.sources.get(id);
+    if (seen && (!v || seen.v === v) && (seen.origin || seen.peer.size || seen.cross.size)) return seen;
+    const rec = { v, origin: 0, peer: new Map(), cross: new Map(), upload: 0 };
+    for (const x of memory.timelines.get(id) || []) {
+      if (!x.sg || (v && x.v && x.v !== v)) continue;
+      let m;
+      if (/^từ kho gốc/.test(x.src)) rec.origin += x.c;
+      else if ((m = /^từ (\S+), phòng (\S+) \(relay/.exec(x.src))) rec.cross.set(m[2], (rec.cross.get(m[2]) || 0) + x.c);
+      else if ((m = /^từ (\S+) \(trong phòng\)/.exec(x.src))) rec.peer.set(m[1], (rec.peer.get(m[1]) || 0) + x.c);
+    }
+    return rec;
+  }
+
+  /** The summary rows of the drawer for one node: [label, content] pairs. */
+  function summaryOf(kind, v, f) {
+    const rows = [];
+    const raft = f.raft || {};
+    const peer = (f.peers || []).find((p) => p.id === drawerId);
+    const state = v.off ? "Đang tắt" : v.cut ? "Bị cô lập khỏi mạng" : "";
+    if (kind === "peer" && peer) {
+      const leaders = {};
+      for (const r of raft.rooms || []) leaders[r.room] = r.leader;
+      const lead = leaders[peer.group] === peer.id;
+      const trial = (f.trial_group || "") === peer.group;
+      const role = [lead ? "trưởng phòng" : "máy thường", peer.app ? "chạy trợ lý" : ""].filter(Boolean).join(", ");
+      rows.push(["Vai trò", role.charAt(0).toUpperCase() + role.slice(1)]);
+      rows.push(["Phòng", `Phòng ${peer.group}${trial ? " (phòng thử)" : ""}`]);
+      if (state) rows.push(["Trạng thái", state]);
+      const act = Number(peer.active) || 0;
+      rows.push(["Đang chạy", act ? [verDot(act), `v${act}`] : [el("span", { class: "faint" }, "Chưa chạy phiên bản nào")]]);
+      // chunks of the release in flight (or the newest release with chunks)
+      const rc = f.release_chunks;
+      const fl = inFlight(releases(f));
+      const rv = Number(rc && rc.version) || (fl ? fl.v : 0);
+      if (rv) {
+        const pr = (peer.progress || {})[rv];
+        const n = rc && Number(rc.version) === rv ? (rc.chunks || []).length : pr ? pr[1] : 0;
+        const k = rc && Number(rc.version) === rv ? ((rc.have || {})[peer.id] || []).length : pr ? pr[0] : 0;
+        if (n) rows.push([`Khối của v${rv}`, [ring(k, n, versionColor(rv)), `${k}/${n}`, k >= n ? el("span", { class: "faint" }, "đủ, sẵn sàng") : null]]);
+      }
+      const src = sourcesOf(peer.id, rv);
+      if (src && (src.origin || src.peer.size || src.cross.size)) {
+        const lines = [];
+        const line = (kindKey, text) => lines.push(el("span", null, el("b", { style: { "--k": CHUNK_KIND[kindKey] } }), text));
+        if (src.origin) line("origin", `${src.origin} khối từ kho gốc`);
+        for (const [id, c] of src.peer) line("peer", `${c} khối từ ${id} trong phòng`);
+        for (const [room, c] of src.cross) line("cross", `${c} khối từ phòng ${room} qua relay`);
+        rows.push([rv ? `Khối v${rv} đến từ` : "Khối đến từ", [el("span", { class: "sy-dr-src" }, lines)]]);
+      }
+    } else if (kind === "origin") {
+      const o = (f.origins || []).find((x) => x.id === drawerId) || {};
+      rows.push(["Vai trò", o.role === "leader" ? "Leader Raft của kho gốc" : o.role === "candidate" ? "Đang ứng cử leader" : "Follower trong Raft"]);
+      if (o.term) rows.push(["Nhiệm kỳ", String(o.term)]);
+      if (state) rows.push(["Trạng thái", state]);
+      const cur = Number(raft.current) || 0;
+      rows.push(["Bản hiện hành", cur ? [verDot(cur), `v${cur}`] : [el("span", { class: "faint" }, "Chưa có")]]);
+    } else if (kind === "gateway") {
+      const g = (f.gateways || []).find((x) => x.id === drawerId) || {};
+      rows.push(["Vai trò", "Cổng: nhận câu hỏi của khách, chuyển tới một máy"]);
+      if (state) rows.push(["Trạng thái", state]);
+      rows.push(["Trả lời bằng", g.current ? [verDot(g.current), `v${g.current}`] : [el("span", { class: "faint" }, "Chưa có bản hiện hành")]]);
+      rows.push(["Đã trả lời", `${g.delivered || 0} câu`]);
+    } else {
+      const parts = (v.parts || []).map((p) => p.t).filter(Boolean);
+      if (state) rows.push(["Trạng thái", state]);
+      if (parts.length) rows.push(["Bây giờ", parts.join(", ")]);
+    }
+    return rows;
+  }
+
   function paintDrawer(views) {
+    if (!drawerId || drawerId === "@validation") return;
     const kind = kindOf(drawerId);
     const v = views[drawerId] || {};
     const peer = (live.peers || []).find((p) => p.id === drawerId);
     const names = { publisher: "Người phát hành", judge: "Giám khảo", customer: "Khách hàng", validator: "Validator" };
     setText(drTitle, names[kind] || drawerId);
     const room = peer ? { room: peer.group, app: !!peer.app } : null;
-    const peerWord = room ? [`Phòng ${room.room}`, topo && topo.trial === room.room ? "phòng thử" : "", room.app ? "máy chạy trợ lý" : ""].filter(Boolean).join(", ") : "";
-    setText(drSub, kind === "customer" ? "Khách hàng hỏi trợ lý qua cổng" : kind === "peer" ? peerWord : kindWord(kind, room, topo));
-    const facts = [];
-    if (v.off) facts.push("tắt");
-    if (v.cut) facts.push("bị cô lập");
-    if (peer && peer.alive) facts.push(Number(peer.active) ? `đang chạy v${peer.active}` : "chưa chạy bản nào");
-    if (v.lead) facts.push(kind === "origin" ? "leader Raft" : `trưởng phòng ${peer ? peer.group : ""}`.trim());
-    for (const p of v.parts || []) if (p.t && !facts.includes(p.t)) facts.push(p.t);
-    const nowKey = facts.join("|");
-    if (drNow._k !== nowKey) {
-      drNow._k = nowKey;
-      drNow.replaceChildren(...facts.map((t) => el("span", null, t)));
-      show(drNow, facts.length > 0);
+    setText(drSub, kind === "customer" ? "Khách hàng hỏi trợ lý qua cổng" : kind === "peer" ? `Máy trong phòng ${room.room}` : kindWord(kind, room, topo));
+    const rows = summaryOf(kind, v, live);
+    const holder = el("dl", null, ...rows.flatMap(([k, c]) => [el("dt", null, k), el("dd", null, ...(Array.isArray(c) ? c : [c]))]));
+    if (drNow._k !== holder.innerHTML) {
+      drNow._k = holder.innerHTML;
+      drNow.replaceChildren(...holder.childNodes);
+      show(drNow, rows.length > 0);
     }
     const tl = memory.timelines.get(drawerId) || [];
-    const key = `${drawerId}|${tl.length}|${tl.length ? tl[tl.length - 1].at + tl[tl.length - 1].n : 0}`;
+    const top = tl[tl.length - 1];
+    const key = `${drawerId}|${tl.length}|${top ? `${top.at}:${top.n}:${top.text}` : ""}`;
     show(drEmpty, !tl.length);
     if (drList._k === key) return;
     drList._k = key;
     drList.replaceChildren(...tl.slice().reverse().map((x) => el("li", { class: "sy-dr-row" },
       el("time", null, new Date(x.at).toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })),
-      el("span", null, x.text, x.n > 1 ? el("span", { class: "faint" }, ` ×${x.n}`) : null))));
+      el("span", null, x.text, x.n > 1 ? el("span", { class: "faint" }, ` (${x.n} lần)`) : null))));
   }
 
   /* ---- resize: lay the diagram out again */
@@ -985,6 +1196,8 @@ export function mount(container, ctx = {}) {
     update(frame) {
       if (!alive || !frame) return;
       live = frame;
+      toolbar.update(frame);
+      split.update(frame);
       const fresh = absorbEvents(frame);
       if (frame.trace && frame.trace.status === "running") pullStory(frame);
       diff(frame, fresh);
@@ -996,13 +1209,15 @@ export function mount(container, ctx = {}) {
       clearInterval(tick);
       tick = 0;
       clearTimeout(resizeTimer);
+      clearInterval(drawerTimer);
       if (raf) cancelAnimationFrame(raf);
       if (ro) ro.disconnect();
       document.removeEventListener("keydown", onKey);
       document.documentElement.classList.remove(PRESENTER);
       if (STORY.onChange === onStory) STORY.onChange = null;
       diagram.destroy();
-      chunkView.destroy();
+      chunkPanel.destroy();
+      toolbar.destroy();
     },
   };
 }

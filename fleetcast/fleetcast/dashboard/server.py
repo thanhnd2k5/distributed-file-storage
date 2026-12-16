@@ -39,6 +39,14 @@ from fleetcast import chatbot, scenarios
 from fleetcast.checker import NAMES, check
 from fleetcast.cluster import CLIENT, SimCluster
 from fleetcast.config import BUG_NAMES, MIB, Bugs, ClusterSpec, demo_spec
+from fleetcast.dashboard.components import (
+    ComponentRecords,
+    build_detail,
+    build_list,
+    gguf_info,
+    health,
+    model_from_llama,
+)
 from fleetcast.dashboard.pkgupload import EVAL as EVAL_FILE
 from fleetcast.dashboard.pkgupload import (
     LAYERS,
@@ -762,7 +770,7 @@ class Backend:
         self.trace.start(0, title, "normal", now=self.now, version_of=self.trace_version,
                          lane_of=self.trace_lane, topology=story_topology(self.current_spec()),
                          snapshot=snapshot_from_frame(self.frame()), kind=kind, version=version,
-                         epoch_ms=epoch)
+                         epoch_ms=epoch, manifest_of=self.manifest_for)
         self.trace.step({"text": title, "head": head})
         self.auto = {"id": self.trace.id, "kind": kind, "version": version, "started": self.now(),
                      "until": None}
@@ -831,7 +839,8 @@ class Backend:
         trace.start(0, "Diễn biến gần đây", "normal", now=lambda: (time.time() * 1000 - since_ms) / 1000,
                     version_of=self.trace_version, lane_of=self.trace_lane,
                     topology=story_topology(self.current_spec()),
-                    snapshot=snapshot_from_frame(self.frame()), kind="window", epoch_ms=since_ms)
+                    snapshot=snapshot_from_frame(self.frame()), kind="window", epoch_ms=since_ms,
+                    manifest_of=self.manifest_for)
         trace.started = 0.0
         for event in events:
             trace.on_event(event)
@@ -901,6 +910,12 @@ class Backend:
         self.flight_seen: set[int] = set()
         self.settled_at: dict[int, float] = {}
         self.validations: dict[int, dict[str, Any]] = {}
+        # "Thành phần" page: what the events say about each component, and when (epoch s) and
+        # how fast (s) each node last answered the dashboard; misses = unanswered polls in a row.
+        self.comp_records = ComponentRecords()
+        self.heard: dict[str, float] = {}
+        self.rtt: dict[str, float] = {}
+        self.missed: dict[str, int] = {}
         self.series_t0 = self.now()
         self.last_checked_count = -1
         self.invariants = idle_invariants()
@@ -916,6 +931,7 @@ class Backend:
         ev = event.get("ev")
         node = event.get("node", "?")
         self.last_log[node] = event.get("ts", 0)
+        self.comp_records.on_event(event, self._origin_id_set)
         self.trace.on_event(event)  # no-op unless a scene is running
         if ev == "chunk_stored" and event.get("ok", True):
             size = int(event.get("bytes", 0))
@@ -1228,6 +1244,41 @@ class Backend:
     async def start_scene(self, n: int, options: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, "scenes run in sim mode only")
 
+    # -------------------------------------------------------- components --
+    def _origin_id_set(self) -> set[str]:
+        return set(self.current_spec().origin_ids())
+
+    def note_heard(self, node: str, rtt: float | None = None) -> None:
+        self.heard[node] = time.time()
+        self.missed[node] = 0
+        if rtt is not None:
+            self.rtt[node] = rtt
+
+    def note_missed(self, node: str) -> None:
+        self.missed[node] = self.missed.get(node, 0) + 1
+
+    async def components_raw(self) -> dict[str, Any]:
+        """Everything the "Thành phần" page needs (see ``fleetcast.dashboard.components``)."""
+        raise HTTPException(503, "no fleet running")
+
+    def _components_common(self, frame: dict[str, Any], period: float) -> dict[str, Any]:
+        spec = self.current_spec()
+        return {"mode": self.mode, "now": time.time(), "spec": spec, "frame": frame, "period": period,
+                "origin_ids": spec.origin_ids(), "manifests": dict(self.manifests),
+                "heard": dict(self.heard), "rtt": dict(self.rtt), "missed": dict(self.missed)}
+
+    async def components(self) -> dict[str, Any]:
+        """``GET /api/components``: every component, grouped, with its health and one key metric."""
+        return build_list(await self.components_raw())
+
+    async def component(self, node: str, version: int = 0) -> dict[str, Any]:
+        """``GET /api/components/{id}``: one component in full (an origin's chunks and placement map,
+        a machine's versions and where its chunks came from, the model of an app host...)."""
+        detail = build_detail(await self.components_raw(), node, self.comp_records, version or None)
+        if detail is None:
+            raise HTTPException(404, f"không có thành phần {node}")
+        return detail
+
     # ------------------------------------------------------------- frame --
     def scale_note(self, spec: ClusterSpec) -> dict[str, Any]:
         machines = len(spec.peers())
@@ -1523,7 +1574,7 @@ class SimBackend(Backend):
         self._new_trace()  # keep the operator trace that may be on screen
         self.trace.start(n, title, pace, now=self.now, version_of=self.trace_version,
                          lane_of=self.trace_lane, topology=story_topology(self.cluster.spec),
-                         snapshot=snapshot_from_frame(self.frame()))
+                         snapshot=snapshot_from_frame(self.frame()), manifest_of=self.manifest_for)
         self.set_pace(pace)
 
         def say(text: str, head: str | None = None) -> None:
@@ -1679,6 +1730,68 @@ class SimBackend(Backend):
 
         return list(await asyncio.gather(*(one(room) for room in cluster.spec.groups)))
 
+    # -------------------------------------------------------- components --
+    async def components_raw(self) -> dict[str, Any]:
+        """Sim: read every node directly (chunk stores included); nothing is sent on the network."""
+        cluster = self.cluster
+        spec = cluster.spec
+        net = cluster.net
+        frame = self.frame()
+        nodes = all_node_ids(spec)
+        for node in nodes:
+            if cluster.alive(node):
+                self.note_heard(node)
+            else:
+                self.missed[node] = 99
+        slow = set()
+        for node in nodes:
+            limiter = net.limiters.get(node)
+            if net.delay.get(node, 0.0) > 0:
+                slow.add(node)
+            elif node in spec.origin_ids() and limiter is not None and \
+                    limiter.rate not in (0.0, self.origin_rate):
+                slow.add(node)
+        state = None
+        leader = cluster.leader()
+        if leader is not None:
+            state = leader.state
+        else:
+            alive = [o for o in cluster.origins.values() if cluster.alive(o.id)]
+            if alive:
+                state = max(alive, key=lambda o: o.state.applied_index).state
+        origin_info = {}
+        for node in spec.origin_ids():
+            origin = cluster.origins.get(node)
+            origin_info[node] = {"applied": origin.state.applied_index
+                                 if origin is not None and cluster.alive(node) else None}
+        peer_extra: dict[str, dict[str, Any]] = {}
+        for node in spec.peers():
+            peer = cluster.peers.get(node.id)
+            if peer is not None and cluster.alive(node.id):
+                peer_extra[node.id] = {"complete": sorted(v for v in peer.manifests if peer.complete(v)),
+                                       "view_index": peer.view_index, "held": set(peer.blobs.hashes())}
+            else:
+                peer_extra[node.id] = {"held": set(cluster.peer_disks[node.id][0].hashes())}
+        validator = spec.validator.id if spec.validator else ""
+        now = time.time()
+        raw = self._components_common(frame, spec.timing_profile().heartbeat)
+        raw.update(
+            slow=slow,
+            origin_store={node: set(cluster.origin_disks[node][1].hashes()) for node in spec.origin_ids()},
+            origin_store_at={node: round(now * 1000) for node in spec.origin_ids()},
+            store_scope="all",
+            retained_chunks=sorted(state.retained_chunks()) if state is not None else [],
+            origin_info=origin_info,
+            peer_extra=peer_extra,
+            llm={"engine": "sim", "engine_word": "Mô phỏng trong tiến trình",
+                 "app_engine": "mock", "app_engine_word": "Trợ lý giả lập trả lời theo luật (mô phỏng)",
+                 "reachable": None, "url": None, "validator": validator,
+                 "model": {"name": "Trợ lý giả lập", "file": None, "path": None, "params": None,
+                           "size_label": None, "quant": None, "bytes": None, "context": None},
+                 "health": health(now, now, period=1.0)},
+        )
+        return raw
+
     # ------------------------------------------------------------- frame --
     def frame(self) -> dict[str, Any]:
         cluster = self.cluster
@@ -1803,6 +1916,13 @@ class LiveBackend(Backend):
         self.paced_once = False  # the first poll only learns who is up
         self._signer: Any = None
         self._signer_error = ""
+        # "Thành phần" page, asked only while the page is open: what each origin holds (of the
+        # retained chunks), gateway liveness, the llama.cpp server's model.
+        self.spec_path = spec_path
+        self.origin_store: dict[str, set[str]] = {}
+        self.origin_store_at: dict[str, int] = {}
+        self._probed: dict[str, float] = {}  # probe name -> monotonic time it last ran
+        self.llm_info: dict[str, Any] = {}
 
     async def start(self) -> None:
         from fleetcast.net.grpc_net import GrpcNetwork
@@ -1902,12 +2022,20 @@ class LiveBackend(Backend):
         return sorted(r for r in await asyncio.gather(*(one(n) for n in nodes)) if r)
 
     async def _call(self, dst: str, method: str, request: Any, timeout: float = 1.0) -> Any:
+        began = time.monotonic()
         try:
-            return await self.net.call("_dash", dst, method, request, timeout)
-        except (NetError, RemoteError):
+            reply = await self.net.call("_dash", dst, method, request, timeout)
+        except RemoteError:
+            self.note_heard(dst, time.monotonic() - began)  # it answered, with an error
+            return None
+        except NetError:
+            self.note_missed(dst)
             return None
         except Exception:  # noqa: BLE001 - a bad address must not stop the poller
+            self.note_missed(dst)
             return None
+        self.note_heard(dst, time.monotonic() - began)
+        return reply
 
     async def poll_once(self) -> None:
         origin_ids = self.spec.origin_ids()
@@ -2155,6 +2283,139 @@ class LiveBackend(Backend):
     async def reset(self, bugs: Bugs = Bugs()) -> None:
         raise HTTPException(400, "reset is a sim-mode action; " + LIVE_ONLY_HINT)
 
+    # -------------------------------------------------------- components --
+    def _due(self, name: str, every: float) -> bool:
+        now = time.monotonic()
+        if now - self._probed.get(name, -1e9) < every:
+            return False
+        self._probed[name] = now
+        return True
+
+    def retained_chunks(self) -> list[str]:
+        """Chunks of the versions Raft keeps (the summary lists only those)."""
+        out: set[str] = set()
+        for key in self.view.get("versions") or {}:
+            out.update((self.manifests.get(int(key)) or {}).get("chunks") or [])
+        return sorted(out)
+
+    async def _probe_gateways(self) -> None:
+        """A gateway has no status call: ask it for one it does not serve. UNIMPLEMENTED means its
+        server answered (nothing is logged, nothing changes); a network error means it did not."""
+        if self.net is None or not self._due("gateways", 1.0):
+            return
+
+        async def one(node: str) -> None:
+            began = time.monotonic()
+            try:
+                await self.net.call("_dash", node, "Peer/Status", pb.Empty(), 1.0)
+            except RemoteError:
+                pass
+            except Exception:  # noqa: BLE001 - down, cut off or no address
+                self.note_missed(node)
+                return
+            self.note_heard(node, time.monotonic() - began)
+
+        await asyncio.gather(*(one(g.id) for g in self.spec.gateways))
+
+    async def _origin_inventory(self) -> None:
+        """Which retained chunks each origin holds: ``Origin/HasChunks`` (read-only; it pins the
+        chunks it is asked about, which the leader's repair loop already does every round)."""
+        if self.net is None or not self._due("inventory", 2.0):
+            return
+        wanted = self.retained_chunks()
+
+        async def one(node: str) -> None:
+            if not wanted:  # nothing retained: an origin that answers the poller holds none of it
+                if self.origin_replies.get(node) is not None:
+                    self.origin_store[node], self.origin_store_at[node] = set(), round(time.time() * 1000)
+                else:
+                    self.origin_store.pop(node, None)
+                return
+            try:
+                reply = await self.net.call("_dash", node, "Origin/HasChunks",
+                                            pb.HasChunksRequest(hashes=wanted), 2.0)
+            except Exception:  # noqa: BLE001 - keep what we knew, with its time
+                return
+            if len(reply.present) == len(wanted):
+                self.origin_store[node] = {d for d, present in zip(wanted, reply.present) if present}
+                self.origin_store_at[node] = round(time.time() * 1000)
+
+        await asyncio.gather(*(one(o) for o in self.spec.origin_ids()))
+
+    def _gguf(self) -> dict[str, Any] | None:
+        candidates = [os.environ.get("FLEETCAST_MODEL_FILE") or ""]
+        if self.spec_path:
+            candidates.append(str(Path(self.spec_path).resolve().parent / "models" / "model.gguf"))
+        for path in candidates:
+            if path and Path(path).is_file():
+                return gguf_info(path)
+        return None
+
+    async def _probe_llm(self) -> None:
+        """The llama.cpp server the app hosts share (``/v1/models``, ``/props``), every 10 s."""
+        if not self._due("llm", 10.0 if self.llm_info.get("reachable") else 4.0):
+            return
+        url = (os.environ.get("LLAMA_URL") or "http://llama:8080").rstrip("/")
+
+        def get(path: str) -> dict[str, Any]:
+            import urllib.request
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url + path, timeout=1.5) as reply:
+                return json.loads(reply.read().decode("utf-8", errors="replace"))
+
+        gguf = await asyncio.to_thread(self._gguf)
+        began = time.monotonic()
+        try:
+            models = await asyncio.to_thread(get, "/v1/models")
+        except Exception as exc:  # noqa: BLE001 - not running (no "llm" profile) or not ready
+            self.llm_info = {"url": url, "reachable": False, "error": str(exc)[:160],
+                             "model": model_from_llama(None, None, gguf) if gguf else None}
+            return
+        rtt = time.monotonic() - began
+        try:
+            props = await asyncio.to_thread(get, "/props")
+        except Exception:  # noqa: BLE001 - older servers have no /props
+            props = None
+        self.llm_info = {"url": url, "reachable": True, "rtt": rtt, "error": "",
+                         "model": model_from_llama(models, props, gguf), "at": time.time()}
+
+    async def components_raw(self) -> dict[str, Any]:
+        """Live: the poller's replies plus three on-demand probes (gateways, origin inventory, model)."""
+        await asyncio.gather(self._probe_gateways(), self._origin_inventory(), self._probe_llm())
+        frame = self.frame()
+        for gateway in self.spec.gateways:  # a gateway that logs is alive too
+            logged = self.last_log.get(gateway.id)
+            if logged and logged / 1000 > self.heard.get(gateway.id, 0):
+                self.heard[gateway.id] = logged / 1000
+        llm = dict(self.llm_info)
+        now = time.time()
+        reachable = bool(llm.get("reachable"))
+        llm.update(
+            engine="llama.cpp", engine_word="Máy chủ llama.cpp dùng chung",
+            app_engine="llama.cpp" if reachable else "mock",
+            app_engine_word=("Mô hình thật qua llama.cpp" if reachable else
+                             "Trợ lý giả lập (không gọi được máy chủ mô hình)"),
+            validator=self.spec.validator.id if self.spec.validator else "",
+            health=health(now, now if reachable else None, period=1.0,
+                          rtt=llm.get("rtt"), why="" if reachable else
+                          f"không gọi được {llm.get('url') or 'máy chủ mô hình'}"),
+        )
+        raw = self._components_common(frame, 1.5)
+        raw.update(
+            slow=set(),
+            origin_store={o: set(s) for o, s in self.origin_store.items()},
+            origin_store_at=dict(self.origin_store_at),
+            store_scope="retained",
+            retained_chunks=self.retained_chunks(),
+            origin_info={node: {"applied": reply.applied_index if reply is not None else None}
+                         for node, reply in self.origin_replies.items()},
+            peer_extra={node: {"complete": list(st.complete), "view_index": st.view_index}
+                        for node, st in self.peer_replies.items() if st is not None},
+            llm=llm,
+        )
+        return raw
+
     def frame(self) -> dict[str, Any]:
         frame = self.common()
         frame["bugs"] = []
@@ -2288,6 +2549,16 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
     async def traces() -> dict[str, Any]:
         """The current and the last few traces (scenes and operator actions), newest first."""
         return {"traces": backend_of().trace_list()}
+
+    @app.get("/api/components")
+    async def components() -> Response:
+        """Every component (origins, machines, gateways, validator, model) with its health."""
+        return Response(_json(await backend_of().components()), media_type="application/json")
+
+    @app.get("/api/components/{node}")
+    async def component(node: str, version: int = 0) -> Response:
+        """One component in full; ``?version=`` picks the release of an origin's placement map."""
+        return Response(_json(await backend_of().component(node, version)), media_type="application/json")
 
     @app.post("/api/release/demo")
     async def release_demo(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:

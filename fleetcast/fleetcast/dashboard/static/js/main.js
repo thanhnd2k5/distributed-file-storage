@@ -12,8 +12,9 @@
 import { start, subscribe, getFrame, connection, versionColor, setText, el, icon, flash, toast } from "./core.js";
 
 const ROUTES = new Map([
-  ["admin", "Quản trị phát hành"],
   ["system", "Hệ thống"],
+  ["components", "Thành phần"],
+  ["versions", "Các phiên bản"],
   ["overview", "Tổng quan"],
   ["demo", "Demo"],
   ["releases", "Phát hành"],
@@ -23,7 +24,9 @@ const ROUTES = new Map([
   ["bandwidth", "Băng thông"],
   ["logs", "Nhật ký"],
 ]);
-const DEFAULT_ROUTE = "admin";
+const DEFAULT_ROUTE = "system";
+/** Old routes that live on elsewhere now: "#/admin" (the operator console) is part of "Hệ thống". */
+const REDIRECTS = new Map([["admin", "system"]]);
 
 const $ = (id) => document.getElementById(id);
 const viewHost = $("view");
@@ -59,6 +62,11 @@ function markNav(route) {
 
 async function route() {
   let { route: name, query, key } = parseHash();
+  if (REDIRECTS.has(name)) {
+    name = REDIRECTS.get(name);
+    key = name + (query ? "?" + query : "");
+    history.replaceState(null, "", "#/" + key);
+  }
   if (!ROUTES.has(name)) {
     name = DEFAULT_ROUTE;
     query = "";

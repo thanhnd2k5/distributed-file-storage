@@ -1,6 +1,6 @@
 /**
- * Release lifecycle read from a live frame, shared by "Quản trị phát hành" (admin.js) and
- * "Hệ thống" (system.js).
+ * Release lifecycle read from a live frame, shared by "Hệ thống" (system.js with its toolbar,
+ * live/toolbar.js) and "Các phiên bản" (versions.js).
  *
  *   releases(f)        → every version (newest first) with its stage, five-step stepper, verdict and notes
  *   inFlight(list)     → the one release still on its way (Raft allows one at a time) or null
@@ -198,7 +198,7 @@ export function fleetOn(f, v) {
 
 /**
  * The release lane: one stage per step of release r, each tagged with the component kind that does
- * the work (same kinds as the system diagram), for the big left-to-right lane on "Quản trị phát hành".
+ * the work (same kinds as the system diagram), for the lane in an expanded row of "Các phiên bản".
  *   [{ id, kind, name, state: "done"|"active"|"error"|"", value, caption, p }]
  *   kind      operator | app (the trial room runs the assistant) | judge | machine | origin (icons.js kinds)
  *   value     the figure worth reading from the back row ("3/6", "9/12"), or ""
@@ -360,12 +360,22 @@ export async function act(name, body, okText, what) {
 /* ------------------------------------------------- package upload and pacing */
 
 /**
- * The presenter's pace ("Chạy chậm để trình bày"), applied to every machine's upload rate: 1 MB/s on the
- * simulator; 2 MB/s on the real fleet, where 8 MiB chunks at 1 MB/s come close to the readiness barrier's
- * 20 s no-progress window (backend note).
+ * The presenter's pace ("Chạy chậm để trình bày"), applied to every machine's upload rate: 2 MB/s on the
+ * real fleet, where 8 MiB chunks at 1 MB/s come close to the readiness barrier's 20 s no-progress window
+ * (backend note); 1 MB/s on the simulator. Lower simulator rates (32 KB/s was tried) starve it for good: its
+ * per-machine limiter queues every request (net/rate.py), fetches time out and retry into the queue, and the
+ * backlog outlives the pace being switched off.
  */
 export const SLOW_BPS = 1048576;
 export const slowBps = (f) => (f && f.mode === "live" ? 2 * SLOW_BPS : SLOW_BPS);
+
+/** "32 KB/s", "1 MB/s", "2,5 MB/s". */
+export function rateWord(bps) {
+  if (!(bps > 0)) return "";
+  if (bps < SLOW_BPS) return `${Math.round(bps / 1024)} KB/s`;
+  const mb = Math.round((bps / SLOW_BPS) * 10) / 10;
+  return `${String(mb).replace(".", ",")} MB/s`;
+}
 
 /** frame.pace / frame.hold with safe defaults. */
 export function paceOf(f) {
@@ -386,8 +396,7 @@ export function uploadProgress(f) {
 
 /** POST /api/action/pace {limit_bps}. */
 export function setPace(limit) {
-  const mb = limit ? Math.round((limit / SLOW_BPS) * 10) / 10 : 0;
-  return act("pace", { limit_bps: limit || null }, limit ? `Đã bật chạy chậm, ${mb} MB/s mỗi máy` : "Đã tắt chạy chậm", "chạy chậm");
+  return act("pace", { limit_bps: limit || null }, limit ? `Đã bật chạy chậm, ${rateWord(limit)} mỗi máy` : "Đã tắt chạy chậm", "chạy chậm");
 }
 /** POST /api/action/hold {on}. */
 export function setHold(on) {

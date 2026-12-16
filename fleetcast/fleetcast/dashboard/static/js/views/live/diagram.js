@@ -8,8 +8,19 @@
  *     paint(views, { touched })  views[id] = { parts: [{ t, tone }], vc, ring: { p, c } | null, lead, off, cut }
  *     play(messages, opts)       messages [{ from, to[], label, mk, w, v?, n? }]; waves play one after the
  *                                other, a wave in parallel; opts { instant, onDone } → { finish(), cancel() }
+ *     sendChunks(jobs, { onLand })  numbered chunk tiles along the connectors, one hop each, queued:
+ *                                jobs [{ src, dst, idx, key, kind: origin | peer | cross | upload }]; a hop out of
+ *                                a machine waits until the same chunk has landed there; onLand(job) on arrival
+ *     setRelay(on)               draw the relay lane between the rooms (cross-room hops always use it)
+ *     dock(node, onDock(bool))   keep node in the free slot of the right column (under "Kiểm định"); onDock(false)
+ *                                when the layout has no such slot (narrow): the caller places it elsewhere
+ *     wouldDock(extraH)          whether the slot would exist with the canvas extraH px taller
  *     setSelected(id), relayout(), clearFlows(), destroy()
  *   }
+ *
+ * Inside a room the machines sit in one row on the room's bus, the room leader first (system.js orders them),
+ * so origin → leader is a short hop and the leader → peers sharing runs left to right along the bus. The
+ * relay lane is a vertical line just left of the rooms, joining the room leaders.
  *
  * Wide layout (left to right): release side on the left, the three rooms in the middle, the consumers on
  * the right.
@@ -17,7 +28,7 @@
  *   publisher → [Kho gốc] ─┬─▶ [Phòng A · thử] ◀─ [Kiểm định]
  *                          ├─▶ [Phòng B]      ◀─┐
  *                          └─▶ [Phòng C]      ◀─ [Cổng] ◀─ khách hàng
- *   top lane: Kho gốc ↔ Kiểm định (phán quyết) · bottom lane: Kho gốc → Cổng (bản hiện hành)
+ *   top lane: Kho gốc ↔ Kiểm định (phán quyết); bottom lane: Kho gốc → Cổng (bản hiện hành)
  *
  * Narrow layout (under ~1050 px): the same graph from top to bottom; the diagram scrolls.
  */
@@ -51,6 +62,8 @@ injectCSS("diagram", `
   font-size: var(--dg-fs-grp, 13px); font-weight: 600; color: var(--text-2); white-space: nowrap;
 }
 .dg-grp-h .fc-glyph { flex: none; }
+/* rooms: the leader sits first (left) with its crown, so the room's name goes to the right */
+.dg-grp.is-room .dg-grp-h { left: auto; right: 10px; }
 .dg-grp-sub { font-weight: 400; color: var(--text-3); }
 .dg-tag {
   display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border-radius: var(--r-sm, 4px);
@@ -120,6 +133,19 @@ injectCSS("diagram", `
 .dg-fp.is-out { opacity: 0; }
 .dg-dot { stroke: var(--bg); stroke-width: 2.5; }
 
+.dg-e.is-relay { stroke: var(--cat-network); stroke-width: 2; stroke-dasharray: 2 4; opacity: 0; transition: opacity 400ms var(--ease, ease), stroke-width 300ms var(--ease, ease); }
+.dg.is-relay .dg-e.is-relay { opacity: 0.75; }
+.dg .dg-e.is-relay.is-hot { opacity: 1; stroke-width: 3.5; stroke-dasharray: none; }
+.dg-svg--tiles { z-index: 6; }
+/* a tile: a light chip with the trail's colour as its border, so it stands out on its own coloured trail */
+.dg-ct rect { fill: var(--panel); stroke-width: 2; filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.25)); }
+.dg-ct text { font-size: 11px; font-weight: 700; text-anchor: middle; dominant-baseline: central; font-variant-numeric: tabular-nums; }
+.dg-ct.is-cross rect { stroke-width: 2.5; }
+.dg-ct.is-cross text { font-size: 12px; }
+.dg-ctrail { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; opacity: 0.55; transition: opacity 900ms var(--ease, ease); }
+.dg-ctrail.is-cross { stroke-width: 3.5; opacity: 0.8; }
+.dg-ctrail.is-out { opacity: 0; }
+.dg-dock { position: absolute; z-index: 7; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .dg-pills { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 5; pointer-events: none; }
 .dg-pill {
   position: absolute; transform: translate(-50%, -50%); display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 10px;
@@ -140,6 +166,8 @@ injectCSS("diagram", `
 .dg-legend .dg-lg-dot.is-off { background: transparent; border: 1.5px dashed var(--text-4, var(--text-3)); }
 .dg-legend .dg-lg-line { width: 22px; height: 0; border-top: 3px solid var(--c); border-radius: 2px; }
 .dg-legend .dg-lg-line.is-ctl { border-top-style: dashed; }
+.dg-legend .dg-lg-line.is-relay { border-top-style: dotted; }
+.dg-legend .dg-lg-chip { width: 16px; height: 11px; border-radius: 3px; background: var(--c); }
 .dg-legend svg { flex: none; }
 @media (prefers-reduced-motion: reduce) {
   html:not([data-motion="full"]) :is(.dg-fp, .dg-pill, .dg-tile > svg.fc-tile) { transition: none; }
@@ -316,6 +344,7 @@ function wideLayout(topo, W, H) {
     const custX = rightX + rW + g1;
     const xb = ox + oW + bus / 2;
     const xr = roomsX + roomsW + lane2 / 2;
+    const xRelay = roomsX - Math.max(10, Math.min(18, bus * 0.3));
     // rooms
     const busY = {};
     G.rooms.forEach((r, i) => {
@@ -391,9 +420,20 @@ function wideLayout(topo, W, H) {
     for (let i = 0; i < G.rooms.length; i++) {
       for (let j = i + 1; j < G.rooms.length; j++) {
         const a = G.rooms[i].id, b = G.rooms[j].id;
-        E(`room:${a}`, `room:${b}`, [{ x: roomsX, y: busY[a] }, { x: xb, y: busY[a] }, { x: xb, y: busY[b] }, { x: roomsX, y: busY[b] }],
+        E(`room:${a}`, `room:${b}`, [{ x: roomsX, y: busY[a] }, { x: xRelay, y: busY[a] }, { x: xRelay, y: busY[b] }, { x: roomsX, y: busY[b] }],
           { x: roomsX, y: busY[a], sx: roomsX }, { x: roomsX, y: busY[b], sx: roomsX }, "data");
       }
+    }
+    if (G.rooms.length > 1) {
+      const ys = G.rooms.map((r) => busY[r.id]);
+      L.relay = { pts: [{ x: xRelay, y: Math.min(...ys) }, { x: xRelay, y: Math.max(...ys) }], stubs: ys.map((y) => [{ x: xRelay, y }, { x: roomsX, y }]) };
+    }
+    // the free slot of the right column, between "Kiểm định" and "Cổng", out to the right edge (the customer
+    // sits level with the gateways, below it)
+    {
+      const top = roomsTop + gateH + 8;
+      const bottom = gwY - 8;
+      if (bottom - top >= 88) L.slot = { x: rightX, y: top, w: Math.max(rW, W - rightX - 6), h: bottom - top };
     }
     const trial = (G.rooms.find((r) => r.trial) || G.rooms[0] || {}).id;
     if (trial && G.gate.length) {
@@ -504,12 +544,17 @@ function narrowLayout(topo, W) {
     E("gateways", g, [{ x: wR, y: wy }, { x: wR, y: wy - 14 }, { x: xr, y: wy - 14 }, { x: xr, y: busY[r.id] }, { x: X1, y: busY[r.id] }],
       { x: wR, y: wy, sx: wR }, { x: X1, y: busY[r.id], sx: X1 }, "req", { arrow: "b", draw: true });
   });
+  const xRelay = (xl + X0) / 2;
   for (let i = 0; i < G.rooms.length; i++) {
     for (let j = i + 1; j < G.rooms.length; j++) {
       const a = G.rooms[i].id, b = G.rooms[j].id;
-      E(`room:${a}`, `room:${b}`, [{ x: X0, y: busY[a] }, { x: xl, y: busY[a] }, { x: xl, y: busY[b] }, { x: X0, y: busY[b] }],
+      E(`room:${a}`, `room:${b}`, [{ x: X0, y: busY[a] }, { x: xRelay, y: busY[a] }, { x: xRelay, y: busY[b] }, { x: X0, y: busY[b] }],
         { x: X0, y: busY[a], sx: X0 }, { x: X0, y: busY[b], sx: X0 }, "data");
     }
+  }
+  if (G.rooms.length > 1) {
+    const ys = G.rooms.map((r) => busY[r.id]);
+    L.relay = { pts: [{ x: xRelay, y: Math.min(...ys) }, { x: xRelay, y: Math.max(...ys) }], stubs: ys.map((y) => [{ x: xRelay, y }, { x: X0, y }]) };
   }
   E("origins", "gateways", [{ x: ox, y: ob }, { x: ox, y: down }, { x: xl, y: down }, { x: xl, y: wcy }, { x: X0, y: wcy }],
     { x: ox, y: ob, sx: ox }, { x: X0, y: wcy, sx: X0 }, "ctl", { draw: true, ctl: true });
@@ -537,7 +582,12 @@ export function createDiagram(host, opts = {}) {
   const dotSvg = SVG("svg", { class: "dg-svg dg-svg--dots", "aria-hidden": "true" });
   const pillLayer = el("div", { class: "dg-pills", "aria-hidden": "true" });
   const labelLayer = el("div", { class: "dg-labels", "aria-hidden": "true" });
-  const canvas = el("div", { class: "dg-canvas" }, groupLayer, edgeSvg, labelLayer, nodeLayer, dotSvg, pillLayer);
+  const relayG = SVG("g");
+  const trailG = SVG("g");
+  edgeSvg.insertBefore(relayG, flowG);
+  edgeSvg.append(trailG);
+  const tileSvg = SVG("svg", { class: "dg-svg dg-svg--tiles", "aria-hidden": "true" });
+  const canvas = el("div", { class: "dg-canvas" }, groupLayer, edgeSvg, labelLayer, nodeLayer, dotSvg, tileSvg, pillLayer);
   const root = el("div", { class: "dg", role: "group", "aria-label": "Sơ đồ hệ thống" }, canvas);
   host.append(root);
 
@@ -551,6 +601,8 @@ export function createDiagram(host, opts = {}) {
   const timers = new Set();
   let lastViews = null;
   let lastTouched = null;
+  let dockNode = null;
+  let onDock = null;
 
   const later = (fn, ms) => {
     const t = setTimeout(() => { timers.delete(t); fn(); }, ms);
@@ -592,7 +644,7 @@ export function createDiagram(host, opts = {}) {
     const head = el("div", { class: "dg-grp-h" }, el("span", { style: { color: categoryOf(kind), display: "inline-flex" } }, glyph(kind, 16)), label,
       extra.sub ? el("span", { class: "dg-grp-sub" }, extra.sub) : null,
       extra.tag ? el("span", { class: "dg-tag" }, el("i"), extra.tag) : null);
-    const g = el("div", { class: ["dg-grp", extra.trial && "is-trial", extra.cluster && "is-cluster"], "aria-hidden": "true" }, head);
+    const g = el("div", { class: ["dg-grp", extra.trial && "is-trial", extra.cluster && "is-cluster", extra.room && "is-room"], "aria-hidden": "true" }, head);
     groupEls.set(gid, g);
     groupLayer.append(g);
   }
@@ -610,7 +662,7 @@ export function createDiagram(host, opts = {}) {
     const G = groupsOf(topo);
     makeGroup("origins", "Kho gốc", "origin", { sub: `Raft, ${G.origins.length} nút`, cluster: true });
     if (G.gate.length) makeGroup("gate", "Kiểm định", "validator");
-    for (const r of G.rooms) makeGroup(`room:${r.id}`, `Phòng ${r.id}`, "room", r.trial ? { trial: true, tag: "phòng thử" } : {});
+    for (const r of G.rooms) makeGroup(`room:${r.id}`, `Phòng ${r.id}`, "room", r.trial ? { trial: true, tag: "phòng thử", room: true } : { room: true });
     makeGroup("gateways", "Cổng", "gateway");
     makeNode(topo.publisher || "publisher", "operator", "publisher", NAME.publisher);
     for (const id of G.origins) makeNode(id, "origin", "origins", id);
@@ -643,7 +695,7 @@ export function createDiagram(host, opts = {}) {
     root.style.setProperty("--dg-fs-grp", `${L.f.grp}px`);
     const height = L.wide ? Math.min(H, L.height) : L.height;
     canvas.style.height = `${height}px`;
-    for (const s of [edgeSvg, dotSvg]) {
+    for (const s of [edgeSvg, dotSvg, tileSvg]) {
       s.setAttribute("width", String(W));
       s.setAttribute("height", String(height));
     }
@@ -672,6 +724,12 @@ export function createDiagram(host, opts = {}) {
       staticG.append(SVG("path", { class: `dg-e${e.ctl ? " is-ctl" : ""}`, d: pathD(e.pts) }));
       if (e.arrow) staticG.append(SVG("path", { class: "dg-head", d: arrowHead(e.arrow === "b" ? e.pts : e.pts.slice().reverse()) }));
     }
+    relayG.replaceChildren();
+    if (L.relay) {
+      relayG.append(SVG("path", { class: "dg-e is-relay", d: pathD(L.relay.pts) }));
+      for (const st of L.relay.stubs) relayG.append(SVG("path", { class: "dg-e is-relay", d: pathD(st) }));
+    }
+    placeDock();
     for (const n of nodes.values()) if (!n.node.hidden) fit(n);
     labelLayer.replaceChildren(...(L.wide ? L.labels : []).map((l) => el("div", { class: "dg-lane-label", style: { left: `${l.x}px`, top: `${l.y}px` } }, l.text)));
   }
@@ -786,6 +844,7 @@ export function createDiagram(host, opts = {}) {
 
   /* ---- flows */
   function clearFlows() {
+    flushChunks();
     for (const a of anims) a.cancel();
     anims.clear();
     for (const t of timers) clearTimeout(t);
@@ -1019,12 +1078,175 @@ export function createDiagram(host, opts = {}) {
     return ctl;
   }
 
+  /* ---- the free slot under "Kiểm định" */
+  function placeDock() {
+    if (!dockNode) return;
+    const b = L && L.slot;
+    if (b) {
+      if (dockNode.parentNode !== canvas) canvas.append(dockNode);
+      dockNode.classList.add("dg-dock");
+      Object.assign(dockNode.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, maxHeight: `${b.h}px` });
+    } else {
+      dockNode.classList.remove("dg-dock");
+      Object.assign(dockNode.style, { left: "", top: "", width: "", maxHeight: "" });
+    }
+    if (onDock) onDock(!!b);
+  }
+  /** Would the slot exist if the canvas were extraH taller (the docked node, placed below, takes that much)? */
+  function wouldDock(extraH) {
+    if (!topo) return false;
+    const L2 = computeLayout(topo, Math.max(320, root.clientWidth), Math.max(260, root.clientHeight + (extraH || 0)));
+    return !!(L2 && L2.slot);
+  }
+  function dock(node, cb) {
+    dockNode = node;
+    onDock = cb || null;
+    if (L) placeDock();
+  }
+
+  /* ---- chunk tiles: one numbered tile per hop, queued, causal (a hop out of a machine waits for the chunk) */
+  const CHUNK_COLOR = { origin: "var(--cat-storage)", peer: "var(--cat-compute)", cross: "var(--cat-network)", upload: "var(--cat-people)" };
+  const cq = [];          // queued jobs
+  const cfly = [];        // tiles in flight
+  const inbound = new Map(); // "<node>:<idx>" → jobs not yet landed there
+  let craf = 0;
+  let lastLaunch = 0;
+  let landCb = null;
+  let relayOn = false;
+
+  const inKey = (node, idx) => `${node}:${idx}`;
+  function addInbound(job) {
+    const k = inKey(job.dst, job.idx);
+    inbound.set(k, (inbound.get(k) || 0) + 1);
+  }
+  function dropInbound(job) {
+    const k = inKey(job.dst, job.idx);
+    const n = (inbound.get(k) || 0) - 1;
+    if (n > 0) inbound.set(k, n); else inbound.delete(k);
+  }
+  function landChunk(job) {
+    dropInbound(job);
+    hit(job.dst);
+    if (landCb) { try { landCb(job); } catch (err) { console.error(err); } }
+  }
+
+  function flushChunks() {
+    for (const f of cfly) { f.tile.remove(); f.trail.remove(); }
+    for (const f of cfly) landChunk(f.job);
+    cfly.length = 0;
+    for (const j of cq.splice(0)) landChunk(j);
+    inbound.clear();
+    for (const p of relayG.children) p.classList.remove("is-hot");
+    trailG.replaceChildren();
+    tileSvg.replaceChildren();
+    if (craf) cancelAnimationFrame(craf);
+    craf = 0;
+  }
+
+  function sendChunks(jobs, o = {}) {
+    if (o.onLand) landCb = o.onLand;
+    const instant = prefersReducedMotion() || document.hidden || !L;
+    for (const job of jobs) {
+      if (instant) { landChunk(job); continue; }
+      job.qAt = performance.now();
+      addInbound(job);
+      cq.push(job);
+    }
+    if (instant) return;
+    // a long backlog: land the oldest hops inside a room first, then anything
+    if (cq.length > 160) {
+      for (let i = 0; i < cq.length && cq.length > 120; ) {
+        if (cq[i].kind === "peer") landChunk(cq.splice(i, 1)[0]);
+        else i += 1;
+      }
+      while (cq.length > 160) landChunk(cq.shift());
+    }
+    if (!craf && cq.length) craf = requestAnimationFrame(chunkTick);
+  }
+
+  function launchChunk(job, now) {
+    const pts = route(job.src, job.dst);
+    if (!pts || pts.length < 2) { landChunk(job); return; }
+    const kind = CHUNK_COLOR[job.kind] ? job.kind : "peer";
+    const color = CHUNK_COLOR[kind];
+    const cross = kind === "cross";
+    const trail = SVG("path", { class: `dg-ctrail${cross ? " is-cross" : ""}`, d: pathD(pts), style: `stroke: ${color}` });
+    trailG.append(trail);
+    const len = trail.getTotalLength() || 1;
+    trail.style.strokeDasharray = `${len} ${len}`;
+    trail.style.strokeDashoffset = String(len);
+    const label = job.idx === null || job.idx === undefined ? "" : String(job.idx);
+    const w = (cross ? 8 : 6) + Math.max(2, label.length) * (cross ? 8 : 7);
+    const h = cross ? 22 : 18;
+    const tile = SVG("g", { class: `dg-ct${cross ? " is-cross" : ""}`, transform: `translate(${pts[0].x} ${pts[0].y})` },
+      SVG("rect", { x: -w / 2, y: -h / 2, width: w, height: h, rx: 4, style: `stroke: ${color}` }));
+    if (label) { const t = SVG("text", { style: `fill: ${color}` }); t.textContent = label; tile.append(t); }
+    tileSvg.append(tile);
+    const D = cross ? Math.max(1400, Math.min(2200, 900 + len)) : kind === "peer" ? Math.max(900, Math.min(1300, 650 + len * 1.4)) : Math.max(950, Math.min(1700, 550 + len));
+    if (cross) {
+      for (const p of relayG.children) p.classList.add("is-hot");
+      clearTimeout(relayG._t);
+      relayG._t = later(() => { for (const p of relayG.children) p.classList.remove("is-hot"); }, D + 600);
+    }
+    cfly.push({ job, trail, tile, len, t0: now, D, cross });
+  }
+
+  function ready(job, now) {
+    if (job.kind === "origin" || job.kind === "upload") return true;
+    // the source must hold the chunk first (its own inbound hop has landed), unless it waited too long
+    return !inbound.has(inKey(job.src, job.idx)) || now - job.qAt > 4000;
+  }
+
+  function chunkTick(now) {
+    craf = 0;
+    if (!L) return;
+    const backlog = cq.length;
+    const gap = backlog > 60 ? 50 : backlog > 20 ? 110 : 200;
+    const cap = backlog > 60 ? 22 : 16;
+    if (now - lastLaunch >= gap) {
+      for (let i = 0; i < cq.length && cfly.length < cap; i++) {
+        const job = cq[i];
+        if (!ready(job, now)) continue;
+        cq.splice(i, 1);
+        lastLaunch = now;
+        launchChunk(job, now);
+        break;  // one launch per gap keeps a burst readable
+      }
+    }
+    for (let i = cfly.length - 1; i >= 0; i--) {
+      const f = cfly[i];
+      const k = Math.min(1, (now - f.t0) / f.D);
+      const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      const pt = f.trail.getPointAtLength(f.len * e);
+      f.tile.setAttribute("transform", `translate(${pt.x.toFixed(1)} ${pt.y.toFixed(1)})`);
+      f.trail.style.strokeDashoffset = String(f.len * (1 - e));
+      if (k >= 1) {
+        cfly.splice(i, 1);
+        f.tile.remove();
+        f.trail.classList.add("is-out");
+        later(() => f.trail.remove(), f.cross ? 1800 : 950);
+        landChunk(f.job);
+      }
+    }
+    if (cq.length || cfly.length) craf = requestAnimationFrame(chunkTick);
+  }
+
+  function setRelay(on) {
+    relayOn = !!on;
+    root.classList.toggle("is-relay", relayOn);
+  }
+
   return {
     root,
     setTopology,
     relayout,
     paint,
     play,
+    sendChunks,
+    setRelay,
+    dock,
+    wouldDock,
+    get chunksBusy() { return cq.length + cfly.length; },
     setSelected,
     clearFlows,
     has: (id) => nodes.has(id),
@@ -1037,26 +1259,24 @@ export function createDiagram(host, opts = {}) {
 
 /* ----------------------------------------------------------------- legend */
 
-/** The small key under the diagram: version dots, tile categories, flow colours. */
-export function legend(currentVersion, versionColor) {
+/** The small key under the diagram: version dots, the moving chunk tiles by where they come from, flow colours. */
+export function legend(currentVersion, versionColor, opts = {}) {
   const item = (mark, text) => el("span", { class: "dg-lg" }, mark, text);
   const sep = () => el("span", { class: "dg-lg-sep", "aria-hidden": "true" });
-  const tile = (kind) => nodeIcon(kind, 16);
+  const chip = (c) => el("i", { class: "dg-lg-chip", style: { "--c": c } });
   return [
     item(el("i", { class: "dg-lg-dot", style: { "--c": versionColor(currentVersion) } }), currentVersion ? `v${currentVersion} hiện hành` : "Bản hiện hành"),
     item(el("i", { class: "dg-lg-dot", style: { "--c": "var(--text-3)" } }), "Bản khác"),
     item(el("span", { style: { color: "var(--text)", display: "inline-flex" } }, glyph("crown", 14)), "Trưởng"),
     sep(),
-    item(tile("origin"), "Kho gốc"),
-    item(tile("machine"), "Máy"),
-    item(tile("app"), "Máy chạy trợ lý"),
-    item(tile("gateway"), "Cổng"),
-    item(tile("validator"), "Kiểm định"),
-    item(tile("customer"), "Người"),
+    item(chip("var(--cat-people)"), "Khối tải lên"),
+    item(chip("var(--cat-storage)"), "Từ kho gốc"),
+    item(chip("var(--cat-compute)"), "Trong phòng"),
+    item(chip("var(--cat-network)"), "Giữa hai phòng"),
     sep(),
-    item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-data)" } }), "Dữ liệu"),
     item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-req)" } }), "Câu hỏi"),
     item(el("i", { class: "dg-lg-line is-ctl", style: { "--c": "var(--dg-ctl)" } }), "Raft, điều khiển"),
     item(el("i", { class: "dg-lg-line", style: { "--c": "var(--dg-rev)" } }), "Thu hồi"),
-  ];
+    opts.relay ? item(el("i", { class: "dg-lg-line is-relay", style: { "--c": "var(--cat-network)" } }), "Relay liên phòng: bật") : null,
+  ].filter(Boolean);
 }

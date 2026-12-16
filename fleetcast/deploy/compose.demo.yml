@@ -39,6 +39,10 @@ services:
       FLEETCAST_EVAL_PARALLEL: ${FLEETCAST_EVAL_PARALLEL:-2}
 
   dashboard:
+    # read-only, only for the model's name on the Thành phần page (GGUF header)
+    volumes:
+      - ./models:/models:ro
     environment:
+      FLEETCAST_MODEL_FILE: /models/model.gguf
       FLEETCAST_EVAL_PROFILE: ${FLEETCAST_EVAL_PROFILE:-demo}
       FLEETCAST_DEMO_WEIGHTS_MB: ${FLEETCAST_DEMO_WEIGHTS_MB:-64}

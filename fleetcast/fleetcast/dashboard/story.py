@@ -50,6 +50,7 @@ LATE_GAP = 1.0  # s: a consequence too late for its beat joins the last beat wit
 STALL_SHOWN = 1.5  # s without a new chunk before a waiting machine gets the "đứng yên" arrows
 STALL_WORDS = "1,5 giây"
 VOTE_KINDS = {"vote-yes", "vote-wait", "vote-no", "prepare"}
+PRIVATE_MSG_KEYS = ("say", "ks", "of", "_idx")  # message fields only the timeline lines use
 CARRY_STOPS = {
     "fault",
     "decide",
@@ -76,12 +77,52 @@ STATE_WORDS = {
 }
 
 
+CMD_WORDS = {  # Raft commands, in words (never the command's code name)
+    "noop": "mục mở đầu nhiệm kỳ",
+    "members": "phân công trưởng phòng",
+    "create_version": "ghi nhận phiên bản",
+    "set_trial": "đưa bản vào phòng thử",
+    "approve": "duyệt tay",
+    "verdict": "phán quyết",
+    "revoke": "thu hồi",
+    "tpc_start": "mở rào sẵn sàng",
+    "tpc_decide": "quyết định của rào",
+    "unquarantine": "gỡ cách ly",
+}
+
+
 def _v(version: Any) -> str:
     return f"v{version}" if version else "?"
 
 
+def _of(version: Any) -> str:
+    """" của v3" (nothing when the version is unknown)."""
+    return f" của {_v(version)}" if version else ""
+
+
 def _idx(lo: int, hi: int) -> str:
     return f"#{lo}" if lo == hi else f"#{lo}–#{hi}"
+
+
+def _at(index: Any) -> str:
+    """Where Raft decided something, for a timeline line: " (Raft chốt ở mục #12)"."""
+    return f" (Raft chốt ở mục #{index})" if index else ""
+
+
+def _cmd(cmd: str) -> str:
+    return CMD_WORDS.get(cmd, cmd)
+
+
+def _chunks(n: int, ks: list[int] | None, total: int) -> str:
+    """Chunks of one transfer: "khối 4/9", "khối 4, 5, 7 trong 9 khối", "6/9 khối" or "6 khối"."""
+    ks = sorted(set(ks or []))
+    if total and ks and len(ks) == n:
+        if n == 1:
+            return f"khối {ks[0]}/{total}"
+        if n <= 4:
+            return f"khối {', '.join(str(k) for k in ks)} trong {total} khối"
+        return f"{n}/{total} khối"
+    return f"{n} khối"
 
 
 def _reason(text: str) -> str:
@@ -122,8 +163,11 @@ class Story:
         snapshot: dict[str, dict[str, Any]] | None = None,
         version_of: Callable[[str], int | None] | None = None,
         pace: str = "normal",
+        place_of: Callable[[str], tuple[int, int] | None] | None = None,
     ) -> None:
         self.version_of = version_of or (lambda digest: None)
+        # chunk hash -> (its number in its version's manifest, from 1; the manifest's chunk count)
+        self.place_of = place_of or (lambda digest: None)
         self.pace = pace
         self.items: list[dict[str, Any]] = []
         self.steps: list[dict[str, Any]] = []
@@ -375,21 +419,42 @@ class Story:
             f"elect:{term}",
             "anchor",
             stage=0,
-            msgs=[self._msg(node, others, f"RequestVote · nhiệm kỳ {term}", "raft", 0)],
-            changes=[(node, {"role": "candidate", "term": term}, f"ứng cử nhiệm kỳ {term}")],
+            msgs=[
+                self._msg(
+                    node,
+                    others,
+                    f"RequestVote · nhiệm kỳ {term}",
+                    "raft",
+                    0,
+                    say=("", f"{{src}} xin phiếu bầu leader Raft (nhiệm kỳ {term})"),
+                )
+            ],
+            changes=[
+                (
+                    node,
+                    {"role": "candidate", "term": term},
+                    f"Ứng cử leader Raft nhiệm kỳ {term}, xin phiếu các nút kho gốc khác",
+                )
+            ],
             info={"what": "election", "node": node, "term": term},
         )
 
     def _on_raft_vote(self, node: str, e: dict[str, Any], t: float) -> None:
         term, granted, cand = int(e.get("term") or 0), bool(e.get("granted")), str(e.get("candidate") or "")
         label = "bầu cho" if granted else "từ chối"
+        heard = "{src} bầu mình làm leader" if granted else "{src} từ chối bầu mình"
+        note = (
+            f"Bầu {cand} làm leader Raft (nhiệm kỳ {term})"
+            if granted
+            else f"Từ chối bầu {cand} (nhiệm kỳ {term})"
+        )
         self._item(
             t,
             f"elect:{term}",
             "follow",
             stage=0,
-            msgs=[self._msg(node, cand, label, "vote-yes" if granted else "vote-no", 1)],
-            notes=[(node, f"{label} {cand} (nhiệm kỳ {term})")],
+            msgs=[self._msg(node, cand, label, "vote-yes" if granted else "vote-no", 1, say=("", heard))],
+            notes=[(node, note)],
             info={"what": "vote", "node": node, "candidate": cand, "granted": granted},
         )
 
@@ -401,7 +466,9 @@ class Story:
             f"elect:{term}",
             "follow",
             stage=1,
-            changes=[(node, {"role": "leader", "term": term}, f"thành leader Raft (nhiệm kỳ {term})")],
+            changes=[
+                (node, {"role": "leader", "term": term}, f"Thắng cử: thành leader Raft (nhiệm kỳ {term})")
+            ],
             info={"what": "leader", "node": node, "term": term},
         )
 
@@ -416,7 +483,7 @@ class Story:
                 (
                     node,
                     {"role": "follower", "term": term},
-                    f"nhận AppendEntries của {leader}: theo leader mới (nhiệm kỳ {term})",
+                    f"Nhận {leader} làm leader Raft mới (nhiệm kỳ {term})",
                 )
             ],
             info={"what": "follow"},
@@ -434,7 +501,7 @@ class Story:
                 (
                     node,
                     {"role": str(e.get("role") or "follower"), "term": int(e.get("term") or 0)},
-                    "thôi làm leader",
+                    "Thôi làm leader Raft",
                 )
             ],
         )
@@ -450,30 +517,31 @@ class Story:
         """(phase key, short words) of a Raft entry."""
         txid = result.get("txid")
         if result.get("duplicate") or result.get("unchanged"):
-            return "", f"{cmd} trùng, không đổi gì"
+            return "", f"{_cmd(cmd)} lặp lại, không đổi gì"
         if cmd == "noop":
-            return "", "entry rỗng của leader mới"
+            return "", "mục mở đầu nhiệm kỳ của leader mới"
         if cmd == "members":
-            return "members", f"trưởng phòng {result.get('group')} = {result.get('leader') or '—'}"
+            return "members", f"trưởng phòng {result.get('group')} là {result.get('leader') or 'chưa có ai'}"
         if cmd == "create_version":
-            return f"create:{version}", f"ghi {_v(version)} (đã tải lên)"
+            return f"create:{version}", f"ghi nhận {_v(version)} đã tải lên kho gốc"
         if cmd == "set_trial":
-            return f"trial:{version}", f"{_v(version)} vào phòng thử"
+            return f"trial:{version}", f"đưa {_v(version)} vào phòng thử"
         if cmd == "approve":
             return f"approve:{version}", f"duyệt tay {_v(version)}"
         if cmd == "verdict":
-            word = "ĐẠT" if result.get("verdict") == "pass" else "TRƯỢT = cờ thu hồi"
-            return f"verdict:{version}", f"phán quyết {_v(version)} {word}"
+            word = "ĐẠT, được duyệt" if result.get("verdict") == "pass" else "TRƯỢT, bị thu hồi"
+            return f"verdict:{version}", f"{_v(version)} {word}"
         if cmd == "revoke":
-            return f"verdict:{version}", f"cờ thu hồi {_v(version)}"
+            return f"verdict:{version}", f"thu hồi {_v(version)}"
         if cmd == "tpc_start":
-            return f"tpc:{txid}", f"mở rào {txid}"
+            return f"tpc:{txid}", f"mở rào hỏi sẵn sàng cho {_v(version)}"
         if cmd == "tpc_decide":
-            word = "CHỐT" if result.get("decision") == "commit" else "HỦY"
-            return f"decide:{txid}", f"{word} {_v(version)}"
+            if result.get("decision") == "commit":
+                return f"decide:{txid}", f"CHỐT {_v(version)} làm bản hiện hành"
+            return f"decide:{txid}", f"HỦY rào của {_v(version)}, giữ bản đang chạy"
         if cmd == "unquarantine":
             return f"unquar:{result.get('node')}", f"gỡ cách ly {result.get('node')}"
-        return "", cmd
+        return "", _cmd(cmd)
 
     def _on_raft_commit(self, node: str, e: dict[str, Any], t: float) -> None:
         index = e.get("index")
@@ -483,7 +551,7 @@ class Story:
         cmd = str(e.get("cmd") or "")
         version = e.get("version") or result.get("version")
         if e.get("rejected"):
-            words, ph_key = f"{cmd} bị từ chối", ""
+            words, ph_key = f"lệnh {_cmd(cmd)} bị từ chối", ""
         else:
             ph_key, words = self._entry(cmd, result, version)
         entry_text = f"#{index} {words}"
@@ -507,7 +575,13 @@ class Story:
             prev_room_leader = (
                 self.room_leader.get(str(result.get("group") or ""), "") if cmd == "members" else ""
             )
-            changes = [(leader, {"commit": index, "entry": entry_text}, f"commit {entry_text}")]
+            changes = [
+                (
+                    leader,
+                    {"commit": index, "entry": entry_text},
+                    f"Chốt mục #{index} (đa số đã chép): {words}",
+                )
+            ]
             changes += self._raft_effects(cmd, result, version, index, t)
             if cmd == "tpc_decide":
                 self.decision_tx[index] = str(result.get("txid") or "")
@@ -538,7 +612,9 @@ class Story:
             "anchor" if catching_up else "follow",
             stage=1,
             msgs=[msg] if msg else [],
-            changes=[(node, {"commit": index, "entry": entry_text}, f"ghi và áp dụng {entry_text}")],
+            changes=[
+                (node, {"commit": index, "entry": entry_text}, f"Chép và áp dụng mục #{index}: {words}")
+            ],
             info={"what": "apply", "index": index, "node": node} if catching_up else {},
         )
 
@@ -554,31 +630,50 @@ class Story:
             self.raft_cmd[index]["prev_live"] = self.group_live.get(group)
             self.group_live[group] = live
             if old and old != leader and old in self.model:
-                out.append((old, {"lead": False}, f"không còn là trưởng phòng (Raft #{index})"))
+                text = f"Bị thay chức trưởng phòng {group} bằng {leader}{_at(index)}"
+                out.append((old, {"lead": False}, text))
             if leader in self.model:
-                out.append((leader, {"lead": True}, f"được Raft #{index} giao làm trưởng phòng {group}"))
+                out.append((leader, {"lead": True}, f"Được giao làm trưởng phòng {group}{_at(index)}"))
         elif cmd == "tpc_decide":
             for q in result.get("quarantined") or []:
                 if q in self.model:
-                    out.append((q, {"quar": True}, f"bị cách ly (Raft #{index})"))
+                    out.append((q, {"quar": True}, f"Bị cách ly để không chặn cả đội{_at(index)}"))
         elif cmd == "unquarantine":
             target = str(result.get("node") or "")
             if target in self.model:
-                out.append((target, {"quar": False}, f"được gỡ cách ly (Raft #{index})"))
+                out.append((target, {"quar": False}, f"Được gỡ cách ly{_at(index)}"))
         return out
 
     # --------------------------------------------------------- room leaders --
     def _on_leader_follow(self, node: str, e: dict[str, Any], t: float) -> None:
         leader, index, via = str(e.get("leader") or ""), int(e.get("assign_index") or 0), e.get("via")
         ph = self.raft_ph.get(index, "members")
+        room = self.room_of.get(node, "")
         if via == "heartbeat" and leader != node:
-            msg = self._msg(leader, node, f"nhịp tim trưởng phòng #{index}", "room", 3)
+            msg = self._msg(
+                leader,
+                node,
+                f"nhịp tim trưởng phòng #{index}",
+                "room",
+                3,
+                say=(f"Gửi nhịp tim trưởng phòng {room} cho {{to}}", ""),
+            )
         else:
-            msg = self._msg(self._leader(), node, f"trưởng phòng {leader} (#{index})", "room", 3)
+            msg = self._msg(
+                self._leader(),
+                node,
+                f"trưởng phòng {leader} (#{index})",
+                "room",
+                3,
+                say=(
+                    f"Báo {{to}}: trưởng phòng {room} là {leader}",
+                    f"Được kho gốc {{src}} báo: trưởng phòng là {leader}",
+                ),
+            )
         text = (
-            f"theo trưởng phòng {leader} (Raft #{index})"
+            f"Nhận {leader} làm trưởng phòng {room}{_at(index)}"
             if leader != node
-            else f"biết mình là trưởng phòng (Raft #{index})"
+            else f"Bắt đầu làm trưởng phòng {room}{_at(index)}"
         )
         cmd_t = float((self.raft_cmd.get(index) or {}).get("t", t))
         cls = "note" if self.fault_t.get(node, -1.0) > cmd_t else "follow"  # learnt after a restart
@@ -591,7 +686,11 @@ class Story:
                 "",
                 "note",
                 notes=[
-                    (node, f"bỏ qua phân công cũ #{e.get('assign_index')} (đã biết #{e.get('my_index')})")
+                    (
+                        node,
+                        f"Bỏ qua phân công trưởng phòng cũ ở mục #{e.get('assign_index')}: "
+                        f"đã biết mục mới hơn #{e.get('my_index')}",
+                    )
                 ],
             )
 
@@ -604,7 +703,7 @@ class Story:
                 (
                     node,
                     {"lead": False},
-                    f"nhường trưởng phòng cho {e.get('successor')} (#{e.get('assign_index')})",
+                    f"Nhường chức trưởng phòng cho {e.get('successor')}{_at(e.get('assign_index'))}",
                 )
             ],
         )
@@ -613,17 +712,17 @@ class Story:
     def _on_chunk_stored(self, node: str, e: dict[str, Any], t: float) -> None:
         if not e.get("ok", True):
             return
-        source = str(e.get("source") or "")
+        source, digest = str(e.get("source") or ""), str(e.get("hash") or "")
         try:
-            version = int(self.version_of(str(e.get("hash") or "")) or 0)
+            version = int(self.version_of(digest) or 0)
         except Exception:  # noqa: BLE001 - the story must never break event delivery
             version = 0
         size = int(e.get("bytes") or 0)
-        if source == "publisher" and (node, str(e.get("hash") or "")) in self.repairing:
-            self.repairing.discard((node, str(e.get("hash") or "")))
+        if source == "publisher" and (node, digest) in self.repairing:
+            self.repairing.discard((node, digest))
             return  # the leader's re-replication, told by chunk_repair_copy
         if source == "publisher":
-            item = self._edge(t, PUBLISHER, node, version, size, "upload", "upload", "anchor")
+            item = self._edge(t, PUBLISHER, node, version, size, "upload", "upload", "anchor", digest=digest)
             pub = self.model[PUBLISHER]
             pub["sent"] = int(pub.get("sent") or 0) + 1
             item["changes"] = [(PUBLISHER, {"sent": pub["sent"], "stage": "tải khối lên kho gốc"}, "")]
@@ -635,20 +734,22 @@ class Story:
         src = self._peer_room_leader(node) if source == PUSH else source
         if src not in self.model:
             return
-        self._edge(t, src, node, version, size, "chunk", "flow", "flow", push=source == PUSH)
+        self._edge(t, src, node, version, size, "chunk", "flow", "flow", push=source == PUSH, digest=digest)
 
     def _on_chunk_served(self, node: str, e: dict[str, Any], t: float) -> None:
         to = str(e.get("to") or "")
         if node not in self.topology["origins"] or to not in self.model or to in self.topology["origins"]:
             return  # (origin to origin: a repair copy, told by chunk_repair_copy)
+        digest = str(e.get("hash") or "")
         try:
-            version = int(self.version_of(str(e.get("hash") or "")) or 0)
+            version = int(self.version_of(digest) or 0)
         except Exception:  # noqa: BLE001
             version = 0
+        size = int(e.get("bytes") or 0)
         if to == self.topology["validator"]:
-            self._edge(t, node, to, version, int(e.get("bytes") or 0), "read", "read", "anchor")
+            self._edge(t, node, to, version, size, "read", "read", "anchor", digest=digest)
         else:
-            self._edge(t, node, to, version, int(e.get("bytes") or 0), "chunk", "flow", "flow")
+            self._edge(t, node, to, version, size, "chunk", "flow", "flow", digest=digest)
 
     def _on_chunk_repair_copy(self, node: str, e: dict[str, Any], t: float) -> None:
         src, to, digest = str(e.get("src") or ""), str(e.get("to") or ""), str(e.get("hash") or "")
@@ -661,12 +762,12 @@ class Story:
             version = int(self.version_of(digest) or 0)
         except Exception:  # noqa: BLE001
             version = 0
-        self._edge(t, src, to, version, int(e.get("bytes") or 0), "repair", "repair", "anchor")
+        self._edge(t, src, to, version, int(e.get("bytes") or 0), "repair", "repair", "anchor", digest=digest)
 
     def _on_chunk_repair(self, node: str, e: dict[str, Any], t: float) -> None:
         lost = int(e.get("lost") or 0)
         if lost:
-            self._item(t, "", "note", notes=[(node, f"{lost} khối không còn bản nào trên kho gốc")])
+            self._item(t, "", "note", notes=[(node, f"Mất hẳn {lost} khối: không còn bản nào trên kho gốc")])
 
     def _edge(
         self,
@@ -679,6 +780,7 @@ class Story:
         ph: str,
         cls: str,
         push: bool = False,
+        digest: str = "",
     ) -> dict[str, Any]:
         key = (int(t / BUCKET), src, dst, version, mk)
         item = self.edges.get(key)
@@ -704,7 +806,22 @@ class Story:
             m["bytes"] += size
             if push:
                 m["push"] = True
+            place = self._place(digest) if digest else None
+            if place is not None:
+                # the chunk's number in its manifest, for the timeline ("khối 4/9"); dropped from the
+                # messages the story returns
+                m["ks"] = [*m.get("ks", []), place[0]]
+                m["of"] = place[1]
         return item
+
+    def _place(self, digest: str) -> tuple[int, int] | None:
+        try:
+            place = self.place_of(digest)
+        except Exception:  # noqa: BLE001 - the story must never break event delivery
+            return None
+        if not place or not place[0] or not place[1]:
+            return None
+        return int(place[0]), int(place[1])
 
     def _on_publish(self, node: str, e: dict[str, Any], t: float) -> None:
         version, chunks = int(e.get("version") or 0), int(e.get("chunks") or 0)
@@ -719,7 +836,13 @@ class Story:
             stage=0,
             msgs=[
                 self._msg(
-                    PUBLISHER, node, f"manifest {_v(version)} đã ký · {chunks} khối", "op", 0, v=version
+                    PUBLISHER,
+                    node,
+                    f"manifest {_v(version)} đã ký · {chunks} khối",
+                    "op",
+                    0,
+                    v=version,
+                    say=("", f"Nhận manifest đã ký của {_v(version)} ({chunks} khối) từ người phát hành"),
                 )
             ],
             changes=[
@@ -730,7 +853,7 @@ class Story:
                         "stage": f"gửi manifest {_v(version)}",
                         "sent": self.model[PUBLISHER].get("sent", 0),
                     },
-                    f"gửi manifest {_v(version)} ({chunks} khối) cho leader {node}",
+                    f"Gửi manifest đã ký của {_v(version)} ({chunks} khối) cho leader Raft {node}",
                 )
             ],
             info={"what": "publish", "version": version, "chunks": chunks, "node": node},
@@ -741,7 +864,7 @@ class Story:
             t,
             f"fault:{t}",
             "anchor",
-            changes=[(PUBLISHER, {"stage": "đứt kết nối"}, "đứt kết nối giữa lúc tải lên")],
+            changes=[(PUBLISHER, {"stage": "đứt kết nối"}, "Mất kết nối giữa lúc tải lên")],
             info={
                 "what": "fault",
                 "kind": "upload_interrupted",
@@ -775,7 +898,8 @@ class Story:
             dl = self.model.get(node, {}).get("dl") or {}
             total = dl.get("total") or 0
             patch = {"dl": {"v": version, "have": total, "total": total} if total else None}
-            self._item(t, "", "note", changes=[(node, patch, f"đủ khối {_v(version)}")])
+            got = f"{total}/{total} khối" if total else "khối"
+            self._item(t, "", "note", changes=[(node, patch, f"Đã đủ {got}{_of(version)}")])
 
     def _on_app_load(self, node: str, e: dict[str, Any], t: float) -> None:
         version, role = e.get("version"), e.get("role")
@@ -784,16 +908,25 @@ class Story:
                 t,
                 f"trialload:{version}",
                 "anchor",
-                changes=[(node, {"trial": version}, f"nạp {_v(version)} bên cạnh bản đang chạy để thử")],
+                changes=[
+                    (node, {"trial": version}, f"Nạp {_v(version)} chạy song song với bản hiện tại để thử")
+                ],
                 info={"what": "trialload", "node": node, "version": version},
             )
         else:
-            self._item(t, "", "note", notes=[(node, f"nạp sẵn {_v(version)} (chưa phục vụ người dùng)")])
+            text = {
+                "active": f"Nạp {_v(version)} và bắt đầu trả lời khách",
+                "restart": f"Nạp lại {_v(version)} sau khi khởi động",
+            }.get(str(role), f"Nạp sẵn {_v(version)} bên cạnh bản đang chạy, chưa trả lời khách")
+            self._item(t, "", "note", notes=[(node, text)])
 
     def _on_app_unload(self, node: str, e: dict[str, Any], t: float) -> None:
         version = e.get("version")
         patch = {"trial": 0} if self.model.get(node, {}).get("trial") == version else {}
-        self._item(t, f"revoked:{version}", "follow", changes=[(node, patch, f"gỡ {_v(version)}")])
+        why = {"revoked": " vì bị thu hồi", "retention": " khỏi ứng dụng vì đã có bản mới hơn"}.get(
+            str(e.get("reason") or ""), ""
+        )
+        self._item(t, f"revoked:{version}", "follow", changes=[(node, patch, f"Gỡ {_v(version)}{why}")])
 
     def _on_version_switch(self, node: str, e: dict[str, Any], t: float) -> None:
         old, new, index, reason = e.get("from"), e.get("to"), e.get("raft_index"), e.get("reason")
@@ -803,13 +936,27 @@ class Story:
             patch["dl"] = None
         if state.get("trial") == new:
             patch["trial"] = 0
-        text = f"chuyển sang {_v(new)} (Raft #{index})" + (f", thôi {_v(old)}" if old else "")
+        if self.app_of.get(node):
+            switch = f"chuyển sang {_v(new)} và trả lời khách bằng {_v(new)}"
+        else:
+            switch = f"chuyển sang {_v(new)}" + (f", thay {_v(old)}" if old else "")
         txid = self.decision_tx.get(int(index or 0), "")
         if reason == "commit" and txid:
             patch["tpc"] = {"tx": txid, "v": new, "st": "done"}  # the card shows the barrier that chose it
+            text = f"C{switch[1:]}{_at(index)}"
             self._item(t, f"bcast:{txid}", "follow", stage=1, changes=[(node, patch, text)])
         else:
-            msg = self._msg(self._leader(), node, f"{_v(new)} hiện hành #{index}", "sync", 0, v=new)
+            # missed the decision (off, cut or late): asked Raft what is current
+            text = f"Bắt kịp: Raft đã chốt {_v(new)} ở mục #{index}, {switch}"
+            msg = self._msg(
+                self._leader(),
+                node,
+                f"{_v(new)} hiện hành #{index}",
+                "sync",
+                0,
+                v=new,
+                say=(f"Báo {{to}}: {_v(new)} là bản hiện hành (mục #{index})", ""),
+            )
             self._item(
                 t,
                 f"catchup:{node}",
@@ -828,7 +975,15 @@ class Story:
             patch["dl"] = None
         if (state.get("tpc") or {}).get("v") == version:
             patch["tpc"] = None
-        msg = self._msg(self._leader(), node, f"cờ thu hồi {_v(version)} #{index}", "revoke", 0, v=version)
+        msg = self._msg(
+            self._leader(),
+            node,
+            f"cờ thu hồi {_v(version)} #{index}",
+            "revoke",
+            0,
+            v=version,
+            say=(f"Báo {{to}}: {_v(version)} đã bị thu hồi", ""),
+        )
         late = node in self.restarted
         self._item(
             t,
@@ -839,7 +994,7 @@ class Story:
                 (
                     node,
                     patch,
-                    f"nhận cờ thu hồi {_v(version)} (Raft #{index}), xoá khối chỉ {_v(version)} dùng",
+                    f"Nhận tin {_v(version)} bị thu hồi (mục #{index}): xoá các khối chỉ {_v(version)} dùng",
                 )
             ],
             info={"what": "revoked", "node": node, "version": version, "index": index, "late": late},
@@ -854,14 +1009,17 @@ class Story:
                 notes=[
                     (
                         node,
-                        f"từ chối lùi về {_v(e.get('offered'))} "
-                        f"(#{e.get('offered_index')} < #{e.get('active_index')})",
+                        f"Từ chối quay về {_v(e.get('offered'))}: bản đang chạy được chốt sau "
+                        f"(mục #{e.get('active_index')}, còn {_v(e.get('offered'))} "
+                        f"ở mục #{e.get('offered_index')})",
                     )
                 ],
             )
 
     def _on_chunk_rejected(self, node: str, e: dict[str, Any], t: float) -> None:
-        self._item(t, "", "note", changes=[(node, {}, f"loại một khối sai hash từ {e.get('source')}")])
+        source = str(e.get("source") or "")
+        who = {ORIGIN: "kho gốc", PUSH: "trưởng phòng"}.get(source, source)
+        self._item(t, "", "note", changes=[(node, {}, f"Loại một khối hỏng từ {who}: mã băm không khớp")])
 
     def _on_quarantine(self, node: str, e: dict[str, Any], t: float) -> None:
         self._item(
@@ -872,7 +1030,7 @@ class Story:
                 (
                     node,
                     {"quar": bool(e.get("on"))},
-                    "biết mình bị cách ly" if e.get("on") else "biết mình hết bị cách ly",
+                    "Được báo: mình đang bị cách ly" if e.get("on") else "Được báo: mình hết bị cách ly",
                 )
             ],
         )
@@ -895,11 +1053,7 @@ class Story:
                 stage=0,
                 msgs=[self._msg(validator, node, "", "eval", 0, v=version, n=0)],
                 changes=[
-                    (
-                        validator,
-                        {"v": version, "stage": f"hỏi bộ đề {_v(version)}"},
-                        f"hỏi {node} bộ đề cố định của {_v(version)}",
-                    )
+                    (validator, {"v": version, "stage": f"hỏi bộ đề {_v(version)}"}, "")
                 ],
                 info={"what": "eval", "version": version},
             )
@@ -915,7 +1069,18 @@ class Story:
         )
         hosts = sorted(self.eval_hosts.get(version) or [])
         if total and answered >= total and hosts:
-            msgs = [self._msg(h, node, f"{answered} câu trả lời", "eval-reply", 1, v=version) for h in hosts]
+            msgs = [
+                self._msg(
+                    h,
+                    node,
+                    f"{answered} câu trả lời",
+                    "eval-reply",
+                    1,
+                    v=version,
+                    say=(f"Gửi {answered} câu trả lời bộ đề của {_v(version)} cho {{to}}", ""),
+                )
+                for h in hosts
+            ]
             self._item(
                 t,
                 f"eval:{version}",
@@ -926,7 +1091,7 @@ class Story:
                     (
                         node,
                         {"v": version, "stage": f"có {answered}/{total} câu trả lời"},
-                        f"nhận đủ {answered}/{total} câu trả lời của {_v(version)}",
+                        f"Nhận đủ {answered}/{total} câu trả lời bộ đề của {_v(version)}",
                     )
                 ],
                 info={
@@ -946,7 +1111,7 @@ class Story:
                     (
                         node,
                         {"v": version, "stage": f"chờ phòng thử nạp {_v(version)}"},
-                        f"hỏi bộ đề {_v(version)}: phòng thử chưa trả lời ({answered}/{total})",
+                        f"Hỏi bộ đề của {_v(version)}: phòng thử chưa trả lời ({answered}/{total} câu)",
                     )
                 ],
             )
@@ -961,7 +1126,7 @@ class Story:
                 (
                     node,
                     {"v": version, "stage": f"đã đọc gói {_v(version)}"},
-                    f"đọc xong gói {_v(version)} ({e.get('kind')}) từ kho gốc",
+                    f"Đọc xong gói {_v(version)} ({e.get('kind')}) từ kho gốc",
                 )
             ],
             info={"what": "review", "version": version, "kind": e.get("kind")},
@@ -974,13 +1139,17 @@ class Story:
             f"judge:{version}",
             "anchor",
             stage=0,
-            msgs=[self._msg(node, JUDGE, f"chấm {cases} mục", "judge", 0, v=version)],
+            msgs=[self._msg(node, JUDGE, f"chấm {cases} mục", "judge", 0, v=version, say=("", ""))],
             changes=[
-                (node, {"stage": f"gửi giám khảo {cases} mục"}, f"gửi giám khảo {name} chấm {_v(version)}"),
+                (
+                    node,
+                    {"stage": f"gửi giám khảo {cases} mục"},
+                    f"Gửi giám khảo {name} chấm {cases} câu trả lời của {_v(version)}",
+                ),
                 (
                     JUDGE,
                     {"name": name, "v": version, "stage": f"đang chấm {_v(version)}", "verdict": ""},
-                    f"chấm {_v(version)}: {cases} mục",
+                    f"Nhận {cases} câu trả lời của {_v(version)} để chấm",
                 ),
             ],
             info={"what": "judge_start", "version": version, "cases": cases, "judge": name},
@@ -998,25 +1167,31 @@ class Story:
             if asked is not None:
                 # failed hard checks end the grading before the judge is asked (evalset.grade): no arrow
                 asked["msgs"] = []
-                asked["changes"] = [(node, {"stage": "kiểm cứng trước"}, f"kiểm cứng {_v(version)} trước")]
+                asked["changes"] = [
+                    (node, {"stage": "kiểm cứng trước"}, f"Kiểm cứng {_v(version)} trước khi gọi giám khảo")
+                ]
             msgs: list[dict[str, Any]] = []
             changes = [
                 (
                     node,
                     {"stage": f"kiểm cứng: {word} {score}"},
-                    f"kiểm cứng chấm {_v(version)} {word} {score}",
+                    f"Kiểm cứng chấm {_v(version)}: {word} {score}".strip(),
                 ),
                 (JUDGE, {"stage": "không cần chấm", "verdict": ""}, ""),
             ]
         else:
-            msgs = [self._msg(JUDGE, node, f"{word} {score}".strip(), mk, 0, v=version)]
+            msgs = [self._msg(JUDGE, node, f"{word} {score}".strip(), mk, 0, v=version, say=("", ""))]
             changes = [
                 (
                     JUDGE,
                     {"stage": f"đã chấm {_v(version)}", "verdict": f"{word} {score}".strip()},
-                    f"chấm {_v(version)}: {word} {score}",
+                    f"Chấm xong {_v(version)}: {word} {score}".strip(),
                 ),
-                (node, {"stage": f"giám khảo: {word} {score}"}, f"nhận phán quyết {word} {score}"),
+                (
+                    node,
+                    {"stage": f"giám khảo: {word} {score}"},
+                    f"Giám khảo chấm {_v(version)}: {word} {score}".strip(),
+                ),
             ]
         self._item(
             t,
@@ -1043,8 +1218,8 @@ class Story:
             f"judge:{version}",
             "anchor",
             changes=[
-                (JUDGE, {"stage": "không trả lời"}, f"không chấm được {_v(version)}"),
-                (node, {"stage": "giám khảo không trả lời"}, f"giám khảo lỗi: {e.get('error')}"),
+                (JUDGE, {"stage": "không trả lời"}, f"Không chấm được {_v(version)}"),
+                (node, {"stage": "giám khảo không trả lời"}, f"Giám khảo không trả lời: {e.get('error')}"),
             ],
             info={"what": "judge_unavailable", "version": version},
         )
@@ -1065,10 +1240,15 @@ class Story:
                     "verdict-pass" if verdict == "pass" else "verdict-fail",
                     0,
                     v=version,
+                    say=("", f"Nhận phán quyết {word} có chữ ký cho {_v(version)} từ {{src}}"),
                 )
             ],
             changes=[
-                (node, {"stage": f"đã gửi phán quyết {word}"}, f"ký và gửi phán quyết {_v(version)} {word}")
+                (
+                    node,
+                    {"stage": f"đã gửi phán quyết {word}"},
+                    f"Ký phán quyết {_v(version)} {word} rồi gửi leader Raft ghi vào log",
+                )
             ],
             info={"what": "verdict_submitted", "version": version, "verdict": verdict},
         )
@@ -1078,7 +1258,7 @@ class Story:
             t,
             "",
             "note",
-            notes=[(node, f"Raft từ chối phán quyết {_v(e.get('version'))}: {e.get('detail')}")],
+            notes=[(node, f"Raft không nhận phán quyết {_v(e.get('version'))}: {e.get('detail')}")],
         )
 
     # ------------------------------------------------------------- barrier --
@@ -1086,14 +1266,28 @@ class Story:
         txid, version = str(e.get("txid") or ""), int(e.get("version") or 0)
         parts = [p for p in e.get("participants") or [] if p in self.model]
         changes = [
-            (p, {"tpc": {"tx": txid, "v": version, "st": "asked"}}, f"được hỏi: sẵn sàng chạy {_v(version)}?")
+            (
+                p,
+                {"tpc": {"tx": txid, "v": version, "st": "asked"}},
+                f"Được hỏi: sẵn sàng chạy {_v(version)} chưa?",
+            )
             for p in parts
         ]
         self._item(
             t,
             f"prepare:{txid}",
             "anchor",
-            msgs=[self._msg(node, parts, f"PREPARE {txid}", "prepare", 0, v=version)],
+            msgs=[
+                self._msg(
+                    node,
+                    parts,
+                    f"PREPARE {txid}",
+                    "prepare",
+                    0,
+                    v=version,
+                    say=(f"Hỏi {{to}}: sẵn sàng chạy {_v(version)} chưa?", ""),
+                )
+            ],
             changes=changes,
             info={"what": "prepare", "txid": txid, "version": version, "n": len(parts), "node": node},
         )
@@ -1103,13 +1297,25 @@ class Story:
         msgs, changes = [], []
         for p in e.get("yes") or []:
             if p in self.model:
-                msgs.append(self._msg(p, node, "SẴN SÀNG", "vote-yes", 1 if rnd == 1 else 2, v=version))
+                msgs.append(
+                    self._msg(
+                        p,
+                        node,
+                        "SẴN SÀNG",
+                        "vote-yes",
+                        1 if rnd == 1 else 2,
+                        v=version,
+                        say=("", f"{{src}} báo sẵn sàng chạy {_v(version)}"),
+                    )
+                )
                 patch: dict[str, Any] = {"tpc": {"tx": txid, "v": version, "st": "ready"}}
                 dl = self.model[p].get("dl") or {}
+                full = ""
                 if dl.get("v") == version and dl.get("total"):
                     # a machine answers SẴN SÀNG only with every chunk; its progress report is throttled
                     patch["dl"] = {"v": version, "have": dl["total"], "total": dl["total"]}
-                changes.append((p, patch, f"bỏ phiếu SẴN SÀNG ({txid})"))
+                    full = f": đủ {dl['total']}/{dl['total']} khối"
+                changes.append((p, patch, f"Báo sẵn sàng cho {_v(version)}{full or ': đủ khối, đã nạp sẵn'}"))
         waiting = e.get("waiting") or {}
         for p, pair in sorted(waiting.items()):
             if p not in self.model:
@@ -1124,20 +1330,38 @@ class Story:
                 stalled = True
                 self.wait_have[(txid, p)] = (have, t)
             if rnd == 1:
-                msgs.append(self._msg(p, node, label, "vote-wait", 1, v=version))
+                msgs.append(
+                    self._msg(
+                        p, node, label, "vote-wait", 1, v=version,
+                        say=("", f"{{src}} báo chưa sẵn sàng chạy {_v(version)} (còn thiếu khối)"),
+                    )
+                )
             elif stalled:
                 # asked again and no new chunk for a while: the arrows that lead to an abort. (Machines
                 # that are still downloading show it on their card's progress, without an arrow every round.)
-                msgs.append(self._msg(node, p, "hỏi lại", "prepare", 0, v=version))
-                msgs.append(self._msg(p, node, f"{label}, đứng yên", "vote-wait", 2, v=version))
+                msgs.append(
+                    self._msg(
+                        node, p, "hỏi lại", "prepare", 0, v=version,
+                        say=(
+                            f"Hỏi lại {{to}}: sẵn sàng chạy {_v(version)} chưa?",
+                            f"Bị hỏi lại: sẵn sàng chạy {_v(version)} chưa?",
+                        ),
+                    )
+                )
+                msgs.append(
+                    self._msg(
+                        p, node, f"{label}, đứng yên", "vote-wait", 2, v=version,
+                        say=("", f"{{src}} vẫn chưa sẵn sàng, {STALL_WORDS} không có khối mới"),
+                    )
+                )
             reason = (e.get("reasons") or {}).get(p) or ""
             changes.append(
                 (
                     p,
                     {"tpc": {"tx": txid, "v": version, "st": "wait", "have": have, "total": total}},
-                    f"trả lời CHƯA SẴN SÀNG ({have}/{total} khối)"
+                    f"Báo chưa sẵn sàng cho {_v(version)}: mới có {have}/{total} khối"
                     if total
-                    else f"trả lời CHƯA SẴN SÀNG ({_reason(reason) or 'đang chuẩn bị'})",
+                    else f"Báo chưa sẵn sàng cho {_v(version)}: {_reason(reason) or 'đang chuẩn bị'}",
                 )
             )
         info = {
@@ -1152,7 +1376,7 @@ class Story:
         }
         for p in e.get("silent") or []:
             if p in self.model:
-                changes.append((p, {}, f"không trả lời PREPARE ({txid})"))
+                changes.append((p, {}, f"Không trả lời câu hỏi sẵn sàng chạy {_v(version)}"))
         self._item(
             t,
             f"votes:{txid}" if rnd == 1 else "flow",
@@ -1187,7 +1411,7 @@ class Story:
             f"decide:{e.get('txid')}",
             "follow",
             stage=2,
-            changes=[(target, {"quar": True}, f"bị Raft cách ly ({e.get('txid')})")],
+            changes=[(target, {"quar": True}, "Bị Raft cách ly để không chặn cả đội")],
             info={"what": "quarantined", "node": target},
         )
 
@@ -1198,22 +1422,26 @@ class Story:
         version = (self.raft_cmd.get(index) or {}).get("version")
         if decision == "commit":
             label, mk = f"COMMIT #{index}" if index else "COMMIT", "commit-tx"
+            at = f" (mục #{index})" if index else ""
+            say = (
+                f"Báo {{to}}: chốt {_v(version)}{at}, chuyển sang bản mới",
+                f"Nhận lệnh chốt {_v(version)}{at} từ {{src}}",
+            )
         else:
             label, mk = f"ABORT {txid}", "abort-tx"
+            say = ("Báo {to}: hủy rào, giữ bản đang chạy", "Nhận lệnh hủy rào từ {src}")
         changes = []
         if decision != "commit":
             for p in targets:
                 tpc = self.model[p].get("tpc")
                 if tpc and tpc.get("tx") == txid:
-                    changes.append(
-                        (p, {"tpc": dict(tpc, st="abort")}, f"nhận ABORT {txid}, giữ bản đang chạy")
-                    )
+                    changes.append((p, {"tpc": dict(tpc, st="abort")}, "Giữ bản đang chạy vì rào bị hủy"))
         self._item(
             t,
             f"bcast:{txid}",
             "anchor",
             stage=0,
-            msgs=[self._msg(node, targets, label, mk, 0, v=version)],
+            msgs=[self._msg(node, targets, label, mk, 0, v=version, say=say)],
             changes=changes,
             info={
                 "what": "broadcast",
@@ -1244,10 +1472,26 @@ class Story:
             f"ask:{txid}",
             "anchor",
             msgs=[
-                self._msg(node, leader, f"hỏi kết quả {txid}", "sync", 0),
-                self._msg(leader, node, "CHỐT" if decision == "commit" else "HỦY", "sync", 1),
+                self._msg(
+                    node, leader, f"hỏi kết quả {txid}", "sync", 0, say=("", "{src} hỏi kết quả của rào")
+                ),
+                self._msg(
+                    leader,
+                    node,
+                    "CHỐT" if decision == "commit" else "HỦY",
+                    "sync",
+                    1,
+                    say=(f"Trả lời {{to}}: rào đã {'chốt' if decision == 'commit' else 'hủy'}", ""),
+                ),
             ],
-            changes=[(node, {}, f"không nghe quyết định: hỏi Raft, được trả lời {decision}")],
+            changes=[
+                (
+                    node,
+                    {},
+                    "Không nghe được quyết định nên tự hỏi Raft: rào đã "
+                    + ("chốt" if decision == "commit" else "hủy"),
+                )
+            ],
             info={"what": "asked", "txid": txid, "node": node},
         )
 
@@ -1263,18 +1507,20 @@ class Story:
         )
         leader = self._leader()
         if current != state.get("v"):
+            if current:
+                label = f"{_v(current)} hiện hành #{index}"
+                say = (f"Báo {{to}}: {_v(current)} là bản hiện hành (mục #{index})", "")
+                text = f"Trả lời khách bằng {_v(current)}{_at(index)}"
+            else:
+                label = "chưa có bản hiện hành"
+                say = ("Báo {to}: chưa có bản hiện hành", "")
+                text = "Chưa có bản nào để trả lời khách"
             self._item(
                 t,
                 f"gw:{current}",
                 "anchor",
-                msgs=[self._msg(leader, node, f"{_v(current)} hiện hành #{index}", "sync", 0, v=current)],
-                changes=[
-                    (
-                        node,
-                        {"v": current, "trial": trial, "idx": index},
-                        f"phục vụ {_v(current)} (Raft #{index})",
-                    )
-                ],
+                msgs=[self._msg(leader, node, label, "sync", 0, v=current, say=say)],
+                changes=[(node, {"v": current, "trial": trial, "idx": index}, text)],
                 info={"what": "gateway", "version": current, "index": index},
             )
         elif trial != state.get("trial"):
@@ -1284,14 +1530,29 @@ class Story:
                     f"trial:{trial}",
                     "follow",
                     stage=2,
-                    msgs=[self._msg(leader, node, f"{_v(trial)} đang thử", "sync", 3, v=trial)],
+                    msgs=[
+                        self._msg(
+                            leader,
+                            node,
+                            f"{_v(trial)} đang thử",
+                            "sync",
+                            3,
+                            v=trial,
+                            say=(f"Báo {{to}}: {_v(trial)} đang chạy thử", ""),
+                        )
+                    ],
                     changes=[
-                        (node, {"trial": trial}, f"biết {_v(trial)} đang thử: sao chép câu hỏi (shadow)")
+                        (
+                            node,
+                            {"trial": trial},
+                            f"Biết {_v(trial)} đang chạy thử: "
+                            "gửi thêm bản sao câu hỏi của khách sang phòng thử",
+                        )
                     ],
                 )
             else:
                 self._item(
-                    t, "", "note", changes=[(node, {"trial": 0}, "thôi sao chép câu hỏi sang phòng thử")]
+                    t, "", "note", changes=[(node, {"trial": 0}, "Thôi gửi bản sao câu hỏi sang phòng thử")]
                 )
 
     def _on_user_reply(self, node: str, e: dict[str, Any], t: float) -> None:
@@ -1324,7 +1585,8 @@ class Story:
                 (
                     node,
                     {"blocked": int(state.get("blocked") or 0) + 1},
-                    f"chặn câu trả lời {_v(e.get('got'))} (phiên cần {_v(e.get('wanted'))})",
+                    f"Chặn một câu trả lời bằng {_v(e.get('got'))}: khách này đã dùng "
+                    f"{_v(e.get('wanted'))}, không cho lùi bản",
                 )
             ],
         )
@@ -1356,7 +1618,7 @@ class Story:
                 self.raft_leader = ""
         elif state.get("lead"):
             role = f"trưởng phòng {state.get('room')}"
-        self._fault(t, "killed", target, patch, "bị tắt", role=role)
+        self._fault(t, "killed", target, patch, "Bị tắt", role=role)
 
     def _on_node_restarted(self, node: str, e: dict[str, Any], t: float) -> None:
         target = str(e.get("target") or "")
@@ -1366,7 +1628,7 @@ class Story:
         patch: dict[str, Any] = {"off": False}
         if state.get("kind") == "origin":
             patch["role"] = "follower"
-        self._fault(t, "restarted", target, patch, "bật lại (đọc ổ đĩa cũ)")
+        self._fault(t, "restarted", target, patch, "Bật lại, đọc dữ liệu cũ trên ổ đĩa")
 
     def _on_fault_set(self, node: str, e: dict[str, Any], t: float) -> None:
         target = str(e.get("target") or "")
@@ -1377,15 +1639,16 @@ class Story:
                 "stall" if on else "unstall",
                 target,
                 {"stall": on},
-                "bị làm kẹt: sống nhưng không tải được khối" if on else "hết kẹt",
+                "Bị làm kẹt: vẫn sống nhưng không tải được khối" if on else "Hết bị kẹt",
             )
         elif e.get("corrupt_next"):
-            self._fault(t, "corrupt", target, {}, "sẽ gửi hỏng khối kế tiếp")
+            self._fault(t, "corrupt", target, {}, "Sẽ gửi hỏng khối kế tiếp (lỗi giả lập)")
 
     def _on_slow(self, node: str, e: dict[str, Any], t: float) -> None:
         target = str(e.get("target") or "")
         on = bool(e.get("on", True))
-        self._fault(t, "slow" if on else "unslow", target, {"slow": on}, "bị làm chậm" if on else "hết chậm")
+        text = "Bị làm chậm đường truyền" if on else "Hết bị làm chậm"
+        self._fault(t, "slow" if on else "unslow", target, {"slow": on}, text)
 
     def _on_partition(self, node: str, e: dict[str, Any], t: float) -> None:
         side, others = list(e.get("side") or []), list(e.get("others") or [])
@@ -1393,7 +1656,7 @@ class Story:
             t,
             f"fault:partition:{t}",
             "anchor",
-            changes=[(n, {"cut": True}, "bị cắt mạng với nửa kia của phòng") for n in side + others],
+            changes=[(n, {"cut": True}, "Bị cắt mạng với nửa kia của phòng") for n in side + others],
             info={
                 "what": "fault",
                 "kind": "partition",
@@ -1415,7 +1678,7 @@ class Story:
         elif state.get("lead"):
             role = f"trưởng phòng {state.get('room')}"
         self._fault(t, "isolated" if on else "rejoined", target, {"cut": on},
-                    "bị cô lập: không node nào nói chuyện được với nó" if on else "được nối lại mạng",
+                    "Bị cô lập: không máy nào liên lạc được với nó" if on else "Được nối lại mạng",
                     role=role)
 
     def _on_heal(self, node: str, e: dict[str, Any], t: float) -> None:
@@ -1424,7 +1687,7 @@ class Story:
             t,
             f"fault:heal:{t}",
             "anchor",
-            changes=[(n, {"cut": False}, "mạng được nối lại") for n in cut],
+            changes=[(n, {"cut": False}, "Mạng được nối lại") for n in cut],
             info={"what": "fault", "kind": "heal"},
         )
 
@@ -1435,7 +1698,7 @@ class Story:
             "judge_blocked" if on else "judge_open",
             JUDGE,
             {"stage": "bị chặn mạng" if on else ""},
-            "bị chặn mạng" if on else "mở lại mạng",
+            "Bị chặn mạng" if on else "Được mở lại mạng",
         )
 
     def _on_quarantine_lifted(self, node: str, e: dict[str, Any], t: float) -> None:
@@ -1720,6 +1983,9 @@ class StoryBuilder:
                 if text and self._fresh(node, {"last": text}, it["seq"]):
                     lasts[node] = text
         lines = self._lines(items, msgs)
+        for m in msgs:  # what only the timeline lines needed
+            for key in PRIVATE_MSG_KEYS:
+                m.pop(key, None)
         for node, texts in lines.items():
             if node not in lasts and texts and node in self.s.model:
                 lasts[node] = texts[-1]
@@ -1806,6 +2072,9 @@ class StoryBuilder:
                     cur["n"] = cur.get("n", 0) + m.get("n", 0)
                     cur["bytes"] = cur.get("bytes", 0) + m.get("bytes", 0)
                     cur["push"] = cur.get("push") or m.get("push")
+                    if "ks" in m:
+                        cur["ks"] = [*cur.get("ks", []), *m["ks"]]
+                        cur["of"] = m["of"]
                 elif "idx" in m:
                     cur["lo"], cur["hi"] = min(cur["lo"], m["idx"]), max(cur["hi"], m["idx"])
                 else:
@@ -1852,30 +2121,96 @@ class StoryBuilder:
         final.sort(key=lambda m: (m["w"], -(m.get("n") or 0)))
         for j, m in enumerate(final):
             m["id"] = j
+            if "lo" in m:
+                m["_idx"] = _idx(m["lo"], m["hi"])  # for the timeline lines; dropped with "say"
             m.pop("lo", None)
             m.pop("hi", None)
         return final
 
     def _lines(self, items: list[dict[str, Any]], msgs: list[dict[str, Any]]) -> dict[str, list[str]]:
-        """Every node's timeline lines in this beat, in words."""
-        lines: dict[str, list[str]] = {}
+        """Every node's timeline lines in this beat, in words: one short sentence each, saying what the
+        node sent or received and why, then what changed on it."""
+        order: list[tuple[str, str]] = []  # (node, template) in the order they happened
+        sources: dict[tuple[str, str], list[str]] = {}  # the senders a receiving line names
 
-        def add(node: str, text: str) -> None:
-            if text and text not in lines.setdefault(node, []):
-                lines[node].append(text)
+        def add(node: str, text: str, src: str = "") -> None:
+            if not text:
+                return
+            key = (node, text)
+            if key not in sources:
+                sources[key] = []
+                order.append(key)
+            if src and src not in sources[key]:
+                sources[key].append(src)
 
         for m in msgs:
             to = m["to"]
-            target = to[0] if len(to) == 1 else (f"{len(to)} máy" if len(to) > 3 else ", ".join(to))
-            add(m["from"], f"gửi {m['label']} tới {target}")
+            target = f"{len(to)} máy" if len(to) > 3 else ", ".join(to)
+            send, recv = self._say(m)
+            add(m["from"], send.replace("{to}", target))
             for d in to:
-                add(d, f"nhận {m['label']} từ {m['from']}")
+                add(d, recv, m["from"])
         for it in items:
             for node, _patch, text in it["changes"]:
                 add(node, text)
             for node, text in it["notes"]:
                 add(node, text)
+        lines: dict[str, list[str]] = {}
+        for node, text in order:
+            text = text.replace("{src}", _names(sources[(node, text)]))
+            if text not in lines.setdefault(node, []):
+                lines[node].append(text)
         return lines
+
+    def _say(self, m: dict[str, Any]) -> tuple[str, str]:
+        """(sender's line, receiver's line) of a message; ``{to}`` and ``{src}`` are filled in later."""
+        mk, src, dst = m["mk"], m["from"], m["to"][0]
+        s = self.s
+        n, v = int(m.get("n") or 0), m.get("v")
+        if mk in ("chunk", "upload", "read", "repair"):
+            what = _chunks(n, m.get("ks"), int(m.get("of") or 0))
+            of = "" if mk == "read" else _of(v)
+            if mk == "upload":
+                return f"Tải {what}{of} lên kho gốc {{to}}", f"Nhận {what}{of} từ người phát hành"
+            if mk == "read":
+                return (
+                    f"Gửi {what} của gói cho {{to}} đọc",
+                    f"Đọc {what} của gói từ kho gốc {src}, băm lại từng khối để kiểm tra",
+                )
+            if mk == "repair":
+                return (
+                    f"Chép bù {what}{of} sang {{to}}: mỗi khối phải có 2 bản trên kho gốc",
+                    f"Nhận {what}{of} chép bù từ {src}",
+                )
+            if src in s.topology["origins"]:
+                return f"Gửi {what}{of} cho {{to}}", f"Nhận {what}{of} từ kho gốc {src}"
+            room_src, room_dst = s.room_of.get(src, ""), s.room_of.get(dst, "")
+            if room_src and room_src != room_dst:
+                return (
+                    f"Chuyển {what}{of} sang {{to}}, phòng {room_dst} (relay liên phòng)",
+                    f"Nhận {what}{of} từ {src}, phòng {room_src} (relay liên phòng)",
+                )
+            return f"Chia {what}{of} cho {{to}} (trong phòng)", f"Nhận {what}{of} từ {src} (trong phòng)"
+        if mk == "shadow":
+            return (
+                f"Gửi bản sao {n} câu hỏi của khách cho {{to}} chạy thử {_v(v)}",
+                f"Nhận bản sao {n} câu hỏi của khách từ {src} để chạy thử {_v(v)}",
+            )
+        if mk == "eval":
+            return (
+                f"Hỏi {{to}} {n} câu trong bộ đề cố định của {_v(v)}",
+                f"Nhận {n} câu hỏi bộ đề của {_v(v)} từ {src}",
+            )
+        idx = m.get("_idx", "")
+        if mk == "append":
+            return f"Gửi mục {idx} của log Raft cho {{to}} chép", ""
+        if mk == "ack":
+            return f"Báo {{to}}: đã chép mục {idx}", f"{{src}} xác nhận đã chép mục {idx}"
+        if mk == "commit":
+            return f"Báo {{to}}: mục {idx} đã chốt, áp dụng được", ""
+        if "say" in m:
+            return m["say"]
+        return f"Gửi {m['label']} cho {{to}}", f"Nhận {m['label']} từ {{src}}"
 
     def _index(self, beats: list[dict[str, Any]]) -> dict[str, list[list[Any]]]:
         index: dict[str, list[list[Any]]] = {}
@@ -1906,7 +2241,7 @@ class StoryBuilder:
             return self._raft_title(
                 raft
             ), "Mọi quyết định đi qua log Raft: entry chỉ có hiệu lực khi đa số origin đã ghi"
-        said = [f"{node} {text}" for node, text in lasts.items() if text]
+        said = [f"{node}: {text}" for node, text in lasts.items() if text]
         if said:
             more = f" (+{len(said) - 2})" if len(said) > 2 else ""
             return "; ".join(said[:2]) + more, ""
@@ -2154,10 +2489,10 @@ class StoryBuilder:
         )
 
     def _w_tpc(self, ph, infos, raft, msgs, beat):
-        txid = ph.split(":", 1)[1]
         idx = f"Raft #{raft[0]['index']}: " if raft else ""
+        version = raft[0].get("version") if raft else None
         return (
-            f"{idx}mở rào sẵn sàng {txid}",
+            f"{idx}mở rào hỏi sẵn sàng" + (f" cho {_v(version)}" if version else ""),
             "Rào 2PC: chỉ chốt khi mọi máy đã đủ khối và nạp xong bản mới; lệnh mở rào nằm trong log",
         )
 
@@ -2243,7 +2578,6 @@ class StoryBuilder:
         return " · ".join(bits), why
 
     def _w_decide(self, ph, infos, raft, msgs, beat):
-        txid = ph.split(":", 1)[1]
         tally = next((i for i in infos if i.get("what") == "tally"), None)
         quarantined = [i["node"] for i in infos if i.get("what") == "quarantined"]
         res = (raft[0].get("result") or {}) if raft else {}
@@ -2252,7 +2586,7 @@ class StoryBuilder:
         if res.get("decision") == "commit" or (tally and not tally.get("reason") and not raft):
             n = tally["yes"] if tally else ""
             return (
-                f"Đủ {n} phiếu SẴN SÀNG → {idx} CHỐT {txid}: {_v(version)} là bản hiện hành",
+                f"Đủ {n} phiếu SẴN SÀNG → {idx} CHỐT {_v(version)} làm bản hiện hành",
                 "Điểm chốt duy nhất: một entry Raft vừa ghi quyết định vừa đặt bản hiện hành",
             )
         reason = (tally or {}).get("reason") or res.get("reason") or ""
@@ -2261,7 +2595,7 @@ class StoryBuilder:
             "stalled": f"{_names(blame)} không tải thêm khối nào cả một cửa sổ",
             "timeout": f"chạm trần thời gian, {_names(blame)} chưa xong",
         }.get(reason, _reason(reason))
-        title = f"{why_words} → {idx} HỦY {txid}" if why_words else f"{idx} HỦY {txid}"
+        title = f"{why_words} → {idx} HỦY rào" if why_words else f"{idx} HỦY rào"
         if quarantined or res.get("quarantined"):
             title += f"; cách ly {_names(quarantined or res.get('quarantined'))}"
         return title, (
@@ -2275,8 +2609,8 @@ class StoryBuilder:
         if info.get("decision") == "commit":
             if not switched and not any(it["info"].get("what") == "raft" for it in beat["items"]):
                 return (
-                    f"Leader {info.get('node')} gửi lại quyết định {info.get('txid')} "
-                    f"({'COMMIT #' + str(info['index']) if info.get('index') else 'COMMIT'}) "
+                    f"Leader {info.get('node')} gửi lại lệnh chốt"
+                    f"{' (mục #' + str(info['index']) + ')' if info.get('index') else ''} "
                     f"tới {info.get('n')} máy",
                     "Leader mới không biết ai đã nhận quyết định cuối: gửi lại tới khi mọi máy xác nhận",
                 )
@@ -2286,7 +2620,7 @@ class StoryBuilder:
                 "Máy chỉ tiến theo chỉ số Raft; leader gửi lại tới khi mọi máy xác nhận",
             )
         return (
-            f"Leader gửi ABORT {info.get('txid')} tới {info.get('n')} máy: giữ bản đang chạy",
+            f"Leader báo {info.get('n')} máy hủy rào: giữ bản đang chạy",
             "Rào bị hủy thì không máy nào đổi bản; leader mở rào mới sau một khoảng nghỉ",
         )
 
@@ -2339,7 +2673,7 @@ class StoryBuilder:
     def _w_ask(self, ph, infos, raft, msgs, beat):
         info = next((i for i in infos if i.get("what") == "asked"), {})
         return (
-            f"{info.get('node')} hỏi Raft kết quả {info.get('txid')}",
+            f"{info.get('node')} tự hỏi Raft kết quả của rào",
             "Máy đã bỏ phiếu không chờ mãi: tự hỏi Raft, nên 2PC không treo khi leader chết",
         )
 

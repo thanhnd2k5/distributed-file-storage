@@ -2,7 +2,7 @@
  * Node glyphs of the FleetCast architecture diagram (original line drawings, 24 × 24 grid).
  *
  *   nodeIcon(kind, size = 40)  → <svg> tile: a rounded square filled with the kind's category colour and a
- *                                white line glyph (for the diagram, the admin stepper, legends)
+ *                                white line glyph (for the diagram, the version lanes, legends)
  *   glyph(kind, size = 16)     → <svg> line glyph only, in currentColor (group headers, small labels)
  *   CATEGORY[kind]             → the CSS colour of a kind's category (var(--cat-…) with a fallback)
  *

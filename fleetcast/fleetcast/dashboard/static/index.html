@@ -26,7 +26,7 @@
 
   <header class="topbar">
     <div class="brand">
-      <a class="brand-link" href="#/admin" aria-label="FleetCast, về Quản trị phát hành">
+      <a class="brand-link" href="#/system" aria-label="FleetCast, về Hệ thống">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1.8"/><path d="M8.6 8.6a4.8 4.8 0 0 0 0 6.8M15.4 8.6a4.8 4.8 0 0 1 0 6.8M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>
         </span>
@@ -78,13 +78,13 @@
     <nav class="nav" aria-label="Màn hình">
       <div class="nav-group" role="group" aria-labelledby="nav-g1">
         <div class="nav-group-title" id="nav-g1">Trình diễn</div>
-        <a class="nav-item" href="#/admin" data-route="admin" data-label="Quản trị phát hành">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5h9M17 6.5h3M4 12h3M11 12h9M4 17.5h11M19 17.5h1"/><circle cx="15" cy="6.5" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17.5" r="2"/></svg>
-          <span class="nav-label">Quản trị phát hành</span>
-        </a>
         <a class="nav-item" href="#/system" data-route="system" data-label="Hệ thống">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>
           <span class="nav-label">Hệ thống</span>
+        </a>
+        <a class="nav-item" href="#/components" data-route="components" data-label="Thành phần">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="17" height="6.5" rx="1.5"/><rect x="3.5" y="13.5" width="17" height="6.5" rx="1.5"/><path d="M7 7.25h.01M7 16.75h.01" stroke-width="2.6"/></svg>
+          <span class="nav-label">Thành phần</span>
         </a>
         <a class="nav-item nav-item--ext" href="/chat" target="_blank" rel="noopener" data-label="Trang khách hàng">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 15a2 2 0 0 1-2 2H8l-4 3.5V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2z"/></svg>
@@ -94,6 +94,10 @@
       </div>
       <div class="nav-group" role="group" aria-labelledby="nav-g2">
         <div class="nav-group-title" id="nav-g2">Bằng chứng</div>
+        <a class="nav-item" href="#/versions" data-route="versions" data-label="Các phiên bản">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21 8l-9 4.5L3 8z"/><path d="m3 12.5 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>
+          <span class="nav-label">Các phiên bản</span>
+        </a>
         <a class="nav-item" href="#/invariants" data-route="invariants" data-label="Bất biến">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 19 6v5.2c0 4.3-2.9 8.1-7 9.8-4.1-1.7-7-5.5-7-9.8V6z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg>
           <span class="nav-label">Bất biến</span>

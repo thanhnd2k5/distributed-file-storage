@@ -544,3 +544,36 @@ def test_sim_manual_approval_and_isolating_the_raft_leader():
         assert client.post("/api/action/isolate", json={"node": "B2"}).json()["isolated"] == ["B2"]
         assert [p["id"] for p in client.get("/api/state").json()["peers"] if p["cut"]] == ["B2"]
         assert client.post("/api/action/isolate", json={"node": "B2", "on": False}).json()["isolated"] == []
+
+
+def test_story_timeline_lines_are_plain_sentences():
+    """A node's timeline says who sent which chunk (numbered in its manifest), within the room or
+    across rooms, and where Raft decided a room leader; no internal field leaks into the messages."""
+    from fleetcast.dashboard.trace import SceneTrace
+
+    topology = {"origins": ["origin-1"], "gateways": [], "validator": "", "trial": "A",
+                "rooms": [{"id": "A", "machines": [{"id": "A1"}, {"id": "A2"}]},
+                          {"id": "B", "machines": [{"id": "B1"}, {"id": "B2"}]}]}
+    manifest = {"chunks": [f"h{i}" for i in range(9)]}
+    clock = [0.0]
+    trace = SceneTrace()
+    trace.start(0, "t", "normal", now=lambda: clock[0], lane_of=lambda n: f"room:{n[0]}",
+                version_of=lambda d: 3 if d in manifest["chunks"] else None, topology=topology,
+                manifest_of=lambda v: manifest if v == 3 else None)
+    events = [{"ev": "leader_follow", "node": "B2", "leader": "B1", "assign_index": 3, "via": "raft"},
+              {"ev": "chunk_served", "node": "origin-1", "hash": "h1", "to": "B1", "bytes": 1},
+              {"ev": "chunk_stored", "node": "B2", "hash": "h3", "source": "B1", "bytes": 1},
+              {"ev": "chunk_stored", "node": "B2", "hash": "h5", "source": "A1", "bytes": 1}]
+    for t, event in zip((1.0, 2.0, 2.5, 3.0), events):
+        clock[0] = t
+        trace.on_event(event)
+    story = trace.story_page()
+    b2 = [text for _k, _t, text in story["index"]["B2"]]
+    assert "Nhận B1 làm trưởng phòng B (Raft chốt ở mục #3)" in b2, b2
+    assert "Nhận khối 4/9 của v3 từ B1 (trong phòng)" in b2, b2
+    assert "Nhận khối 6/9 của v3 từ A1, phòng A (relay liên phòng)" in b2, b2
+    b1 = [text for _k, _t, text in story["index"]["B1"]]
+    assert "Nhận khối 2/9 của v3 từ kho gốc origin-1" in b1, b1
+    for beat in story["beats"]:
+        for m in beat["messages"]:
+            assert not {"say", "ks", "of", "_idx"} & set(m), m

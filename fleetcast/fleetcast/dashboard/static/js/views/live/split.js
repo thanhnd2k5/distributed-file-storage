@@ -1,7 +1,12 @@
 /**
- * "Gói vừa tải lên" on "Quản trị phát hành": what happens to a package after it is dropped.
+ * "Gói vừa tải lên" on "Hệ thống" (side panel): what happens to a package after it is dropped.
  *
- *   createSplit({ onClose }) → { root, begin(file), sending(sent, total), result(reply), fail(message), update(frame), active }
+ *   createSplit({ onClose, onChange, compact }) → { root, begin(file), sending(sent, total), result(reply), fail(message),
+ *                                                  update(frame), restore(name, reply), active, collapsed }
+ *     compact    smaller type and tiles for a side panel
+ *     mini       the smallest form, docked in the diagram: the active step, one strip of tiny chunk squares that
+ *                light up as the origins receive them (the tiles themselves fly on the diagram), the Raft line
+ *     onChange   called when the panel opens, collapses, expands or closes (the page lays itself out again)
  *
  *   1 Gửi gói lên máy chủ     the browser's upload progress
  *   2 Cắt thành khối          each file as a bar of numbered chunk tiles, cut one after the other; new chunks
@@ -11,6 +16,8 @@
  *
  * The model comes from the POST /api/upload/package reply, or earlier from frame.release_chunks when its
  * version matches frame.upload.version. Reduced motion: no cutting or flying, tiles change state in place.
+ * COLLAPSE_MS after "Đã ghi vào Raft #N" the panel folds to a one-line summary (the diagram gets its room back);
+ * "Xem khối" opens it again. restore() shows an earlier package already folded.
  */
 import { el, icon, setText, injectCSS, prefersReducedMotion, versionColor, fmt } from "../../core.js";
 import { nodeIcon } from "./icons.js";
@@ -18,7 +25,7 @@ import { uploadProgress } from "./release.js";
 
 injectCSS("live-split", `
 .sp { position: relative; }
-.sp .card-sub { min-width: 0; font-weight: 400; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sp .card-sub { min-width: 0; font-weight: 400; color: var(--text-2); overflow-wrap: anywhere; }
 .sp-steps { list-style: none; margin: 0; padding: 4px 20px 0; display: flex; flex-wrap: wrap; gap: 6px 22px; }
 .sp-step { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-3); white-space: nowrap; }
 .sp-step b { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; font-size: var(--fs-sm); font-weight: 600; border: 1.5px solid var(--border-strong); color: var(--text-2); font-variant-numeric: tabular-nums; }
@@ -75,8 +82,66 @@ injectCSS("live-split", `
 .sp-foot.is-in { animation: sp-in 420ms var(--ease) both; }
 @keyframes sp-in { from { opacity: 0; transform: translateY(6px); } }
 [data-motion="reduced"] .sp-t.is-cut, [data-motion="reduced"] .sp-origin.is-hit .sp-origin-t, [data-motion="reduced"] .sp-foot.is-in { animation: none; }
+.sp-head-btns { display: flex; align-items: center; gap: 2px; }
+.sp-sum { display: none; align-items: center; gap: 8px; padding: 8px 16px 12px; font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-2); }
+.sp-sum svg { width: 16px; height: 16px; flex: none; color: var(--good); }
+.sp-sum b { color: var(--text); font-weight: 600; }
+.sp.is-collapsed .sp-sum { display: flex; }
+.sp.is-collapsed :is(.sp-steps, .sp-fields, .sp-body, .sp-foot) { display: none; }
+/* side panel */
+.sp--compact { container-type: inline-size; }
+.sp--compact .card-title { padding: 10px 8px 0 14px; font-size: var(--fs-md); }
+.sp--compact .sp-steps { padding: 6px 14px 0; gap: 4px 14px; }
+.sp--compact .sp-step { font-size: var(--fs-sm); line-height: var(--lh-sm); gap: 6px; }
+.sp--compact .sp-step b { width: 18px; height: 18px; font-size: 11px; }
+.sp--compact .sp-step b svg { width: 11px; height: 11px; }
+.sp--compact .sp-fields { padding: 10px 14px 0; }
+.sp--compact .sp-f { padding: 0 12px; }
+.sp--compact .sp-f dd { font-size: var(--fs-xl); line-height: var(--lh-xl); gap: 6px; }
+.sp--compact .sp-f dd i { width: 10px; height: 10px; }
+.sp--compact .sp-body { grid-template-columns: minmax(0, 1fr) 76px; gap: 12px; padding: 10px 14px 12px; }
+.sp--compact .sp-files { gap: 8px; }
+.sp--compact .sp-file { gap: 4px; }
+.sp--compact .sp-fname { font-size: var(--fs-md); line-height: var(--lh-md); gap: 0 10px; }
+.sp--compact .sp-fname span { font-size: var(--fs-sm); }
+.sp--compact .sp-strip { gap: 3px; }
+.sp--compact .sp-t { min-width: 26px; height: 22px; padding: 0 3px; border-radius: 4px; font-size: 11px; }
+.sp--compact .sp-reused { font-size: var(--fs-sm); line-height: var(--lh-sm); }
+.sp--compact .sp-origin { padding-left: 12px; padding-top: 4px; gap: 4px; }
+.sp--compact .sp-origin-t, .sp--compact .sp-origin-t > svg { width: 40px; height: 40px; }
+.sp--compact .sp-origin-n { font-size: var(--fs-md); line-height: var(--lh-md); }
+.sp--compact .sp-origin-s { font-size: var(--fs-sm); line-height: var(--lh-sm); }
+.sp--compact .sp-send-t { font-size: var(--fs-md); line-height: var(--lh-md); }
+.sp--compact .sp-foot { margin: 0 14px 12px; padding: 8px 10px; font-size: var(--fs-md); line-height: var(--lh-md); }
+.sp--compact .sp-foot svg { width: 18px; height: 18px; }
+.sp--compact .sp-foot b { font-size: var(--fs-base); line-height: var(--lh-lg); }
+.sp--compact .sp-sum { padding: 6px 14px 10px; }
+/* docked in the diagram */
+.sp--mini { gap: 0; }
+.sp--mini .card-title { padding: 8px 6px 0 12px; font-size: var(--fs-md); line-height: var(--lh-md); }
+.sp--mini .sp-steps { padding: 4px 12px 0; }
+.sp--mini .sp-step:not(.is-active):not(.is-error) { display: none; }
+.sp--mini .sp-step { font-size: var(--fs-sm); line-height: var(--lh-sm); }
+.sp--mini .sp-step b { width: 18px; height: 18px; font-size: 11px; }
+.sp--mini :is(.sp-fields, .sp-fname, .sp-reused, .sp-origin) { display: none; }
+.sp--mini .sp-body { display: block; padding: 6px 12px 8px; }
+.sp--mini .sp-files { flex-direction: row; flex-wrap: wrap; gap: 2px; }
+.sp--mini :is(.sp-file, .sp-strip) { display: contents; }
+.sp--mini .sp-t { min-width: 0; width: 8px; height: 8px; padding: 0; border-radius: 2px; font-size: 0; opacity: 0.35; transition: opacity 200ms var(--ease); }
+.sp--mini .sp-t.is-reused { opacity: 1; }
+.sp--mini .sp-t.is-sent { opacity: 1; background: var(--c); box-shadow: none; }
+.sp--mini .sp-t.is-sent::after { display: none; }
+.sp--mini .sp-send-t { font-size: var(--fs-sm); line-height: var(--lh-sm); }
+.sp--mini .sp-foot { margin: 0 12px 10px; padding: 6px 8px; gap: 8px; font-size: var(--fs-sm); line-height: var(--lh-sm); }
+.sp--mini .sp-foot svg { width: 16px; height: 16px; flex: none; }
+.sp--mini .sp-foot b { font-size: var(--fs-md); line-height: var(--lh-md); }
+.sp--mini .sp-head-btns .btn:not(:last-child) { display: none; }
+@container (max-width: 300px) {
+  .sp--compact .sp-body { grid-template-columns: minmax(0, 1fr); }
+  .sp--compact .sp-origin { flex-direction: row; border-left: 0; border-top: 1px dashed var(--border-strong); padding: 8px 0 0; text-align: left; }
+}
 @container (max-width: 560px) {
-  .sp-body { grid-template-columns: minmax(0, 1fr); }
+  .sp:not(.sp--compact) .sp-body { grid-template-columns: minmax(0, 1fr); }
   .sp-origin { flex-direction: row; border-left: 0; border-top: 1px dashed var(--border-strong); padding: 12px 0 0; justify-content: flex-start; text-align: left; }
   .sp-f { padding: 0 14px; }
   .sp-f dd { font-size: var(--fs-xl); line-height: var(--lh-xl); }
@@ -87,6 +152,7 @@ const STEPS = ["Gửi gói lên máy chủ", "Cắt thành khối", "Gửi khố
 const CUT_MS = 70;
 const FLY_GAP_MS = 240;
 const FLY_MS = 760;
+const COLLAPSE_MS = 2500;
 
 /** { version, files: [{ path, bytes, chunks: [{ index, bytes, reused }] }] } from the reply or frame.release_chunks. */
 function modelFromReply(d) {
@@ -125,10 +191,21 @@ export function createSplit(opts = {}) {
   let errorText = "";
   let footShown = "";
   let still = false;         // restored after a tab switch: no cutting or flying
-  const api = { root: null, begin, sending, result, fail, update, restore, get active() { return phase !== "idle"; } };
+  let collapsed = false;
+  let autoFolded = false;    // folded once by itself; after "Xem khối" it stays open
+  let foldTimer = 0;
+  const changed = () => { if (opts.onChange) opts.onChange(); };
+  const api = {
+    root: null, begin, sending, result, fail, update, restore,
+    get active() { return phase !== "idle"; },
+    get collapsed() { return collapsed; },
+  };
 
   const name = el("span", { class: "card-sub" });
-  const close = el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng khung gói vừa tải lên", onclick: () => { reset(); if (opts.onClose) opts.onClose(); } }, icon("x", 14));
+  const close = el("button", { class: "btn btn--ghost btn--sm btn--icon", type: "button", "aria-label": "Đóng khung gói vừa tải lên", onclick: () => { reset(); if (opts.onClose) opts.onClose(); changed(); } }, icon("x", 14));
+  const foldText = el("span", null, "Thu gọn");
+  const fold = el("button", { class: "btn btn--ghost btn--sm", type: "button", hidden: true, "aria-expanded": "true", onclick: () => setCollapsed(!collapsed) }, foldText);
+  const sum = el("div", { class: "sp-sum" });
   const steps = el("ol", { class: "sp-steps", "aria-label": "Các bước của gói" });
   const fields = el("dl", { class: "sp-fields" });
   const files = el("div", { class: "sp-files" });
@@ -138,14 +215,33 @@ export function createSplit(opts = {}) {
     el("span", null, el("div", { class: "sp-origin-n" }, "Kho gốc"), originN));
   const body = el("div", { class: "sp-body" }, files, origin);
   const foot = el("div", { class: "sp-foot", hidden: true, role: "status" });
-  const root = el("section", { class: "card sp", hidden: true, "aria-label": "Gói vừa tải lên", "aria-live": "polite" },
-    el("div", { class: "card-title" }, "Gói vừa tải lên", name, el("div", { class: "card-actions" }, close)),
-    steps, fields, body, foot);
+  const root = el("section", { class: ["card", "sp", (opts.compact || opts.mini) && "sp--compact", opts.mini && "sp--mini"], hidden: true, "aria-label": "Gói vừa tải lên", "aria-live": "polite" },
+    el("div", { class: "card-title" }, "Gói vừa tải lên", name, el("div", { class: "card-actions sp-head-btns" }, fold, close)),
+    sum, steps, fields, body, foot);
+
+  function setCollapsed(on) {
+    clearTimeout(foldTimer);
+    foldTimer = 0;
+    if (collapsed === !!on) return;
+    collapsed = !!on;
+    root.classList.toggle("is-collapsed", collapsed);
+    setText(foldText, collapsed ? "Xem khối" : "Thu gọn");
+    fold.setAttribute("aria-expanded", String(!collapsed));
+    changed();
+  }
   api.root = root;
 
   function reset() {
     clearTimeout(flyTimer);
     flyTimer = 0;
+    clearTimeout(foldTimer);
+    foldTimer = 0;
+    collapsed = false;
+    autoFolded = false;
+    root.classList.remove("is-collapsed");
+    fold.hidden = true;
+    setText(foldText, "Thu gọn");
+    fold.setAttribute("aria-expanded", "true");
     phase = "idle";
     model = null;
     tiles = [];
@@ -171,7 +267,7 @@ export function createSplit(opts = {}) {
       el("span", { class: "progress", style: { "--p": 0, "--c": "var(--cat-people)" }, role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "0" }, el("span"))));
     setText(originN, "chờ khối");
     paintSteps();
-    root.scrollIntoView({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    changed();
   }
 
   function sending(done, total) {
@@ -208,6 +304,9 @@ export function createSplit(opts = {}) {
     still = false;
     paintOrigin();
     paintSteps();
+    autoFolded = true;
+    setCollapsed(true);
+    changed();
   }
 
   function fail(message) {
@@ -218,6 +317,7 @@ export function createSplit(opts = {}) {
     fields.replaceChildren();
     paintSteps();
     showFoot("bad", el("span", null, el("b", null, "Không tải được gói"), el("br"), errorText), "circleX");
+    changed();
   }
 
   function build(m) {
@@ -283,7 +383,7 @@ export function createSplit(opts = {}) {
     if (wait > 0) { flyTimer = setTimeout(() => { flyTimer = 0; pump(); }, wait); return; }
     if (launched < target()) {
       fly(tiles[launched++]);
-      flyTimer = setTimeout(() => { flyTimer = 0; pump(); }, prefersReducedMotion() ? 0 : FLY_GAP_MS);
+      flyTimer = setTimeout(() => { flyTimer = 0; pump(); }, prefersReducedMotion() ? 0 : opts.mini ? 60 : FLY_GAP_MS);
     }
     paintSteps();
   }
@@ -299,7 +399,7 @@ export function createSplit(opts = {}) {
       origin.classList.add("is-hit");
       paintSteps();
     };
-    if (prefersReducedMotion() || typeof t.node.animate !== "function") { arrive(); return; }
+    if (opts.mini || prefersReducedMotion() || typeof t.node.animate !== "function") { arrive(); return; }
     const box = body.getBoundingClientRect();
     const a = t.node.getBoundingClientRect();
     const b = origin.querySelector(".sp-origin-t").getBoundingClientRect();
@@ -353,8 +453,21 @@ export function createSplit(opts = {}) {
       }));
     }
     if (phase === "split" && model) {
-      if (at === 4) showFoot("good", el("span", null, el("b", null, `Đã ghi vào Raft #${idx}`), el("br"), `v${model.version} có trong kho gốc; tiếp theo phòng thử nạp bản này.`), "circleCheck");
-      else if (at === 3) showFoot("wait", el("span", null, "Kho gốc đã giữ đủ khối mới. Đang ghi bản kê khối qua Raft."), "clock");
+      if (at === 4) {
+        showFoot("good", el("span", null, el("b", null, `Đã ghi vào Raft #${idx}`), el("br"), opts.mini ? `v${model.version} có trong kho gốc` : `v${model.version} có trong kho gốc; tiếp theo phòng thử nạp bản này.`), "circleCheck");
+        const sk = `${model.version}|${idx}|${tiles.length}`;
+        if (sum._k !== sk) {
+          sum._k = sk;
+          const fresh = model.files.flatMap((x) => x.chunks).filter((x) => !x.reused);
+          const bytes = Number.isFinite(model.newBytes) ? model.newBytes : fresh.reduce((a, x) => a + x.bytes, 0);
+          sum.replaceChildren(icon("circleCheck", 16), el("span", null, el("b", null, `v${model.version} đã ghi vào Raft #${idx}`), `: ${fresh.length} khối mới, ${fmt.bytes(bytes)}`));
+        }
+        fold.hidden = false;
+        if (!autoFolded && !foldTimer && !collapsed) {
+          foldTimer = setTimeout(() => { foldTimer = 0; autoFolded = true; setCollapsed(true); }, COLLAPSE_MS);
+        }
+      }
+      else if (at === 3) showFoot("wait", el("span", null, opts.mini ? "Đang ghi bản kê khối qua Raft" : "Kho gốc đã giữ đủ khối mới. Đang ghi bản kê khối qua Raft."), "clock");
       else foot.hidden = true;
     }
   }

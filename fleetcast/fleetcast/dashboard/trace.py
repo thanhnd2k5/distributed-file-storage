@@ -33,15 +33,21 @@ from collections.abc import Callable
 from itertools import islice
 from typing import Any
 
-from fleetcast.dashboard.story import Story
+from fleetcast.dashboard.story import CMD_WORDS, Story, _reason
 from fleetcast.peer import ORIGIN, PUSH
 
 MAX_RECORDS = 3000
 SOURCE_KIND = {ORIGIN: "origin", PUSH: "push", "publisher": "upload"}
+SOURCE_WORDS = {ORIGIN: "kho gốc", PUSH: "trưởng phòng", "publisher": "người phát hành"}
+SIGNED_WORDS = {"current": "thông báo bản hiện hành", "manifest": "manifest"}
 
 
 def _vs(version: Any) -> str:
     return f"v{version}" if version else "?"
+
+
+def _at(index: Any) -> str:
+    return f" (Raft chốt ở mục #{index})" if index else ""
 
 
 def _raft_state(cmd: str, result: dict[str, Any]) -> str | None:
@@ -85,6 +91,8 @@ class SceneTrace:
         self.once: set[tuple[Any, ...]] = set()
         self._now: Callable[[], float] = lambda: 0.0
         self._version_of: Callable[[str], int | None] = lambda digest: None
+        self._manifest_of: Callable[[int], dict[str, Any] | None] = lambda version: None
+        self._chunk_numbers: dict[int, tuple[dict[str, int], int]] = {}
         self._lane_of: Callable[[str], str] = lambda node: "fleet"
         self.story = Story({})
 
@@ -93,25 +101,49 @@ class SceneTrace:
               version_of: Callable[[str], int | None], lane_of: Callable[[str], str],
               topology: dict[str, Any] | None = None,
               snapshot: dict[str, dict[str, Any]] | None = None, kind: str = "scene",
-              version: int = 0, epoch_ms: float | None = None) -> None:
+              version: int = 0, epoch_ms: float | None = None,
+              manifest_of: Callable[[int], dict[str, Any] | None] | None = None) -> None:
         self.id += 1
         self.n, self.title, self.pace = n, title, pace
         self.kind, self.version, self.epoch_ms = kind, int(version or 0), epoch_ms
         self.status, self.active = "running", True
         self._now, self._version_of, self._lane_of = now, version_of, lane_of
+        self._manifest_of = manifest_of or (lambda version: None)
+        self._chunk_numbers = {}
         self.started, self.ended = now(), None
         self.seq = self.steps = 0
         self.records.clear()
         self.spans.clear()
         self.raft_seen.clear()
         self.once.clear()
-        self.story = Story(topology or {}, snapshot, version_of=self._story_version, pace=pace)
+        self.story = Story(topology or {}, snapshot, version_of=self._story_version, pace=pace,
+                           place_of=self._story_place)
 
     def _story_version(self, digest: str) -> int | None:
         try:
             return self._version_of(digest)
         except Exception:  # noqa: BLE001 - a trace must never break event delivery
             return None
+
+    def _story_place(self, digest: str) -> tuple[int, int] | None:
+        """A chunk's number (from 1) in the manifest of the version that introduced it, and that
+        manifest's chunk count: the timeline's "khối 4/9". None while the manifest is unknown."""
+        version = self._story_version(digest)
+        if not version:
+            return None
+        known = self._chunk_numbers.get(version)
+        if known is None or digest not in known[0]:
+            try:
+                manifest = self._manifest_of(version)
+            except Exception:  # noqa: BLE001
+                manifest = None
+            chunks = list((manifest or {}).get("chunks") or [])
+            if not chunks:
+                return None
+            known = ({d: i + 1 for i, d in enumerate(chunks)}, len(chunks))
+            self._chunk_numbers[version] = known
+        number = known[0].get(digest)
+        return (number, known[1]) if number else None
 
     def stop(self, status: str) -> None:
         if not self.active:
@@ -124,7 +156,7 @@ class SceneTrace:
         """A scene rebuilt the fleet: Raft indexes start again from 1."""
         self.raft_seen.clear()
         if self.active:
-            self._add("raft", "fleet_reset", "", "Đội máy mới: log Raft bắt đầu lại từ #1")
+            self._add("raft", "fleet_reset", "", "Dựng đội máy mới: log Raft đánh số lại từ mục #1")
             self.story.reset_fleet(self._t(), topology)
 
     def mark(self, what: str) -> None:
@@ -270,48 +302,49 @@ class SceneTrace:
         version = event.get("version") or result.get("version")
         state = _raft_state(cmd, result)
         txid = result.get("txid")
-        head = f"Raft #{index}: "
+        head = f"Raft chốt mục #{index}: "
         also: list[str] = []
         ids: list[str] = []
         if cmd == "create_version":
-            text, also = head + f"ghi {_vs(version)} (đã tải lên)", ["origin"]
+            text, also = head + f"ghi nhận {_vs(version)} đã tải lên kho gốc", ["origin"]
         elif cmd == "set_trial":
-            text = head + f"{_vs(version)} vào phòng thử"
+            text = head + f"đưa {_vs(version)} vào phòng thử"
         elif cmd == "verdict":
-            word = "ĐẠT, đã duyệt" if state == "approved" else "TRƯỢT, cờ thu hồi"
-            text, also, ids = head + f"phán quyết {_vs(version)} {word}", ["judge"], ["validator"]
+            word = "ĐẠT, được duyệt" if state == "approved" else "TRƯỢT, bị thu hồi"
+            text, also, ids = head + f"{_vs(version)} {word}", ["judge"], ["validator"]
         elif cmd == "approve":
             text, also = head + f"duyệt tay {_vs(version)}", ["judge"]
         elif cmd == "revoke":
-            text = head + f"cờ thu hồi {_vs(version)} (người vận hành)"
+            text = head + f"người vận hành thu hồi {_vs(version)}"
         elif cmd == "tpc_start":
-            text, also = head + f"mở rào {txid} cho {_vs(version)}", ["tpc"]
+            text, also = head + f"mở rào hỏi các máy đã sẵn sàng chạy {_vs(version)} chưa", ["tpc"]
         elif cmd == "tpc_decide":
             also = ["tpc"]
             if state == "current":
-                text = head + f"CHỐT {txid}: {_vs(version)} hiện hành"
+                text = head + f"CHỐT {_vs(version)} làm bản hiện hành"
             else:
                 ids = list(result.get("quarantined") or [])
-                text = head + f"HỦY {txid}" + (f"; cách ly {', '.join(ids)}" if ids else "")
+                text = head + "HỦY rào, giữ bản đang chạy" + (f"; cách ly {', '.join(ids)}" if ids else "")
         elif cmd == "members":
             group, leader = result.get("group", ""), result.get("leader", "")
             ids = [leader] if leader else []
             live = len(result.get("live") or [])
-            text = head + f"phòng {group}: trưởng phòng {leader or '—'}, {live} máy sống"
+            text = head + f"trưởng phòng {group} là {leader or 'chưa có ai'} ({live} máy còn sống)"
             also = [f"room:{group}"] if group else []
         elif cmd == "unquarantine":
             target = result.get("node", "")
             text, ids = head + f"gỡ cách ly {target}", [target] if target else []
             also = [self._lane(target)] if target else []
         else:
-            text = head + cmd
+            text = head + CMD_WORDS.get(cmd, cmd)
         self._add("raft", "raft_commit", node, text, index=index, cmd=cmd, version=version, state=state,
                   txid=txid, group=result.get("group"), decision=result.get("decision"),
                   also=also, ids=ids)
 
     # ------------------------------------------------------------- events --
     def _ev_raft_leader(self, node: str, e: dict[str, Any]) -> None:
-        self._add("raft", "raft_leader", node, f"{node} lên leader Raft (nhiệm kỳ {e.get('term')})",
+        self._add("raft", "raft_leader", node,
+                  f"{node} thắng cử, thành leader Raft (nhiệm kỳ {e.get('term')})",
                   term=e.get("term"), ids=[node])
 
     def _ev_publish(self, node: str, e: dict[str, Any]) -> None:
@@ -322,18 +355,19 @@ class SceneTrace:
                 span["version"] = version
                 span["key"] = f"{span['node']}|{version}|upload"
                 self.spans[span["key"]] = span
-        self._add("origin", "publish", node, f"{node} nhận manifest {_vs(version)} ({e.get('chunks')} khối)",
+        self._add("origin", "publish", node,
+                  f"{node} nhận manifest đã ký của {_vs(version)} ({e.get('chunks')} khối)",
                   version=version, ids=[node])
 
     def _ev_upload_interrupted(self, node: str, e: dict[str, Any]) -> None:
-        self._add("origin", "upload_interrupted", node, "Người phát hành đứt kết nối giữa chừng",
+        self._add("origin", "upload_interrupted", node, "Người phát hành mất kết nối giữa lúc tải lên",
                   version=e.get("version"))
 
     def _ev_room_assigned(self, node: str, e: dict[str, Any]) -> None:
         group, leader = e.get("group", ""), e.get("leader", "")
         live = list(e.get("live") or [])
         self._add(f"room:{group}", "room_assigned", node,
-                  f"Trưởng phòng {group}: {leader or '—'} ({len(live)} máy sống)",
+                  f"Trưởng phòng {group} là {leader or 'chưa có ai'} ({len(live)} máy còn sống)",
                   group=group, leader=leader, ids=[leader] if leader else [])
 
     def _ev_version_complete(self, node: str, e: dict[str, Any]) -> None:
@@ -342,40 +376,53 @@ class SceneTrace:
             span = self.spans.get(f"{node}|{version}|chunks")
             if span is not None and span["done"] is None:
                 span["done"] = self._t()
-            self._add(lane, "version_complete", node, f"{node} đủ khối {_vs(version)}",
+            self._add(lane, "version_complete", node, f"{node} đã có đủ khối của {_vs(version)}",
                       version=version, ids=[node])
 
     def _ev_version_switch(self, node: str, e: dict[str, Any]) -> None:
         old, new, index = e.get("from"), e.get("to"), e.get("raft_index")
-        text = f"{node} chạy {_vs(new)}" + (f" (thay {_vs(old)})" if old else "")
-        text += f" · Raft #{index}" if index else ""
+        text = f"{node} chuyển sang {_vs(new)}" + (f", thay {_vs(old)}" if old else "") + _at(index)
         self._add(self._lane(node), "version_switch", node, text, version=new, previous=old,
                   index=index, reason=e.get("reason"), ids=[node])
 
     def _ev_app_load(self, node: str, e: dict[str, Any]) -> None:
-        role = e.get("role", "")
-        text = f"{node} nạp {_vs(e.get('version'))}" + (" để thử" if role == "trial" else "")
+        role, v = e.get("role", ""), _vs(e.get("version"))
+        text = {
+            "trial": f"{node} nạp {v} chạy song song để thử",
+            "prepare": f"{node} nạp sẵn {v}, chưa trả lời khách",
+            "active": f"{node} nạp {v} và bắt đầu trả lời khách",
+            "restart": f"{node} nạp lại {v} sau khi khởi động",
+        }.get(str(role), f"{node} nạp {v}")
         self._add(self._lane(node), "app_load", node, text, version=e.get("version"), role=role, ids=[node])
 
     def _ev_app_unload(self, node: str, e: dict[str, Any]) -> None:
-        self._add(self._lane(node), "app_unload", node, f"{node} gỡ {_vs(e.get('version'))}",
+        why = {"revoked": " vì bị thu hồi", "retention": " vì đã có bản mới hơn"}.get(
+            str(e.get("reason")), "")
+        self._add(self._lane(node), "app_unload", node, f"{node} gỡ {_vs(e.get('version'))}{why}",
                   version=e.get("version"), reason=e.get("reason"), ids=[node])
 
     def _ev_app_load_failed(self, node: str, e: dict[str, Any]) -> None:
-        self._add(self._lane(node), "app_load_failed", node, f"{node} nạp {_vs(e.get('version'))} lỗi",
+        self._add(self._lane(node), "app_load_failed", node, f"{node} nạp {_vs(e.get('version'))} bị lỗi",
                   version=e.get("version"), ids=[node])
 
     def _ev_revocation_received(self, node: str, e: dict[str, Any]) -> None:
         self._add(self._lane(node), "revocation_received", node,
-                  f"{node} nhận cờ thu hồi {_vs(e.get('version'))}", version=e.get("version"),
+                  f"{node} nhận tin {_vs(e.get('version'))} bị thu hồi{_at(e.get('raft_index'))}",
+                  version=e.get("version"),
                   index=e.get("raft_index"), ids=[node])
 
     def _ev_leader_follow(self, node: str, e: dict[str, Any]) -> None:
         if not e.get("previous"):
             return  # first assignment after start: the Raft members entry shows it
-        self._add(self._lane(node), "leader_follow", node,
-                  f"{node} theo trưởng phòng {e.get('leader')} (Raft #{e.get('assign_index')})",
+        leader = e.get("leader")
+        text = (f"{node} bắt đầu làm trưởng phòng {self._room(node)}" if leader == node
+                else f"{node} nhận {leader} làm trưởng phòng {self._room(node)}")
+        self._add(self._lane(node), "leader_follow", node, text + _at(e.get("assign_index")),
                   index=e.get("assign_index"), ids=[node])
+
+    def _room(self, node: str) -> str:
+        lane = self._lane(node)
+        return lane.split(":", 1)[1] if lane.startswith("room:") else ""
 
     def _first(self, *key: Any) -> bool:
         """True the first time ``key`` is seen in this trace (refusals repeat every sync)."""
@@ -387,22 +434,25 @@ class SceneTrace:
     def _ev_stale_leader_ignored(self, node: str, e: dict[str, Any]) -> None:
         if self._first("stale", node, e.get("assign_index")):
             self._add(self._lane(node), "stale_leader_ignored", node,
-                      f"{node} bỏ qua phân công cũ #{e.get('assign_index')}", ids=[node])
+                      f"{node} bỏ qua phân công trưởng phòng cũ ở mục #{e.get('assign_index')}", ids=[node])
 
     def _ev_downgrade_refused(self, node: str, e: dict[str, Any]) -> None:
         if self._first("downgrade", node, e.get("offered")):
             self._add(self._lane(node), "downgrade_refused", node,
-                      f"{node} từ chối lùi về {_vs(e.get('offered'))}", ids=[node])
+                      f"{node} từ chối quay về bản cũ hơn {_vs(e.get('offered'))}", ids=[node])
 
     def _ev_chunk_rejected(self, node: str, e: dict[str, Any]) -> None:
         source = str(e.get("source") or "")
         ids = [node] + ([source] if source and not source.startswith("@") else [])
-        self._add(self._lane(node), "chunk_rejected", node, f"{node} loại một khối sai hash (từ {source})",
+        who = SOURCE_WORDS.get(source, source)
+        self._add(self._lane(node), "chunk_rejected", node,
+                  f"{node} loại một khối hỏng từ {who}: mã băm không khớp",
                   ids=ids)
 
     def _ev_quarantined(self, node: str, e: dict[str, Any]) -> None:
         target = e.get("target", "")
-        self._add(self._lane(target), "quarantined", node, f"Raft cách ly {target}", txid=e.get("txid"),
+        self._add(self._lane(target), "quarantined", node, f"Raft cách ly {target} để không chặn cả đội",
+                  txid=e.get("txid"),
                   ids=[target])
 
     def _ev_quarantine_lifted(self, node: str, e: dict[str, Any]) -> None:
@@ -421,7 +471,7 @@ class SceneTrace:
         group = e.get("group", "")
         side, others = list(e.get("side") or []), list(e.get("others") or [])
         self._add(f"room:{group}", "partition", node,
-                  f"Cắt đôi phòng {group}: {', '.join(side)} | {', '.join(others)}", fault=True,
+                  f"Cắt mạng phòng {group} làm đôi: {', '.join(side)} | {', '.join(others)}", fault=True,
                   ids=side + others)
 
     def _ev_heal(self, node: str, e: dict[str, Any]) -> None:
@@ -430,7 +480,7 @@ class SceneTrace:
     def _ev_isolate(self, node: str, e: dict[str, Any]) -> None:
         target = e.get("target", "")
         on = bool(e.get("on", True))
-        text = f"Cô lập {target}: mọi node khác cắt đường tới nó" if on else f"Nối lại mạng cho {target}"
+        text = f"Cô lập {target}: không máy nào liên lạc được với nó" if on else f"Nối lại mạng cho {target}"
         self._add(self._lane(target), "isolate", target, text, fault=on, ids=[target])
 
     def _ev_slow(self, node: str, e: dict[str, Any]) -> None:
@@ -453,7 +503,8 @@ class SceneTrace:
             return  # a machine's own rate cap (live "pace"): told once by the dashboard's pace
         target = e.get("target", "")
         if "stall" in e:
-            text = f"{'Làm kẹt' if e.get('stall') else 'Gỡ kẹt'} {target}"
+            text = (f"Làm kẹt {target}: vẫn sống nhưng không tải được khối" if e.get("stall")
+                    else f"Gỡ kẹt {target}")
         elif e.get("corrupt_next"):
             text = f"{target} sẽ gửi hỏng khối kế tiếp"
         else:
@@ -462,7 +513,8 @@ class SceneTrace:
                   ids=[target])
 
     def _ev_bad_signature(self, node: str, e: dict[str, Any]) -> None:
-        self._add(self._lane(node), "bad_signature", node, f"{node} từ chối chữ ký sai ({e.get('what')})",
+        what = SIGNED_WORDS.get(str(e.get("what")), str(e.get("what")))
+        self._add(self._lane(node), "bad_signature", node, f"{node} từ chối {what} có chữ ký sai",
                   ids=[node])
 
     # judge
@@ -489,12 +541,13 @@ class SceneTrace:
 
     def _ev_verdict_submitted(self, node: str, e: dict[str, Any]) -> None:
         self._add("judge", "verdict_submitted", node,
-                  f"Validator ký và gửi phán quyết {_vs(e.get('version'))}", version=e.get("version"),
+                  f"Validator ký phán quyết {_vs(e.get('version'))} rồi gửi leader Raft ghi vào log",
+                  version=e.get("version"),
                   verdict=e.get("verdict"), ids=[node])
 
     def _ev_verdict_rejected(self, node: str, e: dict[str, Any]) -> None:
         self._add("judge", "verdict_rejected", node,
-                  f"Raft từ chối phán quyết {_vs(e.get('version'))}: {e.get('detail')}",
+                  f"Raft không nhận phán quyết {_vs(e.get('version'))}: {e.get('detail')}",
                   version=e.get("version"), ids=[node])
 
     def _ev_verdict_held(self, node: str, e: dict[str, Any]) -> None:
@@ -524,45 +577,56 @@ class SceneTrace:
     # readiness barrier
     def _ev_tpc_votes(self, node: str, e: dict[str, Any]) -> None:
         yes, blame, reason = list(e.get("yes") or []), list(e.get("blame") or []), e.get("reason") or ""
-        text = f"Phiếu {e.get('txid')}: {len(yes)} máy sẵn sàng"
+        text = f"Kiểm phiếu rào: {len(yes)} máy sẵn sàng"
         if reason:
-            text += f"; dừng vì {reason}" + (f", đổ lỗi {', '.join(blame)}" if blame else "")
+            why = {"stalled": "có máy không tải thêm khối nào", "timeout": "hết thời gian chờ"}.get(
+                reason, _reason(reason))
+            text += f"; dừng vì {why}" + (f", do {', '.join(blame)}" if blame else "")
         self._add("tpc", "tpc_votes", node, text, txid=e.get("txid"), reason=reason,
                   seconds=e.get("seconds"), yes=len(yes), ids=blame or yes)
 
     def _ev_tpc_vote(self, node: str, e: dict[str, Any]) -> None:
-        self._add("tpc", "tpc_vote", node, f"{node} sẵn sàng ({e.get('txid')})", txid=e.get("txid"),
+        self._add("tpc", "tpc_vote", node, f"{node} báo sẵn sàng chạy {_vs(e.get('version'))}",
+                  txid=e.get("txid"),
                   version=e.get("version"), ids=[node])
 
     def _ev_tpc_broadcast(self, node: str, e: dict[str, Any]) -> None:
         targets = list(e.get("targets") or [])
         self._add("tpc", "tpc_broadcast", node,
-                  f"Gửi quyết định {e.get('decision')} của {e.get('txid')} tới {len(targets)} máy",
+                  f"Báo {len(targets)} máy: "
+                  + ("chốt bản mới" if e.get("decision") == "commit" else "hủy rào, giữ bản đang chạy"),
                   txid=e.get("txid"), decision=e.get("decision"), ids=targets)
 
     def _ev_tpc_done(self, node: str, e: dict[str, Any]) -> None:
-        self._add("tpc", "tpc_done", node, f"{node} nhận quyết định {e.get('decision')} ({e.get('txid')})",
+        word = "lệnh chốt" if e.get("decision") == "commit" else "lệnh hủy rào"
+        self._add("tpc", "tpc_done", node, f"{node} nhận {word}",
                   txid=e.get("txid"), decision=e.get("decision"), ids=[node])
 
     def _ev_tpc_asked_raft(self, node: str, e: dict[str, Any]) -> None:
         self._add("tpc", "tpc_asked_raft", node,
-                  f"{node} hỏi Raft kết quả {e.get('txid')}: {e.get('decision')}",
+                  f"{node} không nghe được quyết định nên tự hỏi Raft: rào đã "
+                  + ("chốt" if e.get("decision") == "commit" else "hủy"),
                   txid=e.get("txid"), decision=e.get("decision"), ids=[node])
 
     # gateways
     def _ev_gateway_view(self, node: str, e: dict[str, Any]) -> None:
         trial = e.get("trial")
-        text = f"{node} phục vụ {_vs(e.get('current'))}" + (f", thử {_vs(trial)}" if trial else "")
-        text += f" · Raft #{e.get('current_index')}" if e.get("current_index") else ""
+        if e.get("current"):
+            text = f"{node} trả lời khách bằng {_vs(e.get('current'))}"
+        else:
+            text = f"{node} chưa có bản nào để trả lời khách"
+        text += (f", chạy thử {_vs(trial)}" if trial else "") + _at(e.get("current_index"))
         self._add("gateway", "gateway_view", node, text, version=e.get("current"), trial=trial,
                   index=e.get("current_index"), ids=[node])
 
     def _ev_mixed_blocked(self, node: str, e: dict[str, Any]) -> None:
         self._add("gateway", "mixed_blocked", node,
-                  f"{node} chặn câu trả lời {_vs(e.get('got'))} (phiên cần {_vs(e.get('wanted'))})",
+                  f"{node} chặn một câu trả lời bằng {_vs(e.get('got'))}: khách này đã dùng "
+                  f"{_vs(e.get('wanted'))}, không cho lùi bản",
                   version=e.get("got"), wanted=e.get("wanted"), ids=[node])
 
     def _ev_behind_session(self, node: str, e: dict[str, Any]) -> None:
         if self._first("behind", node, e.get("min_index")):
             self._add("gateway", "behind_session", node,
-                      f"{node} chưa theo kịp phiên (#{e.get('known')} < #{e.get('min_index')})", ids=[node])
+                      f"{node} chưa biết bản mới mà khách đã thấy (mới tới mục #{e.get('known')}, "
+                      f"cần #{e.get('min_index')})", ids=[node])
