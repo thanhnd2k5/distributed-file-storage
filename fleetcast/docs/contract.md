@@ -1173,6 +1173,10 @@ Máy nạp trợ lý (khi bỏ phiếu PREPARE và khi chuyển bản) chỉ đ�
 `model/weights.bin` (`PackageReader.read_at`) thay vì cả tệp 64 MB: 12 máy cùng nạp lúc chốt từng cần
 ~1,5 GB một lúc trên máy ảo Docker 4 GB, máy ảo phải swap, nhịp tim trong phòng trễ, trưởng phòng đổi liên tục
 và rào sẵn sàng huỷ hết vòng này đến vòng khác (lần quay lui mất hơn 3 phút).
+Mỗi lời gọi gRPC mang `x-dst` (tên nút đích); nút nhận thấy sai tên thì từ chối (`UNAVAILABLE wrong node`)
+trước khi chạy gì. Bên gọi gặp lỗi đó hoặc `UNIMPLEMENTED` thì bỏ kênh, tạo kênh mới (phân giải lại tên) và thử
+lại một lần. Lý do: mọi nút nghe cùng cổng 7000; khi Docker tạo lại container, IP cũ của gw-1 về tay một máy
+khác, kênh cũ của dashboard vẫn nối tới IP đó và câu hỏi của khách nhận `UNIMPLEMENTED` mãi.
 
 **v2.10**, mọi máy chạy trợ lý (`apps`; không đổi dây gRPC, lệnh Raft, bất biến hay dạng spec):
 `demo_spec(apps="none"|"last"|"all")`, mặc định `"last"` như cũ (`app_last=False` vẫn là

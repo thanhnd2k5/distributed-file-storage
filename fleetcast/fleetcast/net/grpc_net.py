@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict
+from typing import NoReturn
 
 import grpc
 from google.protobuf.message import Message
@@ -42,6 +43,9 @@ CHANNEL_OPTIONS = [
     ("grpc.min_reconnect_backoff_ms", 500),
     ("grpc.max_reconnect_backoff_ms", 2_000),
 ]
+
+
+WRONG_NODE = "wrong node"
 
 
 class GrpcNetwork(Network):
@@ -85,7 +89,12 @@ class GrpcNetwork(Network):
 
     def _wrap(self, node_id: str, name: str, handler: Handler):
         async def run(request: Message, context: grpc.aio.ServicerContext) -> Message:
-            src = dict(context.invocation_metadata() or ()).get("x-src", "")
+            metadata = dict(context.invocation_metadata() or ())
+            src, dst = metadata.get("x-src", ""), metadata.get("x-dst", "")
+            if dst and dst != node_id:
+                # The caller's channel still points at an address that now belongs to another
+                # node (see call()); nothing runs here, the caller reconnects and retries.
+                await context.abort(grpc.StatusCode.UNAVAILABLE, f"{WRONG_NODE}: {node_id}, not {dst}")
             if src and frozenset((src, node_id)) in self.blocked:
                 await context.abort(grpc.StatusCode.UNAVAILABLE, "blocked by fault table")
             try:
@@ -126,6 +135,11 @@ class GrpcNetwork(Network):
             self.channels[dst] = channel
         return channel
 
+    def _forget(self, dst: str) -> None:
+        channel = self.channels.pop(dst, None)
+        if channel is not None:
+            asyncio.ensure_future(channel.close())
+
     async def call(
         self, src: str, dst: str, method: str, request: Message, timeout: float
     ) -> Message:
@@ -136,23 +150,44 @@ class GrpcNetwork(Network):
         size = request.ByteSize()
         if size >= BIG and method in DATA_METHODS:
             await self.limiter(src).send(size)
-        stub = self._channel(dst).unary_unary(
-            f"/{PACKAGE}.{method}",
-            request_serializer=request_type.SerializeToString,
-            response_deserializer=response_type.FromString,
-        )
-        try:
-            return await stub(request, timeout=timeout, metadata=(("x-src", src),))
-        except grpc.aio.AioRpcError as exc:
-            if exc.code() == grpc.StatusCode.FAILED_PRECONDITION:
-                try:
-                    detail = json.loads(exc.details() or "{}")
-                except json.JSONDecodeError:
-                    detail = {"code": "REMOTE", "message": exc.details() or ""}
-                raise RemoteError(detail.get("code", "REMOTE"), detail.get("message", ""))
-            if exc.code() == grpc.StatusCode.UNIMPLEMENTED:
-                raise RemoteError("UNIMPLEMENTED", method) from exc
-            raise NetError(f"{exc.code().name} {src}->{dst} {method}") from exc
+        for attempt in range(2):
+            stub = self._channel(dst).unary_unary(
+                f"/{PACKAGE}.{method}",
+                request_serializer=request_type.SerializeToString,
+                response_deserializer=response_type.FromString,
+            )
+            try:
+                return await stub(request, timeout=timeout,
+                                  metadata=(("x-src", src), ("x-dst", dst)))
+            except grpc.aio.AioRpcError as exc:
+                stale = exc.code() == grpc.StatusCode.UNIMPLEMENTED or (
+                    exc.code() == grpc.StatusCode.UNAVAILABLE
+                    and (exc.details() or "").startswith(WRONG_NODE)
+                )
+                if not stale:
+                    self._raise(exc, src, dst, method)
+                # Every node listens on the same port, so when Docker recreates containers an
+                # old IP can come back on another node. The channel kept the address it had
+                # resolved and reached that node instead: the dashboard's customer questions
+                # got UNIMPLEMENTED from a machine where gw-1 used to be. A new channel
+                # resolves the name again. The node refused before running anything, so a
+                # second try is safe.
+                self._forget(dst)
+                if attempt:
+                    self._raise(exc, src, dst, method)
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _raise(exc: grpc.aio.AioRpcError, src: str, dst: str, method: str) -> NoReturn:
+        if exc.code() == grpc.StatusCode.FAILED_PRECONDITION:
+            try:
+                detail = json.loads(exc.details() or "{}")
+            except json.JSONDecodeError:
+                detail = {"code": "REMOTE", "message": exc.details() or ""}
+            raise RemoteError(detail.get("code", "REMOTE"), detail.get("message", ""))
+        if exc.code() == grpc.StatusCode.UNIMPLEMENTED:
+            raise RemoteError("UNIMPLEMENTED", method) from exc
+        raise NetError(f"{exc.code().name} {src}->{dst} {method}") from exc
 
     def block(self, a: str, b: str) -> None:
         self.blocked.add(frozenset((a, b)))
