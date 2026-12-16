@@ -12,6 +12,10 @@
  * machine, gateway, time; a divider where the version changes) and "Khách tự hỏi" (a simulated
  * customer asks a suggested question every N seconds so traffic keeps flowing during a release).
  * The counter counts answers and answers older than one already seen (must stay 0).
+ *
+ * "Báo sai" (a quiet text button under each answer) sends POST /api/report {session, question,
+ * answer, version, served_by}: one report per answer. A single report pages nobody; the console
+ * raises an alert once enough distinct sessions report the same version (report_threshold).
  */
 import { versionColor } from "/static/js/core.js";
 
@@ -248,10 +252,15 @@ function renderMsg(m, isNew) {
           : h("span", null, "Từ đây trả lời bằng phiên bản ", h("b", null, `v${m.version}`))));
   }
   const me = m.who === "me";
+  const canReport = !me && !m.error && m.version;
   const meta = h("div", { class: "msg-meta" },
     me && m.auto ? h("span", { class: "auto-tag" }, "Khách tự hỏi") : null,
     h("time", { datetime: new Date(m.t).toISOString() }, clock(m.t)),
-    m.error && !m.retried ? h("button", { class: "retry", type: "button", onclick: () => retry(m) }, glyph("retry"), "Thử lại") : null);
+    m.error && !m.retried ? h("button", { class: "retry", type: "button", onclick: () => retry(m) }, glyph("retry"), "Thử lại") : null,
+    canReport && m.reported ? h("span", { class: "report is-done" }, "Đã báo sai, cảm ơn bạn") : null,
+    canReport && !m.reported ? h("button", {
+      class: "report", type: "button", title: "Báo câu trả lời này sai cho Mây Ngàn", onclick: () => report(m),
+    }, "Báo sai") : null);
   const body = m.error
     ? h("div", { class: "bubble" }, h("span", { class: "err-text" }, glyph("alert"), h("span", null, m.text)))
     : h("div", { class: "bubble" }, m.text);
@@ -421,6 +430,24 @@ async function ask(text, auto = false, mine = null) {
   paintChrome();
   scheduleAuto();
   return true;
+}
+
+const reporting = new Set();  // answer ids whose report is on its way (not saved)
+async function report(m) {
+  if (m.reported || reporting.has(m.id)) return;
+  reporting.add(m.id);
+  try {
+    const res = await fetch("/api/report", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session: state.session, question: m.q || "", answer: m.text, version: m.version, served_by: m.served_by || "" }),
+    });
+    if (res.ok) {
+      m.reported = true;
+      save();
+      replace(m);
+    }
+  } catch { /* offline: the button stays, the customer can press it again */ }
+  reporting.delete(m.id);
 }
 
 function retry(m) {

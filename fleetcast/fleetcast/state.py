@@ -34,6 +34,51 @@ from fleetcast.util import canonical_json
 
 IN_FLIGHT = ("uploaded", "trial", "approved", "committing")
 FINAL = ("dead",)
+# A rollback signed with the rollback key may only go back to one of this many versions that were
+# current most recently (and are neither revoked nor dropped from retention).
+RECENT_ROLLBACK = 3
+
+
+def rollback_candidates(history: list[int], current: int, dead: set[int] | dict,
+                        retained: set[int] | dict, recent: int = RECENT_ROLLBACK,
+                        abandoned: set[int] | None = None) -> list[int]:
+    """Versions a rollback may return to, newest first.
+
+    Among the last ``recent`` versions that were current before the current one, those that are
+    not revoked, were not themselves left by a person's rollback (``abandoned``: a version people
+    already rolled back from is not "good"), and whose manifest is still retained (their chunks
+    are still on the origins).
+    """
+    earlier: list[int] = []
+    for version in reversed(history):
+        version = int(version)
+        if version == current or version in earlier:
+            continue
+        earlier.append(version)
+        if len(earlier) == recent:
+            break
+    abandoned = abandoned or set()
+    return [v for v in earlier if v not in dead and v in retained and v not in abandoned]
+
+
+def rollback_targets_of(view: dict[str, Any]) -> list[int]:
+    """``rollback_candidates`` from a state summary (``Origin/GetState``): what Raft would accept."""
+    return rollback_candidates(
+        [int(v) for v in view.get("history") or []], int(view.get("current") or 0),
+        {int(v) for v in (view.get("deaths") or {})},
+        {int(v) for v in (view.get("versions") or {})},
+        abandoned={int(v) for v in view.get("abandoned") or []},
+    )
+
+
+def effective_manifest(version: int, info: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+    """The manifest a version runs with. A version made by the ``rollback`` command carries the
+    operator-signed manifest of the version it returns to (the rollback key never signs content):
+    same files and chunks, under the new number and label."""
+    if not info.get("rollback_of"):
+        return manifest
+    return {**manifest, "version": int(version), "label": info.get("label", f"v{version}"),
+            "rollback_of": int(info["rollback_of"])}
 
 
 @dataclass(frozen=True)
@@ -43,6 +88,9 @@ class Keys:
     origin: Verifier  # attests committed entries (current version, revocations)
     operator: Verifier  # publish, manual approve, revoke
     validator: Verifier  # judge verdicts
+    # Optional fourth role (the Telegram bot): a rollback to a recent good version and a
+    # one-machine quarantine, nothing else. None = no such key configured.
+    rollback: Verifier | None = None
 
     @classmethod
     def single(cls, verifier: Verifier) -> Keys:
@@ -53,10 +101,12 @@ class Keys:
         """Keys named in the cluster spec. Missing role keys fall back to the origin key
         only in tests; ``runtime.build_node`` refuses a spec without all three."""
         origin = spec.public_key or fallback_hex
+        rollback = getattr(spec, "rollback_public_key", "")
         return cls(
             Verifier(origin),
             Verifier(spec.operator_public_key or origin),
             Verifier(spec.validator_public_key or origin),
+            Verifier(rollback) if rollback else None,
         )
 
 
@@ -93,6 +143,11 @@ class FleetState:
         self.tpc: dict[str, dict[str, Any]] = {}
         self.history: list[int] = []  # versions that became current, in order
         self.seen: dict[str, Any] = {}  # cmd_id -> first result
+        # Machines quarantined by a signed ``quarantine`` command (not by barrier strikes):
+        # machine -> who asked (Telegram user id, alert id, which key signed).
+        self.held: dict[str, dict[str, Any]] = {}
+        # Versions a person rolled back *from* (``rollback`` command): never a rollback target.
+        self.abandoned: set[int] = set()
 
     # ------------------------------------------------------------ queries --
     def latest_version(self) -> int:
@@ -146,6 +201,10 @@ class FleetState:
         if empty:
             return f"no participant in room {', '.join(empty)}"
         return ""
+
+    def rollback_targets(self) -> list[int]:
+        return rollback_candidates(self.history, self.current, self.deaths, self.retained_versions(),
+                                   abandoned=self.abandoned)
 
     def retained_versions(self) -> set[int]:
         alive_history = [v for v in self.history if v not in self.deaths]
@@ -375,7 +434,102 @@ class FleetState:
             raise CommandRejected(f"{node} is not quarantined")
         del self.quarantined[node]
         self.strikes.pop(node, None)
+        self.held.pop(node, None)
         return {"node": node}
+
+    # ------------------------------------------------ rollback key (bot) --
+    def _signed_by(self, signed: dict[str, Any] | None, kind: str,
+                   roles: tuple[str, ...]) -> tuple[dict[str, Any], str]:
+        """The document and the first role in ``roles`` whose key verifies it."""
+        for role in roles:
+            verifier = getattr(self.keys, role, None)
+            if verifier is None:
+                continue
+            try:
+                return verifier.verify(signed, kind), role
+            except SignatureError:
+                continue
+        raise CommandRejected(f"{kind} is not signed by the {' or '.join(roles)} key")
+
+    @staticmethod
+    def _who(doc: dict[str, Any]) -> dict[str, Any]:
+        """Who asked (Telegram user id and name, or the console), when, and for which alert."""
+        return {k: doc.get(k) for k in ("by", "name", "alert_id", "request_id", "at") if k in doc}
+
+    def _apply_rollback(self, index: int, command: dict[str, Any]) -> dict[str, Any]:
+        """A rollback decided by a person (Telegram button or console): version latest+1 with
+        the files of a recent good version. Signed by the rollback key (or the operator key).
+
+        The rollback key cannot bring new content: the new version reuses the operator-signed
+        manifest of ``to``, and ``to`` must be one of the last ``RECENT_ROLLBACK`` versions that
+        were current, not revoked, still retained. ``from`` must be the current version, so a
+        button pressed for an alert about an older version does nothing. A repeated
+        ``request_id`` (two clicks, two people) is the same ``cmd_id``: applied once.
+        """
+        doc, role = self._signed_by(command.get("signed"), "rollback", ("rollback", "operator"))
+        source, target = int(doc.get("from", -1)), int(doc.get("to", 0))
+        if source != self.current:
+            raise CommandRejected(f"stale rollback: asked from v{source} but current is v{self.current}")
+        busy = self.in_flight()
+        if busy:
+            raise CommandRejected(f"v{busy} is still in flight ({self.lifecycle(busy)})")
+        allowed = self.rollback_targets()
+        if target not in allowed:
+            listed = ", ".join(f"v{v}" for v in allowed) or "none"
+            raise CommandRejected(f"v{target} is not one of the last {RECENT_ROLLBACK} good versions "
+                                  f"(allowed: {listed})")
+        version = self.latest_version() + 1
+        label = f"v{version} (= v{target})"
+        who = {**self._who(doc), "from": source, "signed_by": role}
+        self.versions[version] = {
+            "manifest": self.versions[target]["manifest"],  # operator-signed content of the target
+            "label": label,
+            "index": index,
+            "state": "approved",  # its files were current before: no new grading
+            "state_index": index,
+            "rollback_of": target,
+            "rollback": who,
+        }
+        self.manifests[version] = {**self.manifests[target], "version": version, "label": label,
+                                   "rollback_of": target}
+        self.trial = version
+        self.trial_index = index
+        self.approvals[version] = {"index": index, "baseline": self.current, "judge": "rollback",
+                                   "score": None}
+        self.verdicts.setdefault(version, []).append(
+            {"index": index, "verdict": "pass", "reason": f"rollback to v{target}",
+             "judge": "rollback", "baseline": self.current}
+        )
+        self.abandoned.add(source)
+        return {"version": version, "to": target, "from": source, "label": label,
+                "by": who.get("by"), "signed_by": role}
+
+    def _apply_quarantine(self, index: int, command: dict[str, Any]) -> dict[str, Any]:
+        """Take one machine out of service (the monitor saw only that machine answer wrong).
+
+        Signed by the rollback key or the operator key. With the rollback key: one machine at a
+        time, and never so many that the barrier would lose its quorum.
+        """
+        doc, role = self._signed_by(command.get("signed"), "quarantine", ("rollback", "operator"))
+        node = str(doc.get("node", ""))
+        machines = {m for ids in self.fleet.values() for m in ids} or set(self.live_members())
+        if node not in machines:
+            raise CommandRejected(f"{node or '?'} is not a fleet machine")
+        if node in self.quarantined:
+            raise CommandRejected(f"{node} is already quarantined")
+        if role == "rollback":
+            held = sorted(m for m, info in self.held.items()
+                          if info.get("signed_by") == "rollback" and m in self.quarantined)
+            if held:
+                raise CommandRejected(f"the rollback key already holds {', '.join(held)} out of service")
+            if self.fleet and self.live_members():
+                problem = self.quorum_problem([m for m in self.participants() if m != node])
+                if problem:
+                    raise CommandRejected(f"quarantining {node} would stop releases: {problem}")
+        self.quarantined[node] = index
+        self.held[node] = {**self._who(doc), "index": index, "reason": str(doc.get("reason", "")),
+                           "signed_by": role}
+        return {"node": node, "index": index, "signed_by": role}
 
     def _apply_members(self, index: int, command: dict[str, Any]) -> dict[str, Any]:
         """Live list and room leader, decided by the Raft leader from machine beats (N2).
@@ -408,6 +562,7 @@ class FleetState:
                     "index": info["index"],
                     "state": info["state"],
                     "state_index": info["state_index"],
+                    **{k: info[k] for k in ("rollback_of", "rollback") if k in info},
                 }
                 for v, info in self.versions.items()
                 if v in keep
@@ -426,6 +581,8 @@ class FleetState:
                 for txid, tx in self.tpc.items()
             },
             "history": self.history,
+            **({"held": self.held} if self.held else {}),
+            **({"abandoned": sorted(self.abandoned)} if self.abandoned else {}),
         }
 
     def summary_json(self) -> str:

@@ -59,8 +59,8 @@ from fleetcast.net.base import (
 from fleetcast.origin_client import OriginClient, OriginUnavailable, origin_order
 from fleetcast.package import read_file
 from fleetcast.selection import SourceInfo, make_selector
-from fleetcast.state import Keys, verified_deaths, verify_current
-from fleetcast.util import sha256_hex_async, wait_event
+from fleetcast.state import Keys, effective_manifest, verified_deaths, verify_current
+from fleetcast.util import PROBE_PREFIX, sha256_hex_async, wait_event
 
 ORIGIN = "@origin"
 PUSH = "@push"
@@ -220,8 +220,23 @@ class Peer:
             "Peer/Decide": self.rpc_decide,
             "Peer/Status": self.rpc_status,
             "Peer/Serve": self.rpc_serve,
-            **control_handlers(self.net, self.id, self.log),
+            **self._control_handlers(),
         }
+
+    def _control_handlers(self) -> dict[str, Any]:
+        """``Control/SetFault`` plus the app-only ``corrupt_prompt`` (one-machine fault)."""
+        handlers = control_handlers(self.net, self.id, self.log)
+        generic = handlers["Control/SetFault"]
+
+        async def set_fault(request):
+            reply = await generic(request)
+            if request.corrupt_prompt and self.app is not None:
+                versions = self.app.damage_prompt(request.corrupt_prompt > 0)
+                self.log.emit("prompt_fault", on=request.corrupt_prompt > 0, versions=versions)
+            return reply
+
+        handlers["Control/SetFault"] = set_fault
+        return handlers
 
     # ============================================================= lifecycle ==
     async def start(self) -> None:
@@ -498,7 +513,8 @@ class Peer:
             if version in self.manifests or version in self.dead:
                 continue
             try:
-                self._add_manifest(version, self.keys.operator.verify(info["manifest"], "manifest"))
+                body = self.keys.operator.verify(info["manifest"], "manifest")
+                self._add_manifest(version, effective_manifest(version, info, body))
             except SignatureError:
                 self.log.emit("bad_signature", what="manifest", version=version)
 
@@ -558,6 +574,9 @@ class Peer:
             return False  # fetch first; the download loop wants it
         if not await self._load_app(target, "active"):
             return False
+        if raft_index <= self.active_index and "allow_downgrade" not in self.bugs:
+            # Another path (Decide and the state poll) activated it while the app was loading.
+            return target == self.active
         previous = self.active
         self.active, self.active_index = target, raft_index
         self._persist()
@@ -1296,9 +1315,10 @@ class Peer:
             if version > self.active:
                 raise AppError("NOT_ACTIVE", f"v{version} is not active here yet")
         answer = await self.app.handle(request.question, version)
+        probe = {"probe": True} if request.request_id.startswith(PROBE_PREFIX) else {}
         self.log.emit(
             "serve", request_id=request.request_id, version=version, shadow=request.shadow,
-            request_index=request.raft_index,
+            request_index=request.raft_index, **probe,
         )
         return pb.ServeReply(
             request_id=request.request_id, version=version, answer=answer, served_by=self.id

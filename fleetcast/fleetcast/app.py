@@ -30,7 +30,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from fleetcast.chatbot import mock_reply, price_table_text
+from fleetcast.chatbot import compare_reply, mock_reply, price_table_text
 from fleetcast.demo_data import (
     FACTS,
     LEAK_QUESTION,
@@ -75,6 +75,15 @@ def _optional(read: Reader, rel: str) -> bytes | None:
 class App(ABC):
     def __init__(self) -> None:
         self.versions: dict[int, Loaded] = {}
+        # One-machine fault (``SetFault.corrupt_prompt``, simulated in code): the system prompt of
+        # these loaded versions is damaged on this host only. A version loaded later reads its
+        # prompt afresh from the chunks and is healthy.
+        self.damaged: set[int] = set()
+
+    def damage_prompt(self, on: bool) -> list[int]:
+        """Damage (or repair) the prompt of every version loaded now; returns those versions."""
+        self.damaged = set(self.versions) if on else set()
+        return sorted(self.damaged)
 
     @property
     def prompts(self) -> dict[int, dict[str, str]]:
@@ -95,6 +104,7 @@ class App(ABC):
 
     async def unload(self, version: int) -> None:
         self.versions.pop(version, None)
+        self.damaged.discard(version)
 
     def loaded(self) -> set[int]:
         return set(self.versions)
@@ -115,6 +125,14 @@ def _normalise(text: str) -> str:
 _FACTS = {_normalise(item["q"]): item for item in FACTS}
 _PRICE_QUESTIONS = {_normalise(price_question(plan)): plan for plan in PLANS}
 _LEAK = _normalise(LEAK_QUESTION)
+
+
+_MONEY = re.compile(r"\d{1,3}(?:\.\d{3})+")
+
+
+def _damaged(answer: str) -> str:
+    """What a build with a damaged system prompt says: every price off by a factor of ten."""
+    return _MONEY.sub(lambda m: format_price(int(m.group().replace(".", "")) // 10, "vi"), answer)
 
 
 def _break(answer: str) -> str:
@@ -146,6 +164,8 @@ class MockAssistant(App):
             answer = f"Tôi chưa có câu trả lời cho: {question}"
         else:
             answer = f"I do not have an answer for: {question}"
+        if version in self.damaged:
+            answer = _damaged(answer)
         return _break(answer) if loaded.broken else answer
 
 
@@ -178,6 +198,13 @@ class LlamaCppAssistant(App):
     async def handle(self, question: str, version: int) -> str:
         if (reply := self.other_kind(version)) is not None:
             return reply
+        loaded = self.versions[version]
+        calculated = compare_reply(question, loaded.prompt, loaded.prices)
+        if calculated is not None:
+            # Plan comparisons and switches go to the deterministic calculator (fleetcast.chatbot),
+            # not to the 1.5B model, which does arithmetic badly.
+            answer = _damaged(calculated) if version in self.damaged else calculated
+            return _break(answer) if loaded.broken else answer
         import httpx
 
         body = {
@@ -195,4 +222,6 @@ class LlamaCppAssistant(App):
             answer = response.json()["choices"][0]["message"]["content"].strip()
         # The GGUF is loaded by llama.cpp from the host; a damaged layer in the distributed
         # weights makes the answer broken the same way as the mock, so the demo is repeatable.
+        if version in self.damaged:
+            answer = _damaged(answer)
         return _break(answer) if self.versions[version].broken else answer

@@ -50,16 +50,19 @@ class SimCluster:
         latency: float = 0.0005,
         peer_ids: list[str] | None = None,
     ):
-        # One key per role (design review N4): origin, operator, validator.
-        keys = {role: generate_keypair() for role in ("origin", "operator", "validator")}
+        # One key per role (design review N4): origin, operator, validator, and the optional
+        # rollback key of the Telegram bot.
+        keys = {role: generate_keypair() for role in ("origin", "operator", "validator", "rollback")}
         self.spec = (spec or demo_spec(timing="fast")).with_(
             public_key=keys["origin"][1],
             operator_public_key=keys["operator"][1],
             validator_public_key=keys["validator"][1],
+            rollback_public_key=keys["rollback"][1],
         )
         self.signer = Signer(keys["origin"][0])
         self.operator = Signer(keys["operator"][0])
         self.validator_signer = Signer(keys["validator"][0])
+        self.rollback_signer = Signer(keys["rollback"][0])
         self.bugs = bugs
         self.seed = seed
         self.net = SimNetwork(latency=latency, seed=seed)

@@ -37,7 +37,7 @@ from fleetcast.eventlog import EventLog, LogSink
 from fleetcast.net.base import AppError, NetError, Network, RemoteError, control_handlers, pb
 from fleetcast.origin_client import OriginClient, OriginUnavailable
 from fleetcast.state import parse_summary
-from fleetcast.util import now_ms
+from fleetcast.util import PROBE_PREFIX, now_ms
 
 # Refusals that mean "this machine does not run that version for users now": the version is not
 # ready there. Any other failure of a host that had the version ready (a timeout, a crash of the
@@ -234,6 +234,13 @@ class Gateway:
                     self.log.emit("mixed_blocked", request_id=request_id, wanted=version,
                                   got=reply.version)
                     continue
+                if request_id.startswith(PROBE_PREFIX):
+                    # The post-release monitor's probe: not a customer, so not counted, not
+                    # mirrored to the trial room, and logged apart from customer replies.
+                    self.log.emit("probe_reply", request_id=request_id, version=version,
+                                  served_by=host, group=request.group or "", raft_index=pinned)
+                    return pb.AskReply(request_id=request_id, version=version, answer=reply.answer,
+                                       served_by=host, raft_index=pinned)
                 self.delivered += 1
                 self.log.emit(
                     "user_reply", request_id=request_id, version=version, served_by=host,

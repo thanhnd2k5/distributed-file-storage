@@ -23,7 +23,16 @@ KEY_ENV = {
     "origin": "FLEETCAST_SIGNING_KEY",
     "operator": "FLEETCAST_OPERATOR_KEY",
     "validator": "FLEETCAST_VALIDATOR_KEY",
+    "rollback": "FLEETCAST_ROLLBACK_KEY",  # the Telegram bot's key (optional role)
 }
+
+
+def load_optional_signer(key_file: str | None, role: str) -> Signer | None:
+    """Like ``load_signer`` but None when the key is not configured (optional roles)."""
+    try:
+        return load_signer(key_file, role)
+    except SystemExit:
+        return None
 
 
 def load_signer(key_file: str | None = None, role: str = "origin") -> Signer:

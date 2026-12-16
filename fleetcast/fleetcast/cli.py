@@ -11,6 +11,9 @@
     python -m fleetcast status --spec cluster.json
     python -m fleetcast admin --spec cluster.json revoke 3
     python -m fleetcast rollback --spec cluster.json --to 1     # publishes v(latest+1) = v1's files
+    python -m fleetcast report --spec cluster.json --version 5 --note "báo sai giá khi đổi gói"
+    python -m fleetcast monitor --spec cluster.json --logs logs   # post-release probes, alerts
+    python -m fleetcast telebot --spec cluster.json --logs logs   # Telegram alerts and buttons
     python -m fleetcast fault --spec cluster.json --target A3 --rate 1e6 --delay 0.2
     python -m fleetcast check logs/
     python -m fleetcast experiment all --out runs/
@@ -34,21 +37,27 @@ def _spec(path: str) -> ClusterSpec:
     return ClusterSpec.load(path)
 
 
+KEY_ROLES = ("origin", "operator", "validator", "rollback")
+SPEC_FIELD = {"origin": "public_key", "operator": "operator_public_key",
+              "validator": "validator_public_key", "rollback": "rollback_public_key"}
+
+
 def cmd_keygen(args: argparse.Namespace) -> int:
-    """One Ed25519 key per role (design review N4): origin, operator, validator."""
+    """One Ed25519 key per role (design review N4): origin, operator, validator, and rollback (the
+    Telegram bot: roll back to a recent good version, quarantine one machine, nothing else).
+    ``--only rollback`` adds that one key to an existing setup and keeps the others."""
     from fleetcast.crypto import generate_keypair
 
     out = Path(args.key_dir)
     out.mkdir(parents=True, exist_ok=True)
     publics = {}
-    for role in ("origin", "operator", "validator"):
+    roles = [args.only] if getattr(args, "only", "") else list(KEY_ROLES)
+    for role in roles:
         seed, publics[role] = generate_keypair()
         (out / f"{role}.key").write_text(seed + "\n", encoding="utf-8")
         print(f"{role:9} private seed -> {out / (role + '.key')} (keep it out of git)")
     if args.spec:
-        spec = _spec(args.spec).with_(public_key=publics["origin"],
-                                      operator_public_key=publics["operator"],
-                                      validator_public_key=publics["validator"])
+        spec = _spec(args.spec).with_(**{SPEC_FIELD[role]: publics[role] for role in roles})
         spec.save(args.spec)
         print(f"public keys written into {args.spec}")
     return 0
@@ -197,6 +206,60 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    """Staff "Báo lỗi bản này": a ``bug_report`` and, at once, a ``bug_alert`` in the log
+    directory (the Telegram bot and the dashboard pick it up). Reporting never rolls back: the
+    person on call decides."""
+    from fleetcast.eventlog import EventLog, LogSink
+    from fleetcast.monitor import AlertBook, alert_text, staff_alert
+    from fleetcast.origin_client import OriginClient
+    from fleetcast.state import parse_summary
+
+    spec = _spec(args.spec)
+
+    async def read_view() -> dict:
+        net = _client_net(spec)
+        try:
+            reply = await OriginClient("_cli", net, spec.origin_ids(), spec.timing_profile()).get_state(
+                confirmed=True)
+            return parse_summary(reply.state_json)
+        finally:
+            await net.close()
+
+    view = asyncio.run(read_view())
+    version = int(args.version or view.get("current") or 0)
+    if not version:
+        print("no current version to report")
+        return 1
+    log = EventLog(args.node, LogSink(args.logs, keep_memory=False))
+    log.emit("bug_report", source="staff", version=version, note=args.note, by=args.by)
+    alert = staff_alert(AlertBook(), view, version, args.note, args.by)
+    if alert is not None:
+        log.emit("bug_alert", **alert)
+        print(alert_text(alert))
+    return 0
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    from fleetcast.monitor import run_service
+
+    try:
+        asyncio.run(run_service(args.spec, args.logs, args.id))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def cmd_telebot(args: argparse.Namespace) -> int:
+    from fleetcast.telebot import run_service
+
+    try:
+        asyncio.run(run_service(args.spec, args.logs))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def cmd_judge_accuracy(args: argparse.Namespace) -> int:
     from fleetcast.judge_eval import main
 
@@ -266,7 +329,8 @@ def cmd_fault(args: argparse.Namespace) -> int:
                                        corrupt_next=args.corrupt,
                                        judge_blocked=args.judge_blocked, judge=args.judge,
                                        block=args.block.split(",") if args.block else [],
-                                       unblock_all=args.unblock), 5)
+                                       unblock_all=args.unblock,
+                                       corrupt_prompt=args.corrupt_prompt), 5)
         print("ok")
         await net.close()
 
@@ -299,9 +363,11 @@ def build_parser() -> argparse.ArgumentParser:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("keygen", help="create the origin, operator and validator keys")
+    p = sub.add_parser("keygen", help="create the origin, operator, validator and rollback keys")
     p.add_argument("--key-dir", default="keys")
     p.add_argument("--spec", help="write the public keys into this cluster spec")
+    p.add_argument("--only", default="", choices=["", *KEY_ROLES],
+                   help="create only this role's key (e.g. add the rollback key, keep the others)")
     p.set_defaults(func=cmd_keygen)
 
     p = sub.add_parser("spec", help="write a cluster spec (3 origins, rooms, 2 gateways)")
@@ -362,6 +428,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--operator-key", default="keys/operator.key")
     p.set_defaults(func=cmd_rollback)
 
+    p = sub.add_parser("report", help="staff bug report about a version: an alert at once")
+    p.add_argument("--spec", required=True)
+    p.add_argument("--version", type=int, default=0, help="default: the current version")
+    p.add_argument("--note", required=True)
+    p.add_argument("--by", default="staff (CLI)")
+    p.add_argument("--logs", default="logs", help="the fleet's shared log directory")
+    p.add_argument("--node", default="cli", help="log file name (<node>.jsonl)")
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("monitor", help="post-release monitor: probe every app host, raise alerts")
+    p.add_argument("--spec", required=True)
+    p.add_argument("--logs", default="logs")
+    p.add_argument("--id", default="monitor")
+    p.set_defaults(func=cmd_monitor)
+
+    p = sub.add_parser("telebot", help="Telegram bot: alerts with rollback / quarantine buttons")
+    p.add_argument("--spec", required=True)
+    p.add_argument("--logs", default="logs")
+    p.set_defaults(func=cmd_telebot)
+
     p = sub.add_parser("ask", help="ask the assistant through a gateway")
     p.add_argument("--spec", required=True)
     p.add_argument("question")
@@ -385,6 +471,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="validator only: switch the judge live")
     p.add_argument("--block", default="", help="comma list of nodes to cut off (in-code table)")
     p.add_argument("--unblock", action="store_true", help="remove every block on the target")
+    p.add_argument("--corrupt-prompt", type=int, default=0,
+                   help="app host only: 1 damages the system prompt of the versions loaded now, -1 repairs")
     p.set_defaults(func=cmd_fault)
 
     p = sub.add_parser("check", help="run the invariant checker on a log directory")

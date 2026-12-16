@@ -104,7 +104,8 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `tpc_vote` | `txid`, `version`, `vote="yes"`. Chỉ phiếu yes được ghi | |
 | `tpc_done` | `txid`, `decision` | |
 | `tpc_asked_raft` | `txid`, `decision` | |
-| `serve` | `request_id`, `version`, `shadow`, `request_index` (chỉ số cổng đã ghim; `0` với câu hỏi chấm của validator) | I3, I5 |
+| `serve` | `request_id`, `version`, `shadow`, `request_index` (chỉ số cổng đã ghim; `0` với câu hỏi chấm của validator), `probe` (`true` với câu thăm dò của bộ giám sát) | I3, I5 |
+| `prompt_fault` | `on`, `versions`: lỗi "hỏng lời nhắc một máy" bật/tắt (`SetFault.corrupt_prompt`) trên máy này | |
 | `peer_state` | `active`, `loaded`, `progress` (`{version: [đã có, tổng]}`), `leader`, `assign_index`, `dead`, `group`, `quarantined`. Thay đổi chỉ về tiến độ được ghi tối đa 5 lần mỗi giây | |
 | `state_snapshot` | `active`, `active_index`, `loaded`, `dead`, `chunks`, `complete`, `bad_chunks` (khối có hash sai tên), `exclusive_held` (`{version: số khối chỉ thuộc bản đó}`), `orphans` (số khối không thuộc bản nào máy biết), `leader`, `assign_index`, `quarantined` | I2, I3, I4 |
 | `blob_gc` | `count`, `orphans` (có khi đây là khối mồ côi: không bản nào máy biết dùng tới) | I3 |
@@ -121,6 +122,7 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `user_reply` | `request_id`, `version`, `served_by`, `group`, `raft_index` (chỉ số đã ghim), `session`, `min_index`, `arrived` (giờ máy, ms, lúc yêu cầu tới cổng) | I1, I3, I5, I7 |
 | `mixed_blocked` | `request_id`, `wanted`, `got`. Câu trả lời sai bản bị chặn, không tới người dùng | |
 | `shadow_reply` | `request_id`, `version`, `served_by` | |
+| `probe_reply` | `request_id` (bắt đầu bằng `probe-`), `version`, `served_by`, `group`, `raft_index`: câu thăm dò của bộ giám sát. Ghi **thay cho** `user_reply`, nên không tính vào số liệu khách; không gửi bản sao sang phòng thử | |
 | `app_timeout` | `request_id`, `version`, `hosts` (máy có bản đó sẵn sàng nhưng quá hạn hoặc lỗi lúc trả lời): trả `APP_TIMEOUT` thay vì `NO_READY_MACHINE` | |
 
 ### Validator (`validator.py`)
@@ -145,6 +147,29 @@ Cột "Kiểm tra" ghi bất biến dùng tới sự kiện đó.
 | `verdict_submitted` | `version`, `verdict`, `baseline`, `detail` | |
 | `verdict_rejected` | `version`, `detail` (ví dụ phiếu chấm so với bản không còn là bản hiện hành) | |
 | `validator_error` | `error` | |
+
+### Giám sát sau phát hành, báo sai, Telegram (`monitor.py`, `telebot.py`, dashboard, CLI)
+
+Không sự kiện nào ở đây là lệnh Raft; quyết định của người bấm đi vào Raft qua lệnh `rollback` /
+`quarantine` (`raft_commit`, xem contract mục 5). Bộ kiểm tra bất biến bỏ qua các sự kiện này.
+
+| `ev` | Ai ghi | Trường |
+| --- | --- | --- |
+| `monitor_state` | `monitor` | `on`, `interval`, `window`, `threshold`, `judge` |
+| `monitor_control` | dashboard (live) | `on`, `interval?`: nút bật/tắt giám sát; dịch vụ `monitor` đọc và làm theo |
+| `monitor_error` | `monitor` | `error`: mỗi lỗi khác nhau ghi một lần (vd. không đọc được trạng thái) |
+| `probe_result` | `monitor` | `version`, `machine`, `room`, `probe` (mã câu), `kind` (`price`, `speed`, `contact`, `compare`, `switch`, …), `ok` (`null` = không chấm được, không tính), `why`, `by` (`hard_checks`, tên giám khảo hoặc `none`). Câu sai có thêm `question`, `answer`, `expected` |
+| `bug_report` | dashboard, CLI `report` | `source` (`customer`/`staff`), `version`, với khách: `session`, `question`, `answer`, `served_by`; với nhân viên: `note`, `by` |
+| `bug_alert` | `monitor`, dashboard, CLI `report` | `alert_id`, `version`, `label`, `source` (`monitor`/`customer`/`staff`), `suggest` (`rollback`/`quarantine`/`none`), `target`, `targets`, `machine` (máy gợi ý cách ly), `room`, `wrong`, `total`, `threshold`, `window`, `machines`, `rooms`, `examples` (tối đa 3: `question`, `answer`, `expected`, `machine`), `note`, `reports`, `created`, `expires` (epoch ms, 10 phút) |
+| `bug_alert_action` | `telebot`, dashboard | `alert_id`, `action` (`rollback`/`quarantine`/`ignore`), `ok`, `via` (`telegram`/`dashboard`), `by`, `name`, `version`, `to`, `machine`, `raft_index`, `duplicate`, `error` |
+| `decision_submitted` | kho gốc (leader) | `kind` (`rollback`/`quarantine`), `request_id`, `by`, `alert_id`, `to`, `machine`: lệnh có chữ ký đã qua kiểm, sắp ghi vào Raft |
+| `telegram_on` / `telegram_off` | `telebot` | `chats`, `rollback_key` / `reason="no token"` (bot ngồi yên) |
+| `telegram_unreachable` / `telegram_reachable` | `telebot` | `error`: ghi một lần mỗi khi mất / có lại kết nối; bot thử lại lặng lẽ |
+| `telegram_alert_sent` | `telebot` | `alert_id`, `version`, `chats` |
+| `telegram_unknown_chat` | `telebot` | `chat_id`, `user_id`, `username`: tin từ người không có trong danh sách, bị bỏ qua |
+| `telegram_ignored` | `telebot` | `chat_id`, `user_id`, `reason`: nút bấm bởi người không có quyền |
+| `telegram_rollback_done` | `telebot` | `alert_id`, `version`, `to`, `machines`, `total`: mọi máy đã chạy bản quay lui |
+| `telegram_error` | `telebot` | `method`, `chat_id`, `error` (token đã bị xoá khỏi thông báo) |
 
 ### Gây lỗi và bộ dàn cảnh (`net/base.py`, `cluster.py`, node `harness`)
 

@@ -7,7 +7,10 @@
  *   Dừng sau giám khảo      switch, POST /api/action/hold {on}
  *   Giám khảo               the judges the server offers; Claude (paid) needs a second click
  *   [Sự cố ▾]               popover: isolate a machine / the Raft leader / a gateway (two-step each),
- *                           reconnect, block the judge, "Khôi phục tất cả"
+ *                           reconnect, block the judge, "Khôi phục tất cả", and the post-release watch:
+ *                           "Báo lỗi bản này" (staff report, POST /api/action/report {note}: an alert at once),
+ *                           a damaged system prompt on one app host (POST /api/action/corrupt_prompt {node, on}),
+ *                           probing on/off (POST /api/action/monitor {on}) and, in sim, scenes 10 and 11
  *   right end               the release in flight: "Duyệt tay" and "Thu hồi" (two-step)
  *
  *   createToolbar({ split, onPackage }) → { root, update(frame), destroy() }
@@ -123,7 +126,7 @@ injectCSS("live-toolbar", `
 .tl-row-side { margin-left: auto; min-width: 0; font-size: var(--fs-md); line-height: var(--lh-md); color: var(--text-2); text-align: right; }
 .tl-row-side b { color: var(--text); font-weight: 600; }
 .tl-row-c { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.tl-row-c .select { flex: 1 1 110px; }
+.tl-row-c .select, .tl-row-c .input { flex: 1 1 110px; min-width: 0; }
 .tl-cuts { display: flex; flex-wrap: wrap; gap: 6px; }
 .tl-cuts:empty { display: none; }
 .tl-cut { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 4px 0 10px; border: 1px solid var(--warning); border-radius: var(--r-ctl); font-size: var(--fs-md); font-weight: 600; color: var(--text); background: var(--warning-soft); }
@@ -145,6 +148,7 @@ const OPTIONS = [
   { id: "good", title: "Cập nhật trợ lý", sub: "Bản tốt, trả lời đầy đủ hơn", expect: "Dự kiến đạt", tone: "good" },
   { id: "price", title: "Đổi bảng giá", sub: "Giá mới cho các gói dịch vụ", expect: "Dự kiến đạt", tone: "good" },
   { id: "bad", title: "Bản lỗi", sub: "Mô hình hỏng, phải dừng ở phòng thử", expect: "Dự kiến trượt", tone: "critical" },
+  { id: "leaky", title: "Bản lọt lưới", sub: "Thêm gói Max; sai giá khi khách hỏi so sánh, đổi gói", expect: "Đạt, rồi bị giám sát bắt", tone: "critical" },
 ];
 const JUDGE_NAME = { rules: "Luật", sim: "Giả lập", claude: "Claude" };
 const JUDGE_TIP = {
@@ -285,6 +289,18 @@ export function createToolbar(opts = {}) {
     row("gateway", "Cô lập cổng", null, el("div", { class: "tl-row-c" }, gwSel, gwBtns)),
     row("judge", "Giám khảo", judgeSide, blockBtns),
     healBtn);
+  /* the post-release watch: a staff report, one machine's damaged prompt, probing, scenes 10-11 (sim) */
+  const noteInput = el("input", { class: "input", type: "text", maxlength: "200", placeholder: "Ghi chú, ví dụ: báo sai giá khi đổi gói", "aria-label": "Ghi chú báo lỗi" });
+  const reportBtns = el("span", { class: "tl-row-c" });
+  const reportSide = el("span", { class: "tl-row-side" });
+  const appSel = el("select", { class: "select", "aria-label": "Máy chạy trợ lý" });
+  const promptBtns = el("span", { class: "tl-row-c" });
+  const watchSide = el("span", { class: "tl-row-side" });
+  const watchBtns = el("span", { class: "tl-row-c" });
+  faultPop.insertBefore(row("operator", "Báo lỗi bản này", reportSide, el("div", { class: "tl-row-c" }, noteInput), reportBtns), healBtn);
+  faultPop.insertBefore(row("app", "Hỏng lời nhắc một máy", null, el("div", { class: "tl-row-c" }, appSel, promptBtns)), healBtn);
+  faultPop.insertBefore(row("validator", "Giám sát sau phát hành", watchSide, watchBtns), healBtn);
+  appSel.addEventListener("change", () => { arming.disarm(); faultPop._k = ""; repaint(); });
   nodeSel.addEventListener("change", () => { arming.disarm(); faultPop._k = ""; repaint(); });
   gwSel.addEventListener("change", () => { arming.disarm(); faultPop._k = ""; repaint(); });
 
@@ -519,6 +535,15 @@ export function createToolbar(opts = {}) {
     ]).filter((x, i, a) => x && a.indexOf(x) === i);
   }
 
+  function fill(sel, ids) {
+    const want = ids.join(",");
+    if (sel._ids === want) return;
+    const keep = sel.value;
+    sel._ids = want;
+    sel.replaceChildren(...ids.map((x) => el("option", { value: x }, x)));
+    if (ids.includes(keep)) sel.value = keep;
+  }
+
   function paintFaults(f) {
     const peers = f.peers || [];
     const gws = f.gateways || [];
@@ -530,7 +555,9 @@ export function createToolbar(opts = {}) {
     show(faultCount, problems > 0);
     faultBtn.setAttribute("aria-label", problems ? `Sự cố, ${problems} đang xảy ra` : "Sự cố");
     if (menu !== "faults") return;
-    const k = JSON.stringify([cutIds, val.blocked, val.judge, raft.leader, raft.term, arming.key, arming.busy, nodeSel.value, gwSel.value, peers.map((p) => p.id).join(","), gws.map((g) => g.id).join(",")]);
+    const w = f.watch || {};
+    const k = JSON.stringify([cutIds, val.blocked, val.judge, raft.leader, raft.term, raft.current, arming.key, arming.busy, nodeSel.value, gwSel.value, appSel.value,
+      peers.map((p) => p.id).join(","), gws.map((g) => g.id).join(","), w.probing, w.monitor, w.app_hosts, w.damaged, (f.scene || {}).status]);
     if (faultPop._k === k) return;
     faultPop._k = k;
 
@@ -540,14 +567,6 @@ export function createToolbar(opts = {}) {
     if (!raft.leader) badges.push(el("span", { class: "badge badge--critical" }, icon("alert", 12), "Chưa có leader Raft"));
     fState.replaceChildren(...(badges.length ? badges : [el("span", { class: "badge badge--good" }, icon("circleCheck", 12), "Bình thường")]));
 
-    const fill = (sel, ids) => {
-      const want = ids.join(",");
-      if (sel._ids === want) return;
-      const keep = sel.value;
-      sel._ids = want;
-      sel.replaceChildren(...ids.map((x) => el("option", { value: x }, x)));
-      if (ids.includes(keep)) sel.value = keep;
-    };
     fill(nodeSel, peers.map((p) => p.id));
     fill(gwSel, gws.map((g) => g.id));
     const n = nodeSel.value;
@@ -571,6 +590,50 @@ export function createToolbar(opts = {}) {
       },
     }, icon(val.blocked ? "unlock" : "lock", 16), val.blocked ? "Bỏ chặn giám khảo" : "Chặn giám khảo"));
     healBtn.disabled = arming.busy === "heal";
+    paintWatch(f);
+  }
+
+  function paintWatch(f) {
+    const raft = f.raft || {};
+    const cur = Number(raft.current || 0);
+    const w = f.watch || {};
+    const probing = w.probing || {};
+    const mon = w.monitor || {};
+    const on = !!(probing.local ? probing.on : mon.on);
+    const hosts = Array.isArray(w.app_hosts) ? w.app_hosts : (f.peers || []).filter((p) => p.app).map((p) => p.id);
+    const damaged = new Set(Array.isArray(w.damaged) ? w.damaged : []);
+    const sceneRunning = (f.scene || {}).status === "running";
+    setText(reportSide, cur ? `bản hiện hành v${cur}` : "chưa có bản hiện hành");
+    reportBtns.replaceChildren(el("button", {
+      class: "btn", type: "button", disabled: !cur || arming.busy === "report" || null,
+      onclick: () => arming.run("report", async () => {
+        const r = await act("report", { version: cur, note: noteInput.value.trim() }, (d) => `Đã báo lỗi v${d.version || cur}: cảnh báo đã gửi người trực`, "báo lỗi");
+        if (r.ok) noteInput.value = "";
+      }),
+    }, icon("flag", 16), "Báo lỗi bản này"));
+    fill(appSel, hosts);
+    const a = appSel.value;
+    const broken = damaged.has(a);
+    promptBtns.replaceChildren(...(broken
+      ? [el("button", { class: "btn", type: "button", disabled: arming.busy === `prompt:${a}` || null,
+        onclick: () => arming.run(`prompt:${a}`, () => act("corrupt_prompt", { node: a, on: false }, `Đã sửa lời nhắc của ${a}`, "sửa lời nhắc")) }, icon("refresh", 16), "Sửa lại")]
+      : arming.confirmable(`prompt:${a}`, "Làm hỏng", `Xác nhận làm hỏng ${a}`,
+        () => arming.run(`prompt:${a}`, () => act("corrupt_prompt", { node: a, on: true }, `Đã làm hỏng lời nhắc trên ${a}`, "làm hỏng lời nhắc")),
+        { icon: "bug", disabled: !a })));
+    setText(watchSide, on ? `đang thăm dò${(probing.interval || mon.interval) ? `, ${probing.interval || mon.interval} s/lượt` : ""}` : "đang tắt");
+    const kids = [el("button", {
+      class: "btn", type: "button", disabled: arming.busy === "monitor" || null,
+      onclick: () => arming.run("monitor", () => act("monitor", { on: !on }, on ? "Đã tắt thăm dò" : "Đã bật thăm dò", "bật tắt thăm dò")),
+    }, icon(on ? "pause" : "play", 16), on ? "Tắt thăm dò" : "Bật thăm dò")];
+    if (f.mode === "sim") {
+      for (const [n, title] of Object.entries(f.more_scenes || {})) {
+        kids.push(el("button", {
+          class: "btn", type: "button", title, disabled: sceneRunning || arming.busy === `scene:${n}` || null,
+          onclick: () => arming.run(`scene:${n}`, () => act(`/api/scene/${n}`, {}, `Đang chạy cảnh ${n}`, `cảnh ${n}`)),
+        }, icon("play", 16), `Cảnh ${n}`));
+      }
+    }
+    watchBtns.replaceChildren(...kids);
   }
 
   function paintFlight(f) {

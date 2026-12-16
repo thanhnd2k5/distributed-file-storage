@@ -8,7 +8,10 @@
 # - the judge starts as the offline rules (no paid call until someone picks Claude in the
 #   console); FLEETCAST_JUDGE=claude in deploy/.env to start with Claude Haiku;
 # - gateways copy 20% of customer questions to the trial room (each copy is one more answer
-#   from the shared model).
+#   from the shared model);
+# - the post-release monitor probes every 8 s (demo range 5-10 s; default 60 s) with the
+#   rules judge, alerts at 3 wrong in the latest 10 probes; the dashboard's customer
+#   "Báo sai" alerts at 3 distinct sessions in 5 minutes.
 # Every value can still be overridden from deploy/.env or the shell.
 
 x-llm: &llm
@@ -38,6 +41,10 @@ services:
       FLEETCAST_EVAL_MIN_CASES: ${FLEETCAST_EVAL_MIN_CASES:-5}
       FLEETCAST_EVAL_PARALLEL: ${FLEETCAST_EVAL_PARALLEL:-2}
 
+  monitor:
+    environment:
+      FLEETCAST_MONITOR_INTERVAL: ${FLEETCAST_MONITOR_INTERVAL:-8}
+
   dashboard:
     # read-only, only for the model's name on the Thành phần page (GGUF header)
     volumes:
@@ -46,3 +53,4 @@ services:
       FLEETCAST_MODEL_FILE: /models/model.gguf
       FLEETCAST_EVAL_PROFILE: ${FLEETCAST_EVAL_PROFILE:-demo}
       FLEETCAST_DEMO_WEIGHTS_MB: ${FLEETCAST_DEMO_WEIGHTS_MB:-64}
+      FLEETCAST_REPORT_THRESHOLD: ${FLEETCAST_REPORT_THRESHOLD:-3}

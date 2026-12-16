@@ -1,6 +1,6 @@
 """The live demo on Docker, in one command each (docs/demo-live.md).
 
-    python scripts/demo_live.py up       # keys (first time), build, start 20 containers + llama
+    python scripts/demo_live.py up       # keys (first time), build, start 22 containers + llama
     python scripts/demo_live.py status   # leader, current version, releases, invariants
     python scripts/demo_live.py reset    # clean state in seconds: heal, judge rules, nothing in flight
     python scripts/demo_live.py reset --pro 200000   # ... and a current version whose Pro = 200.000
@@ -69,12 +69,18 @@ def wait(predicate, timeout: float, what: str) -> dict:
 def cmd_up() -> int:
     keys = ROOT / "deploy" / "keys"
     if not all((keys / f"{role}.key").exists() for role in ("origin", "operator", "validator")):
-        print("keygen: deploy/keys/{origin,operator,validator}.key + public keys in deploy/cluster.json")
+        print("keygen: deploy/keys/{origin,operator,validator,rollback}.key + public keys in "
+              "deploy/cluster.json")
         subprocess.run([sys.executable, "-m", "fleetcast", "keygen", "--key-dir", "deploy/keys",
                         "--spec", "deploy/cluster.json"], cwd=ROOT, check=True)
-    api_key = keys / "anthropic_api_key"
-    if not api_key.exists():
-        api_key.write_text("", encoding="utf-8")  # compose needs the file; empty = rules judge only
+    elif not (keys / "rollback.key").exists():
+        print("keygen --only rollback: the Telegram bot's key + its public key in deploy/cluster.json")
+        subprocess.run([sys.executable, "-m", "fleetcast", "keygen", "--key-dir", "deploy/keys",
+                        "--spec", "deploy/cluster.json", "--only", "rollback"], cwd=ROOT, check=True)
+    # compose needs these files; empty = rules judge only / the Telegram bot stays idle
+    for name in ("anthropic_api_key", "telegram_token", "telegram_chats"):
+        if not (keys / name).exists():
+            (keys / name).write_text("", encoding="utf-8")
     if not (ROOT / "deploy" / "models" / "model.gguf").exists():
         print("missing deploy/models/model.gguf (Qwen2.5-1.5B-Instruct Q4_K_M): see docs/demo-live.md")
         return 1

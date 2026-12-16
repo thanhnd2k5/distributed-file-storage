@@ -115,3 +115,56 @@ def read_log_dir(directory: str | Path) -> list[dict[str, Any]]:
                 except json.JSONDecodeError:
                     continue  # a torn last line of a killed process
     return events
+
+
+class LogTail:
+    """New lines of every ``*.jsonl`` in a directory since the last call (services outside the core,
+    like the post-release monitor and the Telegram bot, read each other's events this way).
+
+    ``from_end``: start at the current end of each file that exists now (skip history); files
+    that appear later are read from their start.
+    """
+
+    def __init__(self, directory: str | Path, from_end: bool = True):
+        self.directory = Path(directory)
+        self.offsets: dict[Path, int] = {}
+        self.partial: dict[Path, str] = {}
+        if from_end and self.directory.is_dir():
+            for path in self.directory.glob("*.jsonl"):
+                try:
+                    self.offsets[path] = path.stat().st_size
+                except OSError:
+                    continue
+
+    def read(self) -> list[dict[str, Any]]:
+        fresh: list[dict[str, Any]] = []
+        if not self.directory.is_dir():
+            return fresh
+        for path in sorted(self.directory.glob("*.jsonl")):
+            start = self.offsets.get(path, 0)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size < start:
+                start = 0  # truncated or replaced
+            if size == start:
+                continue
+            with path.open("rb") as handle:
+                handle.seek(start)
+                chunk = handle.read()
+            self.offsets[path] = start + len(chunk)
+            text = self.partial.pop(path, "") + chunk.decode("utf-8", errors="replace")
+            lines = text.split("\n")
+            if not text.endswith("\n"):
+                self.partial[path] = lines.pop()
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    fresh.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        fresh.sort(key=lambda e: e.get("ts") or 0)
+        return fresh

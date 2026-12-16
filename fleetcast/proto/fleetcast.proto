@@ -312,4 +312,6 @@ message FaultRequest {
   bool unblock_all = 7;       // remove every block set on this node
   int32 hold = 8;             // validator only: 1 = hold verdicts after the judge, -1 = do not hold
   bool release_verdict = 9;   // validator only: send the held verdict now ("Tiếp")
+  int32 corrupt_prompt = 10;  // app hosts only: 1 = damage the system prompt of the versions loaded
+                              // now (one-machine fault, simulated in code), -1 = repair them
 }

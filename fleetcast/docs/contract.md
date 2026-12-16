@@ -169,10 +169,14 @@ chữ ký`, nên lệnh gửi lại hai lần chỉ được áp dụng một l�
 | `manifest` | Leader hỏi `HasChunks` hai node còn lại; node nào im thì hỏi lại, tối đa 3 lượt (mỗi node chỉ tính một lần). Khối nào vẫn chưa có trên ít nhất 2/3 node thì từ chối (W = 2). Đủ thì ghi `create_version` |
 | `approve` (`{version, baseline, reason}`) | Duyệt tay. Nếu bản còn ở `uploaded` thì leader ghi `set_trial` trước, sau đó ghi `approve` |
 | `revoke` (`{version, reason}`) | Ghi `revoke`: dựng cờ thu hồi |
+| `rollback` (`{from, to, request_id, alert_id, by, name, at, expires?}`) | Quay lui do **người bấm** (nút Telegram hoặc "Duyệt thay trên màn hình"). Ký bằng khóa `rollback` hoặc khóa người vận hành. Leader kiểm chữ ký, từ chối khi `expires` (epoch ms) đã qua, rồi ghi lệnh Raft `rollback` với `cmd_id = "rb-" + request_id` |
+| `quarantine` (`{node, request_id, alert_id, by, name, at, reason, expires?}`) | Cách ly một máy (gợi ý "Cách ly máy X" của bộ giám sát). Ký bằng khóa `rollback` hoặc khóa người vận hành; `cmd_id = "qt-" + request_id` |
 
-Không có lệnh "quay lui". Quay lui là **phát một bản mới** có cùng file với bản cũ
-(`python -m fleetcast rollback --to N`, `publisher.rollback`). Bản mới có `label="vM (= vN)"` và
-`rollback_of=N`; khối của nó đã có sẵn ở mọi nơi nên không tốn byte truyền.
+Quay lui của người vận hành (CLI, nút "Quay lui" của dashboard) vẫn là **phát một bản mới** có
+cùng file với bản cũ (`python -m fleetcast rollback --to N`, `publisher.rollback`). Bản mới có
+`label="vM (= vN)"` và `rollback_of=N`; khối của nó đã có sẵn ở mọi nơi nên không tốn byte truyền.
+Quay lui theo cảnh báo (`rollback` ở trên, mục 5) cho cùng kết quả nhưng không ký manifest mới:
+Raft dùng lại manifest người vận hành đã ký của bản đích.
 
 `OriginClient` (`fleetcast/origin_client.py`):
 
@@ -223,6 +227,7 @@ Không có lệnh "quay lui". Quay lui là **phát một bản mới** có cùng
 | `release_verdict` | Chỉ validator: gửi phán quyết đang chờ ("Tiếp"). `ok=false` khi không có gì chờ |
 | `block` | Danh sách node bị cắt khỏi node này (bảng chặn, mục 1) |
 | `unblock_all` | Gỡ mọi cặp chặn có node này |
+| `corrupt_prompt` | Chỉ máy chạy ứng dụng (từ v2.9): `1` là làm hỏng lời nhắc hệ thống của các bản đang nạp trên riêng máy này (mọi số tiền chia 10; lỗi một máy, giả lập trong code), `-1` là sửa lại. `0` giữ nguyên. Ghi `prompt_fault`. Máy tự lành khi nạp lại bản từ khối (bản chốt sau đó) |
 
 Mỗi lần gọi ghi sự kiện `fault_set`.
 
@@ -239,27 +244,36 @@ Mỗi lần gọi ghi sự kiện `fault_set`.
 - `Verifier.verify(signed, kind)` kiểm chữ ký trước, rồi kiểm `kind` trong body; sai một trong hai
   là `SignatureError`.
 
-**Ba khóa, mỗi vai trò một khóa** (`state.Keys`):
+**Bốn khóa, mỗi vai trò một khóa** (`state.Keys`; khóa thứ tư, `rollback`, là tùy chọn):
 
 | Khóa | Ai giữ khóa bí mật | Nạp từ | Khóa công khai trong spec |
 | --- | --- | --- | --- |
 | origin | 3 node kho gốc | `--key-file`, `FLEETCAST_SIGNING_KEY` hoặc `FLEETCAST_SIGNING_KEY_FILE` | `public_key` |
 | operator | người vận hành (CLI, dashboard) | `--operator-key` (mặc định `keys/operator.key`), `FLEETCAST_OPERATOR_KEY` hoặc `FLEETCAST_OPERATOR_KEY_FILE` | `operator_public_key` |
 | validator | validator | `--validator-key-file`, `FLEETCAST_VALIDATOR_KEY` hoặc `FLEETCAST_VALIDATOR_KEY_FILE` | `validator_public_key` |
+| rollback | bot Telegram (`telebot`) | `FLEETCAST_ROLLBACK_KEY` hoặc `FLEETCAST_ROLLBACK_KEY_FILE` (secret `rollback_key`) | `rollback_public_key` (rỗng: Raft không nhận chữ ký `rollback` nào) |
 
-- `python -m fleetcast keygen --key-dir <thư mục> --spec <spec>` tạo cả ba cặp khóa: ghi seed
-  hex vào `origin.key`, `operator.key`, `validator.key` và ghi ba khóa công khai vào spec.
-- `runtime.check_keys` từ chối chạy khi spec thiếu một trong ba khóa công khai.
+- `python -m fleetcast keygen --key-dir <thư mục> --spec <spec>` tạo cả bốn cặp khóa: ghi seed
+  hex vào `origin.key`, `operator.key`, `validator.key`, `rollback.key` và ghi bốn khóa công khai
+  vào spec. `--only rollback` chỉ tạo khóa `rollback` (đội máy đã có ba khóa kia).
+- `runtime.check_keys` từ chối chạy khi spec thiếu một trong ba khóa công khai đầu. Thiếu
+  `rollback_public_key` thì vẫn chạy; chỉ nút Telegram không làm gì (leader trả lỗi chữ ký).
+- **Khóa `rollback` chỉ làm được hai việc** (Raft kiểm, mục 5): quay lui từ bản hiện hành về một
+  trong 3 bản hiện hành gần nhất trước đó (chưa thu hồi, còn giữ khối, không phải bản người ta vừa
+  bỏ bằng một lần quay lui), và cách ly **một** máy mỗi lúc. Nó không ký được manifest, `approve`,
+  `revoke`, phiếu chấm, hay quay lui xa hơn.
 - Validator từ chối chạy khi khóa của nó không khớp `validator_public_key`.
 - **Giới hạn đã biết:** 3 node kho gốc dùng chung một khóa origin.
 
-Có 6 loại `kind`:
+Có 8 loại `kind`:
 
 | `kind` | Nội dung | Ai ký | Ai kiểm |
 | --- | --- | --- | --- |
 | `manifest` | manifest (mục 4) | người vận hành (`publish`, `rollback`) | leader trước khi ghi; lệnh `create_version`; máy trước khi tải |
 | `approve` | `version`, `baseline` (bản hiện hành lúc duyệt), `reason` | người vận hành | leader; lệnh `approve` |
 | `revoke` | `version`, `reason` | người vận hành | leader; lệnh `revoke` |
+| `rollback` | `from`, `to`, `request_id`, `alert_id`, `by` (mã người dùng Telegram hoặc `dashboard`), `name`, `at` (epoch ms), `expires` | khóa `rollback` (bot) hoặc người vận hành | leader (hạn nút); lệnh `rollback` |
+| `quarantine` | `node`, `request_id`, `alert_id`, `by`, `name`, `at`, `reason`, `expires` | khóa `rollback` hoặc người vận hành | leader (hạn nút); lệnh `quarantine` |
 | `verdict` | `version`, `package_kind`, `baseline`, `verdict` (`pass`/`fail`), `score`, `passed`, `total`, `threshold`, `reason`, `judge`, `decided_by`, `cases_digest`, `view_index`, `failed`, `validator`. Với gói mô hình `cases_digest` là sha256 của `eval/cases.json`; với gói khác là `spec_digest(kind)`, sha256 của chính sách và bảng kiểm trong code validator | validator | leader trong `SubmitVerdict`; lệnh `verdict` |
 | `current` | `version`, `raft_index`, `raft_term`, `txid` | kho gốc, cho mục `tpc_decide commit` đã chốt | máy trước khi kích hoạt (qua `Decide`, `GetDecision` hoặc `proofs.current` trong bản tóm tắt) |
 | `death` | `version`, `raft_index`, `raft_term` | kho gốc, cho mục thu hồi đã chốt | máy trước khi xử lý cờ thu hồi (`proofs.deaths`) |
@@ -361,7 +375,9 @@ uploaded → trial → approved → committing → current → retired
 | `revoke` | chữ ký người vận hành; bản đang phát hoặc `retired` (không phải `current`) | chuyển sang `dead`, ghi cờ thu hồi (`by="operator"`); huỷ 2PC đang mở của bản đó |
 | `tpc_start` | `txid` mới; bản ở `approved` (thêm `trial` khi bật lỗi cài sẵn `skip_approval`); không có 2PC nào khác đang mở; danh sách tham gia có ít nhất 2/3 số máy trong cấu hình và ít nhất 1 máy mỗi phòng (`FleetState.quorum_problem`) | mở giao dịch `started` với danh sách tham gia; bản sang `committing` |
 | `tpc_decide` | giao dịch đang mở. Với `commit`: bản ở `committing` và lớn hơn `current` | `commit`: **quyết định và bản hiện hành trong cùng một lệnh**. Bản cũ sang `retired`, bản mới sang `current`; `current_index` = chỉ số của lệnh này; xoá bản thử; xoá điểm phạt của các máy tham gia. `abort`: bản trở về trạng thái trước đó; mỗi máy trong `blame` bị cộng một điểm phạt; đủ `quarantine_after` điểm thì bị cách ly |
-| `unquarantine` | máy đang bị cách ly | bỏ cách ly, xoá điểm phạt |
+| `unquarantine` | máy đang bị cách ly | bỏ cách ly, xoá điểm phạt (và xoá `held` của máy) |
+| `rollback` | chữ ký khóa `rollback` hoặc người vận hành (`kind` `rollback`); `from == current`; không có bản đang phát; `to` thuộc `rollback_targets()`: trong `RECENT_ROLLBACK = 3` bản hiện hành gần nhất trước bản hiện hành, không `dead`, còn giữ, không nằm trong `abandoned` | tạo bản `latest + 1` ở `approved` với **manifest đã ký của bản `to`** (không có nội dung mới), `label="vM (= vN)"`, `rollback_of`, `rollback: {by, name, at, alert_id, request_id, from, signed_by}`; ghi phiếu duyệt `judge="rollback"`; `trial = M`; thêm `from` vào `abandoned`. Sau đó leader mở 2PC như mọi bản đã duyệt, nên `current` chỉ tăng. `cmd_id = "rb-<request_id>"`: hai lần bấm, hai người bấm, chỉ một bản |
+| `quarantine` | chữ ký khóa `rollback` hoặc người vận hành; máy thuộc đội và chưa bị cách ly. Với khóa `rollback`: chưa giữ máy nào khác, và bỏ máy này ra vẫn đủ ngưỡng của hàng rào (`quorum_problem`) | cách ly máy (như `quarantine_after`), ghi `held[node] = {by, name, at, alert_id, reason, signed_by, index}`. Máy hết cách ly bằng `unquarantine` (như cũ) |
 | `members` | trưởng nhóm (nếu có) nằm trong danh sách máy sống | ghi danh sách máy sống và trưởng nhóm của phòng; chỉ số của lệnh là `assign_index` (mục 7) |
 
 **Bản tóm tắt.** `Origin/GetState` trả về `FleetState.summary()` cộng thêm trường `proofs`:
@@ -375,6 +391,11 @@ uploaded → trial → approved → committing → current → retired
 - `known_versions`, `approvals`, `verdicts`, `deaths`;
 - `groups`: theo phòng, gồm `leader`, `live`, `index`;
 - `quarantined` (máy → chỉ số lúc bị cách ly) và `strikes`;
+- `held` (chỉ khi có): máy bị cách ly bằng lệnh `quarantine` → ai bấm, lúc nào, cảnh báo nào;
+- `abandoned` (chỉ khi có): các bản đã bị bỏ bằng lệnh `rollback`, không còn là đích quay lui;
+- `versions[v].rollback` với bản tạo bằng lệnh `rollback`; manifest của bản đó vẫn là manifest đã
+  ký của bản đích, máy và validator đọc nó qua `state.effective_manifest` (đổi `version`, `label`,
+  `rollback_of` theo mục Raft);
 - `tpc`: mỗi giao dịch có `version`, `participants`, `state`, `start_index`, `decision_index`,
   `reason`;
 - `history`;
@@ -837,6 +858,24 @@ chỉ số mới.
     một bản đã có manifest hợp lệ (kể cả bản đang thử chưa duyệt), dù không đưa được nội dung lạ.
     Máy chưa tự kiểm chữ ký validator trên phiếu duyệt.
 
+**Bot Telegram và khóa `rollback` (v2.9).**
+
+- **Ai chiếm được một tài khoản Telegram trong danh sách cho phép** (hoặc chính token của bot)
+  chỉ làm được: quay lui về một bản tốt gần đây (1 trong 3 bản hiện hành gần nhất, chưa thu hồi,
+  không phải bản vừa bị bỏ), hoặc cách ly một máy (không bao giờ tới mức hàng rào mất ngưỡng).
+  **Không đưa được nội dung mới**: khóa `rollback` không ký được manifest, không duyệt, không thu
+  hồi, không chấm; bản quay lui dùng lại manifest người vận hành đã ký của bản đích. Mọi lần bấm
+  ghi vào Raft mã người dùng Telegram, tên, thời điểm và mã cảnh báo.
+- Nút hết hạn sau 10 phút (leader kiểm `expires`); nút của một cảnh báo về bản cũ không làm gì
+  (`from` phải là bản hiện hành). Bấm hai lần chỉ ra một lệnh (`request_id`).
+- Bot chỉ nghe tin từ chat **và** người dùng có trong `telegram_chats`; tin của người khác bị bỏ
+  qua (ghi `telegram_unknown_chat`). Token không bao giờ ra log (bị xoá khỏi mọi thông báo lỗi).
+- Lõi (Raft, hàng rào, định tuyến cổng, chia khối) không phụ thuộc Telegram. Không có token hoặc
+  không tới được Telegram: bot ghi một dòng rồi ngồi yên hoặc thử lại lặng lẽ; quay lui của người
+  vận hành (dashboard, CLI) vẫn chạy.
+- **Giới hạn đã biết:** mã phiên của nút "Báo sai" do trình duyệt khách tự chọn, nên một người cố
+  ý có thể giả nhiều phiên. Báo sai chỉ tạo cảnh báo; quyết định vẫn là của người trực.
+
 ## 11. Giao diện cắm
 
 **Ứng dụng** (`fleetcast/app.py`).
@@ -954,6 +993,11 @@ chỉ số mới.
 | `GET /api/story?id=<id>` | | Dấu vết theo `id` (xem `traces`) |
 | `GET /api/story?since=<epoch ms>` | | Mọi sự kiện được ghi từ lúc đó (tối đa 15 phút trước, 20 000 sự kiện), dựng lại thành nhịp ngay khi gọi. Thêm `since`, `events`. Thẻ máy bắt đầu từ trạng thái **hiện tại** của đội máy |
 | `GET /api/traces` | | `{traces: [{id, kind, title, version, status, started, ended}]}`, mới nhất trước |
+| `POST /api/report` | `{session, version, question?, answer?, served_by?}` | Nút "Báo sai" dưới mỗi câu trả lời của trang khách (v2.9). Ghi `bug_report` (`source="customer"`); mỗi phiên chỉ tính một lần cho một bản; đủ `FLEETCAST_REPORT_THRESHOLD` (mặc định 3) phiên khác nhau trong 5 phút về **bản hiện hành** thì ghi một `bug_alert`. `{ok, counted, threshold, alert: bool}`. 400 khi thiếu `session`/`version`. Câu hỏi của khách **không bao giờ** được gửi cho giám khảo |
+| `POST /api/action/report` | `{version?, note?, by?}` | "Báo lỗi bản này" của nhân viên: `bug_report` (`source="staff"`) và `bug_alert` ngay, không cần ngưỡng. Mặc định bản hiện hành. `{ok, action, alert_id, version}` |
+| `POST /api/action/alert` | `{alert_id, action: "rollback"\|"quarantine"\|"ignore", to?, node?}` | "Duyệt thay trên màn hình": quyết định một cảnh báo đang mở, ký bằng khóa người vận hành của dashboard (lệnh Raft `rollback`/`quarantine`, mục 5). Ghi `bug_alert_action` (`via="dashboard"`). `{ok, action, version?, to?, node?}`. 404 cảnh báo lạ; 409 đã xử lý, hết hạn (10 phút) hoặc Raft từ chối |
+| `POST /api/action/monitor` | `{on: bool = true, interval?}` | Bật/tắt bộ giám sát hỏi thăm dò. Sim: bộ giám sát chạy trong dashboard. Live: ghi `monitor_control`, dịch vụ `monitor` đọc log và làm theo |
+| `POST /api/action/corrupt_prompt` | `{node?, on: bool = true}` | Lỗi "hỏng lời nhắc một máy" (`SetFault.corrupt_prompt`); `node` phải là máy chạy ứng dụng. `{ok, action, node, versions}` |
 
 Mỗi thao tác người vận hành (phát hành, tải lên, duyệt, thu hồi, quay lui, cô lập, nối mạng) tự
 mở một dấu vết khi không có cảnh nào chạy. Thao tác trong lúc một bản đang phát (vd. cô lập leader)
@@ -973,7 +1017,9 @@ trễ theo lô 0,5 s) và sự kiện ghi trước lúc mở dấu vết bị b�
 | `traces` | Như `GET /api/traces` |
 | `trace` | Thêm `kind`, `version`, `title` |
 | `operator` | `{ready, error}`: dashboard có khóa người vận hành không (sim luôn `ready`) |
-| `demo` | `{variants: ["good","price","bad"], busy, eval_profile}` |
+| `demo` | `{variants: ["good","price","bad","leaky"], busy, eval_profile}` (`leaky`: bản "lọt lưới", v2.9) |
+| `more_scenes` | Cảnh 10, 11 (v2.9), cùng dạng với `scenes`; chạy bằng `POST /api/scene/{n}` (sim) |
+| `watch` | Thẻ "Giám sát sau phát hành" (v2.9): `{monitor: {on, interval, window, threshold, judge}, probing, probes, versions: [{version, ok, wrong}], machines: [{machine, total, wrong}], wrong: [ví dụ], pending: cảnh báo đang mở của bản hiện hành\|null, actions: [{alert_id, action, ok, via, by, name, version, to, machine, error}], damaged: [máy], reports: {sessions, threshold, recent}, app_hosts, current}`. `pending`: `{alert_id, version, label, source: "monitor"\|"customer"\|"staff", suggest: "rollback"\|"quarantine"\|"none", target, targets, machine, room, wrong, total, threshold, machines, rooms, examples: [{question, answer, expected, machine}], note, reports, created, expires}` |
 
 **Cấu hình chạy demo thật** (môi trường, `deploy/compose.demo.yml`)
 
@@ -985,6 +1031,13 @@ trễ theo lô 0,5 s) và sự kiện ghi trước lúc mở dấu vết bị b�
 | `FLEETCAST_EVAL_PARALLEL` | validator | Số câu hỏi chấm gửi cùng lúc (mặc định 2) |
 | `FLEETCAST_MIRROR_FRACTION` | cổng | Ghi đè `mirror_fraction` của spec (demo 0,2) |
 | `LLAMA_MAX_TOKENS`, `LLAMA_TIMEOUT` | máy chạy ứng dụng | Giới hạn câu trả lời của mô hình thật (demo 120 token, 60 s) |
+| `FLEETCAST_MONITOR_INTERVAL` | `monitor` | Giây giữa hai vòng thăm dò (mặc định 60; demo 8). Mỗi vòng hỏi mỗi máy chạy ứng dụng một câu |
+| `FLEETCAST_MONITOR_WINDOW`, `FLEETCAST_MONITOR_THRESHOLD` | `monitor` | Cảnh báo khi ít nhất `THRESHOLD` (3) trong `WINDOW` (10) câu thăm dò gần nhất của bản hiện hành sai |
+| `FLEETCAST_JUDGE` (của `monitor`, đặt từ `FLEETCAST_MONITOR_JUDGE`) | `monitor` | Giám khảo cho câu thăm dò đã qua kiểm cứng: `rules` (mặc định) hoặc `claude` |
+| `FLEETCAST_REPORT_THRESHOLD` | dashboard | Số phiên khách khác nhau bấm "Báo sai" trong 5 phút để có cảnh báo (mặc định 3) |
+| `FLEETCAST_TELEGRAM_TOKEN_FILE`, `FLEETCAST_TELEGRAM_CHATS_FILE` | `telebot` | Token bot và danh sách chat/người dùng được phép (mỗi số một dòng hoặc cách nhau dấu phẩy), mount từ `deploy/keys/telegram_token`, `deploy/keys/telegram_chats` |
+| `FLEETCAST_TELEGRAM_API` | `telebot` | Gốc Bot API (mặc định `https://api.telegram.org`); test dùng máy chủ giả trên 127.0.0.1 |
+| `FLEETCAST_ROLLBACK_KEY_FILE` | `telebot` | Khóa `rollback` (secret `rollback_key` từ `deploy/keys/rollback.key`) |
 
 Bộ câu hỏi có `"fail_fast": true`: lỗi kiểm cứng đầu tiên ở bất kỳ câu nào là `fail` (validator
 ngừng hỏi; các câu chưa hỏi là "chưa chấm" và không tính là đạt). Đây là luật chặt hơn, không lỏng
@@ -1073,6 +1126,23 @@ Sách là van Steen & Tanenbaum, *Distributed Systems*, bản 4 (DS4).
 | Đọc đơn điệu | DS4 §7.3.1 |
 
 ## Lịch sử hợp đồng
+
+**v2.9**, giám sát sau phát hành, báo sai, bot Telegram và khóa `rollback` (lõi không phụ thuộc
+Telegram):
+
+- Khóa thứ tư `rollback` (`rollback_public_key` trong spec, tùy chọn). Tài liệu ký `rollback`,
+  `quarantine`; lệnh Raft `rollback`, `quarantine`; trường tóm tắt `held`, `abandoned`,
+  `versions[v].rollback` (mục 3, 5). Node cũ đọc được log Raft cũ; log mới có lệnh `rollback`
+  cần node mới (mọi node dùng chung một image, nên dựng lại một lần).
+- `FaultRequest.corrupt_prompt = 10` (trường mới, tương thích ngược).
+- Câu thăm dò: mã yêu cầu bắt đầu bằng `probe-` (`util.PROBE_PREFIX`). Cổng ghi `probe_reply` thay
+  cho `user_reply` và không gửi bản sao sang phòng thử; máy ghi `serve` với `probe: true`. Số liệu
+  khách không tính câu thăm dò.
+- Dịch vụ mới `monitor` (`python -m fleetcast monitor`) và `telebot` (`python -m fleetcast
+  telebot`); CLI `report --version N --note "..."`, `keygen --only rollback`, `fault
+  --corrupt-prompt 1|-1`.
+- Dashboard: route `/api/report`, thao tác `report`, `alert`, `monitor`, `corrupt_prompt`; khung
+  `watch`, `more_scenes`; biến thể demo `leaky`; cảnh 10, 11 (sim).
 
 **v2.8**, relay khi chạy chậm (không đổi dây gRPC, không đổi lệnh Raft): đường gửi FIFO không giữ
 chỗ cho lần gửi đã huỷ và chỉ giới hạn khối dữ liệu (tin điều khiển lớn như bản tóm tắt trạng

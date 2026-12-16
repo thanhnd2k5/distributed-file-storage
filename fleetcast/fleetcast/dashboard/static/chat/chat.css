@@ -93,6 +93,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .retry:hover { border-color: var(--ink-3); }
 .retry svg { width: 13px; height: 13px; }
+/* "Báo sai": a quiet text button, only as loud as the time next to it */
+.report { padding: 0; border: 0; background: none; color: var(--ink-3); font: inherit; cursor: pointer; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 2px; transition: color 120ms var(--ease), text-decoration-color 120ms var(--ease); }
+.report:hover, .report:focus-visible { color: var(--ink); text-decoration-color: currentColor; }
+.report.is-done { cursor: default; text-decoration: none; }
 
 /* technical footnote: separate fields under the answer */
 .stub {

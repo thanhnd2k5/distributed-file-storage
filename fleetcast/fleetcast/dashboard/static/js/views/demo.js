@@ -144,6 +144,8 @@ const SCENE_TIPS = {
   5: "Leader Raft chết giữa rào 2PC; máy kẹt làm rào bị hủy cho tới khi Raft cách ly nó",
   6: "Dựng đội máy có cài sẵn một lỗi; bộ kiểm tra bất biến phải bắt được",
   7: "Người phát hành đứt kết nối giữa chừng; chạy lại chỉ gửi những khối còn thiếu",
+  10: "Bản lọt lưới đạt bộ đề, lên cả đội; bộ giám sát hỏi thăm dò, thấy sai ở nhiều phòng, gửi Telegram; người trực bấm quay lui",
+  11: "Lời nhắc hỏng trên riêng một máy; bộ giám sát thấy chỉ máy đó sai và gợi ý cách ly máy đó thay vì quay lui",
 };
 /* Scenes whose story never calls the judge (manual approval or their own judge); any other may. */
 const NOT_JUDGED = new Set([1, 4, 6]);
@@ -785,7 +787,7 @@ export function mount(container, ctx = {}) {
     const s = sceneOf(f);
     const isRunning = s.status === "running" && !!s.n;
     const sim = f.mode === "sim";
-    const list = Object.entries(f.scenes || {})
+    const list = Object.entries(Object.assign({}, f.scenes || {}, f.more_scenes || {}))
       .map(([n, t]) => ({ n: Number(n), title: String(t ?? "") }))
       .filter((x) => x.n > 0)
       .sort((a, b) => a.n - b.n);

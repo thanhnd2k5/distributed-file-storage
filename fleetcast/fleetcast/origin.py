@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 from fleetcast.blobstore import BlobStore, MemoryBlobStore
@@ -48,7 +49,7 @@ from fleetcast.util import canonical_json, is_hash, sha256_hex, sha256_hex_async
 
 NOTIFY_ON = {
     "create_version", "set_trial", "verdict", "approve", "revoke", "tpc_start", "tpc_decide",
-    "members", "unquarantine",
+    "members", "unquarantine", "rollback", "quarantine",
 }
 REPAIR_BATCH = 16
 
@@ -616,6 +617,8 @@ class OriginNode:
     async def _operator(self, signed: dict[str, str]) -> tuple[int, Any]:
         """Operator commands: the leader checks the signature before writing (N4)."""
         kind = json.loads(signed["body"]).get("kind", "")
+        if kind in ("rollback", "quarantine"):
+            return await self._decision(kind, signed)
         doc = self.keys.operator.verify(signed, kind)
         cmd_id = f"op-{signed['sig'][:32]}"  # a resent command is applied once (N10)
         if kind == "manifest":
@@ -631,6 +634,29 @@ class OriginNode:
         if kind == "revoke":
             return await self._submit({"type": "revoke", "signed": signed, "cmd_id": cmd_id})
         raise ValueError(f"unknown operator command {kind}")
+
+    async def _decision(self, kind: str, signed: dict[str, str]) -> tuple[int, Any]:
+        """A person's rollback or one-machine quarantine (Telegram button or console), signed with
+        the rollback key or the operator key. The leader checks the signature before writing;
+        Raft checks the rest (``FleetState._apply_rollback``). The command id is the request id of
+        the alert, so two clicks or two people make one rollback."""
+        doc = None
+        for verifier in (self.keys.rollback, self.keys.operator):
+            if verifier is not None and verifier.ok(signed, kind):
+                doc = verifier.verify(signed, kind)
+                break
+        if doc is None:
+            raise SignatureError(f"{kind} is not signed by the rollback or the operator key")
+        expires = doc.get("expires")
+        if expires and time.time() * 1000 > float(expires):
+            # The alert's buttons last 10 minutes. Checked here, before writing (like the
+            # signature), because Raft's apply never reads the clock.
+            raise CommandRejected(f"{kind} expired: the alert's buttons last 10 minutes")
+        request = str(doc.get("request_id") or signed["sig"][:32])[:80]
+        prefix = "rb" if kind == "rollback" else "qt"
+        self.log.emit("decision_submitted", kind=kind, request_id=request, by=doc.get("by"),
+                      alert_id=doc.get("alert_id"), to=doc.get("to"), machine=doc.get("node"))
+        return await self._submit({"type": kind, "signed": signed, "cmd_id": f"{prefix}-{request}"})
 
     async def _check_replicas(self, hashes: list[str]) -> None:
         """W = 2: every chunk must already be on at least 2 of the 3 origin nodes."""

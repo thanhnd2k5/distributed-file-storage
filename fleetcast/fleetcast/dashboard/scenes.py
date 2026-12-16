@@ -190,6 +190,8 @@ def lifecycle_path(cluster, version: int) -> str:
             name = "approved" if result.get("verdict") == "pass" else "dead"
         elif cmd == "revoke":
             name = "dead"
+        elif cmd == "rollback":
+            name = "approved"  # a person's rollback: created and approved by one entry
         elif cmd == "tpc_start":
             name = "committing"
         elif cmd == "tpc_decide":
@@ -949,6 +951,199 @@ async def scene_9(stage, say: Say, **_: Any) -> dict[str, Any]:
     return {"kind": "images", "good": good, "bad": bad}
 
 
+# ----------------------------------------------------- post-release watch --
+WATCH_INTERVAL = 5.0  # s between probe rounds in scenes 10 and 11 (the spec's demo range: 5-10 s)
+DECISION_WAIT = 600.0  # s a scene waits for a person (the alert's buttons last 10 minutes)
+
+
+def _is_chatbot(stage) -> bool:
+    """The fleet's current version is a Mây Ngàn chatbot build (scenes 10-11 can go on from it)."""
+    cluster = stage.cluster
+    state = _state(cluster)
+    if state is None or not state.current or not _clean(stage) or state.in_flight():
+        return False
+    return any(p.app is not None and (p.app.prompts.get(state.current) or {}).get("COMPANY")
+               for p in cluster.peers.values())
+
+
+async def chatbot_forward(stage, say: Say) -> None:
+    """Fresh fleet running the Mây Ngàn assistant: v1 (base, approved by hand) and v2 (a price
+    change, graded by the judge) so there is a recent good version to go back to."""
+    say("Dựng lại sân khấu: đội máy mới chạy trợ lý Mây Ngàn, lên nhanh v1 rồi v2…",
+        head="Dựng lại đội máy Mây Ngàn")
+    await stage.reset()
+    cluster = stage.cluster
+    stage.rates(False)
+    try:
+        await cluster.wait_leader()
+        await cluster.wait_groups()
+        await stage.publish_variant("good", approve=True)
+        await cluster.wait_active(1, timeout=40)
+        await cluster.wait_gateways(1)
+        await stage.publish_variant("price")
+        await Traffic(cluster).until(_everyone_on(cluster, 2), 60)
+        await cluster.wait_gateways(2)
+    finally:
+        stage.rates(True)
+
+
+def _raised(stage, version: int, since_ms: float, source: str = "monitor") -> dict[str, Any] | None:
+    """The first alert about ``version`` raised since ``since_ms`` (decided already or not)."""
+    alerts = [a for a in stage.watch.alerts.values()
+              if a.get("source") == source and int(a.get("version") or 0) == version
+              and float(a.get("created") or 0) >= since_ms]
+    return min(alerts, key=lambda a: a.get("created") or 0) if alerts else None
+
+
+async def _watch_until(stage, say: Say, version: int, timeout: float) -> dict[str, Any]:
+    """Probe until the monitor raises an alert about ``version``; narrate the counts meanwhile."""
+    cluster = stage.cluster
+    traffic = Traffic(cluster)
+    told = -1
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    since = time.time() * 1000 - 1000
+    while loop.time() < deadline:
+        alert = _raised(stage, version, since)
+        if alert is not None:
+            return alert
+        ok, wrong = (stage.watch.by_version.get(version) or [0, 0])
+        if ok + wrong != told and ok + wrong:
+            told = ok + wrong
+            say(f"Bộ giám sát hỏi thăm dò từng máy chạy trợ lý (A4, B4, C4) qua cổng, mỗi "
+                f"{stage.monitor.interval:g} s một câu, đánh dấu là câu thăm dò, không tính là khách: "
+                f"{ok + wrong} câu, {wrong} sai (ngưỡng {stage.monitor.book.threshold} sai trong "
+                f"{stage.monitor.book.window} câu gần nhất).",
+                head=f"Thăm dò v{version}: {wrong}/{ok + wrong} sai")
+        await traffic.burst(2, 0.2)
+        await asyncio.sleep(0.5)
+    raise TimeoutError(f"no alert about v{version} in {timeout:g} s")
+
+
+async def _wait_decision(stage, say: Say, alert: dict[str, Any], timeout: float) -> dict[str, Any]:
+    """Wait for a person: the Telegram button or "Duyệt thay trên màn hình"."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        seen = stage.watch.alerts.get(alert["alert_id"]) or {}
+        if seen.get("action"):
+            return seen
+        if time.time() * 1000 >= float(alert.get("expires") or 0):
+            break
+        await asyncio.sleep(0.3)
+    return {}
+
+
+def _example_line(alert: dict[str, Any]) -> str:
+    ex = (alert.get("examples") or [{}])[-1]
+    if not ex:
+        return ""
+    return (f" Ví dụ ({ex.get('machine', '?')}): hỏi \"{ex.get('question', '')}\", bản trả lời "
+            f"\"{ex.get('answer', '')}\", đáp án đúng \"{ex.get('expected', '')}\".")
+
+
+async def scene_10(stage, say: Say, **_: Any) -> dict[str, Any]:
+    """A release that slips past the eval set: the post-release monitor's probes catch it, a person
+    on call presses "Quay lui" on Telegram (or on the screen), the fleet runs a recent good version."""
+    if not _is_chatbot(stage):
+        await chatbot_forward(stage, say)
+    cluster = stage.cluster
+    state = cluster.state()
+    good = state.current
+    traffic = Traffic(cluster)
+    say("Phát hành bản \"lọt lưới\": thêm gói Max vào bảng giá và lời nhắc hệ thống. Bộ đề duyệt trong "
+        "gói không có câu so sánh hay chuyển gói, nên bản này sẽ đạt.", head="Phát hành bản lọt lưới")
+    published = await stage.publish_variant("leaky")
+    leaky = int(published["version"])
+    await traffic.until(_everyone_on(cluster, leaky), 90)
+    await cluster.wait_gateways(leaky)
+    status = cluster.validator.status() if cluster.validator else {}
+    decided = (status.get("decided") or {}).get(str(leaky)) or {}
+    say(f"v{leaky} đạt bộ đề duyệt ({decided.get('passed', '?')}/{decided.get('total', '?')} câu) và lên cả "
+        f"đội: {lifecycle_path(cluster, leaky)}.", head=f"v{leaky} đạt bộ đề, lên cả đội")
+    await stage.set_probing(True, WATCH_INTERVAL)
+    try:
+        alert = await _watch_until(stage, say, leaky, 180)
+        rooms = ", ".join(alert.get("rooms") or [])
+        target = alert.get("target")
+        say(f"Cảnh báo: {alert.get('wrong')}/{alert.get('total')} câu thăm dò gần nhất sai, từ máy "
+            f"{', '.join(alert.get('machines') or [])} ở phòng {rooms} (từ 2 phòng trở lên: lỗi của bản, "
+            f"không phải của một máy).{_example_line(alert)} Gợi ý quay lui về v{target}.",
+            head=f"Cảnh báo: v{leaky} sai {alert.get('wrong')}/{alert.get('total')}")
+        say(f"Tin Telegram đã gửi người trực với nút \"Quay lui về v{target}\" và \"Bỏ qua\" (hết hạn sau "
+            "10 phút). AI phát hiện, con người quyết định: chờ người bấm (hoặc \"Duyệt thay trên màn "
+            "hình\").", head="Chờ người trực bấm nút")
+        decision = await _wait_decision(stage, say, alert, DECISION_WAIT)
+    finally:
+        await stage.set_probing(False)
+    action = decision.get("action") or "none"
+    result: dict[str, Any] = {"leaky": leaky, "good": good, "alert": alert.get("alert_id"),
+                              "suggest": alert.get("suggest"), "target": alert.get("target"),
+                              "wrong": alert.get("wrong"), "total": alert.get("total"), "action": action}
+    if action != "rollback":
+        say("Không ai bấm quay lui: đội máy giữ nguyên bản đang chạy (quyết định luôn là của người).",
+            head="Không quay lui")
+        return result
+    state = cluster.state()
+    back = max(v for v, info in state.versions.items() if info.get("rollback_of"))
+    by = decision.get("decided_by") or "người trực"
+    say(f"{by} bấm quay lui: Raft ghi lệnh rollback (người bấm, thời điểm, mã cảnh báo), tạo v{back} mang "
+        f"file của v{alert.get('target')}; khối đã có sẵn trên mọi máy nên không phải tải lại.",
+        head=f"Quay lui: v{back} = v{alert.get('target')}")
+    await traffic.until(_everyone_on(cluster, back), 90)
+    await cluster.wait_gateways(back)
+    on = sum(1 for p in cluster.peers.values() if p.active == back)
+    total = len(cluster.peers)
+    say(f"Xong: {on}/{total} máy chạy v{back} (= v{alert.get('target')}). Số bản hiện hành vẫn chỉ "
+        f"tăng: {lifecycle_path(cluster, back)}.", head=f"Xong: {on}/{total} máy chạy v{back}")
+    await settle(cluster)
+    result.update(rollback=back, machines=on)
+    return result
+
+
+async def scene_11(stage, say: Say, **_: Any) -> dict[str, Any]:
+    """One machine's system prompt is damaged (a fault simulated in code): the monitor sees only that
+    machine answer wrong while the others answer right, and suggests quarantining it, not a rollback."""
+    if not _is_chatbot(stage):
+        await chatbot_forward(stage, say)
+    cluster = stage.cluster
+    version = cluster.state().current
+    hosts = _app_hosts(cluster)
+    victim = next((h for h in hosts if cluster.spec.group_of(h) != cluster.spec.trial_group), hosts[0])
+    await stage.damage_prompt(victim, True)
+    say(f"Lỗi giả lập: lời nhắc hệ thống của v{version} trên riêng máy {victim} bị hỏng (mọi con số giá "
+        "lệch). Các máy chạy trợ lý khác vẫn lành.", head=f"Hỏng lời nhắc trên {victim}")
+    await stage.set_probing(True, WATCH_INTERVAL)
+    try:
+        alert = await _watch_until(stage, say, version, 180)
+        others = ", ".join(h for h in hosts if h != alert.get("machine"))
+        say(f"Chỉ máy {alert.get('machine')} trả lời sai ({alert.get('wrong')}/{alert.get('total')} câu gần "
+            f"nhất), {others} cùng bản trả lời đúng: đây là lỗi của một máy, không phải của bản. Gợi ý "
+            f"\"Cách ly máy {alert.get('machine')}\" thay vì quay lui cả đội.{_example_line(alert)}",
+            head=f"Gợi ý cách ly {alert.get('machine')}")
+        decision = await _wait_decision(stage, say, alert, DECISION_WAIT)
+    finally:
+        await stage.set_probing(False)
+    action = decision.get("action") or "none"
+    result = {"version": version, "victim": victim, "suggest": alert.get("suggest"),
+              "node": alert.get("machine"), "action": action}
+    if action == "quarantine":
+        await cluster.wait_for(lambda: alert.get("machine") in cluster.state().quarantined, 10,
+                               "quarantine in Raft")
+        await cluster.wait_for(lambda: all(alert.get("machine") in g.quarantined
+                                           for g in cluster.gateways.values()), 10, "gateways")
+        traffic = Traffic(cluster)
+        await traffic.burst(9, 0.05)
+        at = cluster.state().quarantined[alert["machine"]]
+        say(f"Raft ghi lệnh cách ly {alert.get('machine')} (Raft #{at}); "
+            f"cổng không gửi khách tới máy này nữa, khách được {others} trả lời. Máy tự hết cách ly khi "
+            "chạy một bản chốt sau đó (nạp lại lời nhắc từ khối).", head=f"Đã cách ly {alert.get('machine')}")
+        result["quarantined"] = True
+    else:
+        say("Không ai bấm cách ly: đội máy giữ nguyên.", head="Không cách ly")
+    return result
+
+
 SCENES: dict[int, tuple[str, Callable[..., Any]]] = {
     1: ("Phát hành đầu v1", scene_1),
     2: ("v2: thử → giám khảo → rào 2PC", scene_2),
@@ -960,3 +1155,10 @@ SCENES: dict[int, tuple[str, Callable[..., Any]]] = {
     8: ("Ảnh container: bản tốt lên, bản có bước nguy hiểm bị thu hồi", scene_8),
     9: ("Bộ ảnh: giám khảo nhìn ảnh", scene_9),
 }
+# The post-release watch (docs/demo-live.md, scenes 8 and 9 of the Telegram request): listed apart
+# from SCENES (``frame["more_scenes"]``), run the same way (POST /api/scene/10 and /11).
+MORE_SCENES: dict[int, tuple[str, Callable[..., Any]]] = {
+    10: ("Bản lọt lưới → giám sát → Telegram → quay lui", scene_10),
+    11: ("Một máy hỏng lời nhắc → gợi ý cách ly", scene_11),
+}
+ALL_SCENES = {**SCENES, **MORE_SCENES}

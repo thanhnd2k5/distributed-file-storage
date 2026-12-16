@@ -129,6 +129,9 @@ class ClusterSpec:
     public_key: str = ""  # origin signing key (shared by the 3 origin nodes: a stated limit)
     validator_public_key: str = ""  # the validator signs its verdicts with its own key
     operator_public_key: str = ""  # publish / approve / revoke / rollback are operator-signed
+    # Optional: the Telegram bot's key. It may only roll back to a recent good version or take
+    # one machine out of service (state.FleetState._apply_rollback / _apply_quarantine).
+    rollback_public_key: str = ""
     max_parallel: int = 8  # chunk downloads in flight per machine
     selector: str = "bandit"  # random | least_loaded | weighted | bandit
     quarantine_after: int = 2  # 2PC aborts blamed on one machine before it is quarantined

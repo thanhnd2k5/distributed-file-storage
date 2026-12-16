@@ -59,10 +59,14 @@ from fleetcast.dashboard.pkgupload import (
     publish_package,
     read_form,
 )
-from fleetcast.dashboard.scenes import BUG_LABELS, DEFAULT_BUG, SCENES, stall
+from fleetcast.dashboard.scenes import ALL_SCENES, BUG_LABELS, DEFAULT_BUG, MORE_SCENES, SCENES, stall
 from fleetcast.dashboard.story import snapshot_from_frame
 from fleetcast.dashboard.trace import SceneTrace
 from fleetcast.dashboard.uploads import Uploads
+from fleetcast.dashboard.watch import Watch
+from fleetcast.eventlog import EventLog, LogSink
+from fleetcast.judge import make_judge
+from fleetcast.monitor import Monitor, staff_alert
 from fleetcast.net.base import NetError, RemoteError, pb
 from fleetcast.origin_client import OriginClient, OriginUnavailable
 from fleetcast.package import package_from_bytes
@@ -73,9 +77,11 @@ from fleetcast.publisher import (
     publish,
     read_package_file,
     revoke_version,
+    signed_quarantine,
+    signed_rollback,
 )
 from fleetcast.publisher import rollback as publish_rollback
-from fleetcast.state import IN_FLIGHT, parse_summary
+from fleetcast.state import IN_FLIGHT, effective_manifest, parse_summary, rollback_targets_of
 from fleetcast.validator import manifest_of
 
 STATIC = Path(__file__).parent / "static"
@@ -94,6 +100,7 @@ NOISY = {
     "have_flush", "heartbeat", "raft_append", "pair_collected", "tpc_vote", "tpc_broadcast",
     "gateway_view", "tpc_done", "raft_committed", "tpc_round", "chunk_repair_copy",
     "chunk_fetch", "chunk_push", "chunk_fetch_dropped", "chunk_push_dropped",
+    "probe_reply", "probe_result", "monitor_state",
 }
 SIM_JUDGES = ("rules", "sim")
 LIVE_JUDGES = ("rules", "claude")
@@ -115,7 +122,15 @@ RELEASE_TAIL = 6.0  # s an operator trace keeps recording after its release is d
 ACTION_TRACE = 25.0  # s an operator trace of a fault (no release) records
 STORY_WINDOW_MS = 15 * 60 * 1000  # GET /api/story?since= looks back at most this far
 STORY_WINDOW_EVENTS = 20000
-VARIANT_TITLES = {"good": "bản tốt", "price": "đổi giá", "bad": "bản lỗi"}
+VARIANT_TITLES = {"good": "bản tốt", "price": "đổi giá", "bad": "bản lỗi", "leaky": "lọt lưới"}
+REPORT_THRESHOLD = 3  # customer "Báo sai": distinct sessions per version in 5 minutes
+
+
+def report_threshold() -> int:
+    try:
+        return max(1, int(os.environ.get("FLEETCAST_REPORT_THRESHOLD") or REPORT_THRESHOLD))
+    except ValueError:
+        return REPORT_THRESHOLD
 SETTLED_SHOWN = 120.0  # s a decided release stays in frame["release_chunks"]
 KEEP_VALIDATIONS = 6  # versions whose question-by-question validation is kept
 
@@ -223,7 +238,8 @@ def raft_block(view: dict[str, Any], leader: str | None, term: int,
     versions = []
     for key, state in lifecycle.items():
         info = infos.get(key) or {}
-        body = manifests.get(int(key)) or _manifest_body(info.get("manifest")) or {}
+        body = manifests.get(int(key)) or effective_manifest(
+            int(key), info, _manifest_body(info.get("manifest")) or {})
         versions.append({"version": int(key), "label": info.get("label", f"v{key}"), "state": state,
                          "state_index": info.get("state_index"), "index": info.get("index"),
                          "kind": info.get("kind") or _kind_of(info.get("manifest")),
@@ -326,7 +342,8 @@ def release_list(view: dict[str, Any], validator: dict[str, Any], manifests: dic
             "state_index": info.get("state_index"),
             "current": version == current,
             "trial": version == trial,
-            "rollback_of": manifest.get("rollback_of"),
+            "rollback_of": manifest.get("rollback_of") or info.get("rollback_of"),
+            "rollback_by": info.get("rollback"),  # a person's rollback (Telegram / console), if any
             "published_at": (seen or {}).get(version),
             "judge": {
                 "stage": stage,
@@ -562,6 +579,11 @@ class Backend:
             raise HTTPException(400, f"variant must be one of {', '.join(chatbot.VARIANTS)}")
         if self.scene_task and not self.scene_task.done():
             raise HTTPException(409, f"cảnh {self.scene.get('n')} đang chạy: chờ cảnh xong rồi phát hành")
+        return await self.publish_variant(variant, bool(body.get("approve")))
+
+    async def publish_variant(self, variant: str, approve: bool = False) -> dict[str, Any]:
+        """Build the next Mây Ngàn release (``chatbot.build_release``) on the current version and
+        publish it (the console's "bản dựng sẵn"; scenes 10 and 11 call it directly)."""
         profile = os.environ.get("FLEETCAST_EVAL_PROFILE", "full").strip() or "full"
         if profile not in chatbot.PROFILES:
             raise HTTPException(500, f"FLEETCAST_EVAL_PROFILE={profile!r}: use demo or full")
@@ -594,7 +616,7 @@ class Backend:
             self.demo_meta[version] = {"variant": variant, "expect": summary["expect"],
                                        "changes": summary["changes"]}
             try:
-                result = await self.op_publish(package, notes, approve=bool(body.get("approve")))
+                result = await self.op_publish(package, notes, approve=approve)
             except HTTPException as exc:
                 self.trace_note(str(exc.detail), "Phát hành không thành")
                 self.demo_meta.pop(version, None)
@@ -926,6 +948,8 @@ class Backend:
         self.series_t0 = self.now()
         self.last_checked_count = -1
         self.invariants = idle_invariants()
+        # "Giám sát sau phát hành": probes, reports, alerts and decisions, from events.
+        self.watch = Watch(report_threshold=report_threshold())
 
     def now(self) -> float:
         return round(time.monotonic() - self.t0, 2)
@@ -1040,6 +1064,9 @@ class Backend:
         ev = event.get("ev")
         node = event.get("node", "?")
         self.last_log[node] = event.get("ts", 0)
+        if ev in ("probe_result", "bug_report", "bug_alert", "bug_alert_action", "monitor_state",
+                  "prompt_fault"):
+            self.watch.on_event(event)
         self.comp_records.on_event(event, self._origin_id_set)
         self.trace.on_event(event)  # no-op unless a scene is running
         if ev in ("chunk_fetch", "chunk_push", "chunk_fetch_dropped", "chunk_push_dropped"):
@@ -1421,6 +1448,7 @@ class Backend:
             "scene": self.scene,
             "trace": self.trace.head(),
             "scenes": {str(n): title for n, (title, _) in SCENES.items()},
+            "more_scenes": {str(n): title for n, (title, _) in MORE_SCENES.items()},
             "bug_names": list(BUG_NAMES),
             "bug_labels": {name: BUG_LABELS.get(name, name) for name in BUG_NAMES},
             "bug_default": DEFAULT_BUG,
@@ -1434,7 +1462,150 @@ class Backend:
             "operator": self.operator_status(),
             "demo": {"variants": list(chatbot.VARIANTS), "busy": self.op_lock.locked(),
                      "eval_profile": os.environ.get("FLEETCAST_EVAL_PROFILE", "full") or "full"},
+            "watch": {**self.watch.frame(self.current_version()), "probing": self.probing_frame(),
+                      "app_hosts": [n.id for n in self.current_spec().app_hosts()],
+                      "current": self.current_version()},
         }
+
+    # ----------------------------------------- post-release watch (monitor) --
+    def dash_log(self) -> EventLog:
+        """Where the dashboard writes its own events (reports, decisions)."""
+        raise HTTPException(503, "no fleet running")
+
+    def probing_frame(self) -> dict[str, Any]:
+        return {"local": False}
+
+    async def set_probing(self, on: bool, interval: Any = None) -> dict[str, Any]:
+        """Probing on/off. Live: the monitor runs in its own container and follows the
+        ``monitor_control`` events of this dashboard's log."""
+        fields: dict[str, Any] = {"on": bool(on)}
+        if interval:
+            fields["interval"] = float(interval)
+        self.dash_log().emit("monitor_control", **fields)
+        return {"monitor": bool(on), **({"interval": fields["interval"]} if interval else {})}
+
+    async def _watch_view(self) -> dict[str, Any]:
+        try:
+            return await self.op_view()
+        except HTTPException:
+            return {}
+
+    async def customer_report(self, body: dict[str, Any]) -> dict[str, Any]:
+        """``POST /api/report``: a customer pressed "Báo sai" under an answer. Counted per
+        distinct session; ``report_threshold`` sessions on one version in 5 minutes raise one
+        alert. The report is logged, never sent to a judge."""
+        session = str(body.get("session") or "")[:80]
+        version = int(body.get("version") or 0)
+        if not session or not version:
+            raise HTTPException(400, "session and version are required")
+        report = {"source": "customer", "session": session, "version": version,
+                  "question": str(body.get("question") or "")[:300],
+                  "answer": str(body.get("answer") or "")[:400],
+                  "served_by": str(body.get("served_by") or "")[:40]}
+        log = self.dash_log()
+        log.emit("bug_report", **report)
+        view = await self._watch_view()
+        context = {"current": int(view.get("current") or 0) or None,
+                   "label": ((view.get("versions") or {}).get(str(version)) or {}).get("label"),
+                   "targets": rollback_targets_of(view) if view else []}
+        alert = self.watch.book.add_report(report, context)
+        if alert is not None:
+            log.emit("bug_alert", **alert)
+        return {"ok": True, "counted": self.watch.book.sessions(version),
+                "threshold": self.watch.book.report_threshold, "alert": bool(alert)}
+
+    async def staff_report(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Staff "Báo lỗi bản này": an alert at once (a person on call still decides)."""
+        view = await self.op_view()
+        version = int(body.get("version") or view.get("current") or 0)
+        if not version:
+            raise HTTPException(409, "chưa có bản hiện hành để báo lỗi")
+        note = str(body.get("note") or "").strip()[:300] or "nhân viên báo bản này trả lời sai"
+        by = str(body.get("by") or "nhân viên (màn hình)")[:60]
+        log = self.dash_log()
+        log.emit("bug_report", source="staff", version=version, note=note, by=by)
+        alert = staff_alert(self.watch.book, view, version, note, by)
+        if alert is None:
+            raise HTTPException(409, "không tạo được cảnh báo")
+        log.emit("bug_alert", **alert)
+        return {"ok": True, "alert_id": alert["alert_id"], "version": version}
+
+    async def alert_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        """A decision on a pending alert from the screen ("Duyệt thay trên màn hình"):
+        rollback | quarantine | ignore. Signed with the operator key; the alert id is the request
+        id, so a Telegram press for the same alert and this click make one rollback."""
+        alert_id = str(body.get("alert_id") or "")
+        action = str(body.get("action") or "")
+        alert = self.watch.alerts.get(alert_id)
+        if alert is None:
+            raise HTTPException(404, "không có cảnh báo này")
+        if action not in ("rollback", "quarantine", "ignore"):
+            raise HTTPException(400, "action: rollback, quarantine hoặc ignore")
+        if alert.get("action"):
+            raise HTTPException(409, f"cảnh báo đã được xử lý ({alert['action']})")
+        if time.time() * 1000 >= float(alert.get("expires") or 0):
+            raise HTTPException(409, "cảnh báo đã hết hạn (10 phút)")
+        log = self.dash_log()
+        name = "Người vận hành"
+        if action == "ignore":
+            log.emit("bug_alert_action", alert_id=alert_id, action="ignore", ok=True, via="dashboard",
+                     by="dashboard", name=name, version=alert.get("version"))
+            return {"ok": True, "action": action}
+        await self.op_ready()
+        net, me, origins, timing = self.op_net()
+        client = OriginClient(me, net, origins, timing)
+        signer = self.op_signer()
+        try:
+            if action == "rollback":
+                view = await self.op_view()
+                current = int(view.get("current") or 0)
+                target = int(body.get("to") or alert.get("target") or 0)
+                if current != int(alert.get("version") or 0):
+                    raise HTTPException(409, f"bản hiện hành đã là v{current}")
+                self.begin_trace(f"Quay lui theo cảnh báo: về v{target}", latest_of(view) + 1, "release",
+                                 head=f"Quay lui về v{target}")
+                result = await signed_rollback(client, signer, current, target, alert_id, "dashboard",
+                                               name, alert_id, expires=alert.get("expires"))
+                log.emit("bug_alert_action", alert_id=alert_id, action="rollback", ok=True,
+                         via="dashboard", by="dashboard", name=name, version=result.get("version"),
+                         to=target, raft_index=result.get("raft_index"),
+                         duplicate=bool(result.get("duplicate")))
+                return {"ok": True, "action": action, "version": result.get("version"), "to": target}
+            node = str(alert.get("machine") or body.get("node") or "")
+            result = await signed_quarantine(client, signer, node, f"{alert_id}:q", "dashboard", name,
+                                             alert_id, "monitor: only this machine answers wrong",
+                                             expires=alert.get("expires"))
+            log.emit("bug_alert_action", alert_id=alert_id, action="quarantine", ok=True,
+                     via="dashboard", by="dashboard", name=name, machine=node,
+                     raft_index=result.get("raft_index"), duplicate=bool(result.get("duplicate")))
+            return {"ok": True, "action": action, "node": node}
+        except (RuntimeError, NetError, RemoteError, OriginUnavailable, ValueError) as exc:
+            log.emit("bug_alert_action", alert_id=alert_id, action=action, ok=False, via="dashboard",
+                     by="dashboard", name=name, error=str(exc)[:200])
+            raise HTTPException(409, str(exc)) from exc
+
+    async def damage_prompt(self, node: str, on: bool) -> dict[str, Any]:
+        raise HTTPException(503, "no fleet running")
+
+    async def watch_action(self, name: str, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Actions of the post-release watch shared by sim and live; None: not one of them."""
+        if name == "report":
+            return {"action": name, **await self.staff_report(body)}
+        if name == "alert":
+            return {"action": name, **await self.alert_action(body)}
+        if name == "monitor":
+            on = bool(body.get("on", True))
+            return {"action": name, **await self.set_probing(on, body.get("interval"))}
+        if name == "corrupt_prompt":
+            hosts = [n.id for n in self.current_spec().app_hosts()]
+            node = str(body.get("node") or (hosts[0] if hosts else ""))
+            if node not in hosts:
+                raise HTTPException(409, f"{node or '?'} không chạy trợ lý")
+            on = bool(body.get("on", True))
+            self.begin_trace(f"Làm hỏng lời nhắc trên máy {node}" if on else f"Sửa lời nhắc máy {node}",
+                             0, "fault", head=f"Hỏng lời nhắc {node}" if on else f"Sửa {node}")
+            return {"ok": True, "action": name, "node": node, **await self.damage_prompt(node, on)}
+        return None
 
     async def start(self) -> None:
         self.tasks += [asyncio.create_task(self._sample_loop()),
@@ -1495,8 +1666,22 @@ class SimBackend(Backend):
         def forward(event: dict[str, Any]) -> None:
             if generation == self.generation:
                 self.on_event(event)
+                monitor = getattr(self, "monitor", None)
+                if monitor is not None and monitor.spec is cluster.spec:
+                    monitor.on_event(event)
 
         cluster.sink.subscribers.append(forward)
+        self._dash_log = EventLog("dashboard", cluster.sink)
+        old = getattr(self, "monitor", None)
+        if old is not None:
+            old.running = False
+            if old.task is not None:
+                old.task.cancel()
+        # The post-release monitor of this fleet: probing starts on demand (scenes 10-11 or the
+        # "monitor" action), so the other scenes and the tests see no extra traffic.
+        self.monitor = Monitor(cluster.spec, "_monitor", cluster.net, cluster.sink, make_judge("rules"),
+                               interval=float(os.environ.get("FLEETCAST_MONITOR_INTERVAL") or 5.0),
+                               probing=False, seed=generation)
 
     @contextmanager
     def capture_clusters(self):
@@ -1644,6 +1829,30 @@ class SimBackend(Backend):
     def _announce_isolate(self, node: str, on: bool) -> None:
         self.cluster.hlog.emit("isolate", target=node, on=on)  # also a fault for the checker's I4
 
+    def dash_log(self) -> EventLog:
+        return self._dash_log
+
+    def probing_frame(self) -> dict[str, Any]:
+        monitor = self.monitor
+        return {"local": True, "on": monitor.probing and monitor.running, "interval": monitor.interval,
+                "window": monitor.book.window, "threshold": monitor.book.threshold}
+
+    async def set_probing(self, on: bool, interval: Any = None) -> dict[str, Any]:
+        monitor = self.monitor
+        if on and not monitor.running:
+            await monitor.start()
+        monitor.set_probing(on, float(interval) if interval else None)
+        return {"monitor": on, "interval": monitor.interval}
+
+    async def damage_prompt(self, node: str, on: bool) -> dict[str, Any]:
+        peer = self.cluster.peers.get(node)
+        if peer is None or peer.app is None:
+            raise HTTPException(409, f"{node} is not a running app host")
+        versions = peer.app.damage_prompt(on)
+        peer.log.emit("prompt_fault", on=on, versions=versions)
+        self.cluster.hlog.emit("fault_set", target=node, corrupt_prompt=on)
+        return {"versions": versions}
+
     def _apply_judge(self, cluster: DashCluster) -> None:
         if cluster.validator is not None and self.judge_kind != cluster.judge.kind:
             cluster.validator.use_judge(self.judge_kind)
@@ -1671,6 +1880,7 @@ class SimBackend(Backend):
 
     async def stop(self) -> None:
         await super().stop()
+        await self.monitor.stop()
         await self.shutdown()
 
     # -------------------------------------------------------- invariants --
@@ -1682,11 +1892,11 @@ class SimBackend(Backend):
 
     # ------------------------------------------------------------ scenes --
     async def start_scene(self, n: int, options: dict[str, Any]) -> dict[str, Any]:
-        if n not in SCENES:
+        if n not in ALL_SCENES:
             raise HTTPException(404, f"no scene {n}")
         if self.scene_task and not self.scene_task.done():
             raise HTTPException(409, f"scene {self.scene['n']} is still running")
-        title, scene = SCENES[n]
+        title, scene = ALL_SCENES[n]
         pace = options.get("pace") or "normal"
         if not isinstance(pace, str) or pace not in PACES:
             raise HTTPException(400, f"unknown pace {pace!r}; use one of {', '.join(PACES)}")
@@ -1832,6 +2042,8 @@ class SimBackend(Backend):
         elif name == "check":
             await cluster.snapshot_all()
             await self.run_check_now()
+        elif (shared := await self.watch_action(name, body)) is not None:
+            return {"ok": True, **shared}
         else:
             raise HTTPException(404, f"unknown action {name}")
         return {"ok": True, "action": name, "node": node, **detail}
@@ -2049,6 +2261,18 @@ class LiveBackend(Backend):
         self.origin_store_at: dict[str, int] = {}
         self._probed: dict[str, float] = {}  # probe name -> monotonic time it last ran
         self.llm_info: dict[str, Any] = {}
+        self._dash_log: EventLog | None = None
+
+    def dash_log(self) -> EventLog:
+        """The dashboard's own events go to ``<logs>/dashboard.jsonl``: the monitor, the Telegram
+        bot and this dashboard's tail read them like any other node's log."""
+        if self._dash_log is None:
+            self._dash_log = EventLog("dashboard", LogSink(self.logs, keep_memory=False))
+        return self._dash_log
+
+    async def damage_prompt(self, node: str, on: bool) -> dict[str, Any]:
+        ack = await self._fault(node, corrupt_prompt=1 if on else -1)
+        return {"detail": getattr(ack, "detail", "")}
 
     async def start(self) -> None:
         from fleetcast.net.grpc_net import GrpcNetwork
@@ -2183,6 +2407,7 @@ class LiveBackend(Backend):
             for version, info in (self.view.get("versions") or {}).items():
                 body = _manifest_body(info.get("manifest"))
                 if body is not None:
+                    body = effective_manifest(int(version), info, body)
                     self.manifests.setdefault(int(version), body)
                 cached = self.manifests.get(int(version)) or body or {}
                 info["kind"] = str(cached.get("package_kind") or "model")
@@ -2328,6 +2553,8 @@ class LiveBackend(Backend):
             return {"ok": True, "action": name}
         if name in ("pace", "hold", "continue"):
             return await self.pace_hold_action(name, body)
+        if (shared := await self.watch_action(name, body)) is not None:
+            return {"ok": True, **shared}
         if name == "slow":
             if not node:
                 raise HTTPException(400, "pick a node")
@@ -2707,6 +2934,11 @@ def create_app(mode: str = "sim", spec_path: str | None = None, logs: str = "log
         if not question:
             raise HTTPException(400, "empty question")
         return {"question": question, "replies": await backend_of().ask(question)}
+
+    @app.post("/api/report")
+    async def report(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """A customer's "Báo sai" under one answer (session, question, answer, version)."""
+        return await backend_of().customer_report(body)
 
     @app.post("/api/chat")
     async def chat(body: dict[str, Any] = Body(...)) -> dict[str, Any]:

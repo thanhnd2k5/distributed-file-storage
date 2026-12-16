@@ -1,5 +1,6 @@
 # FleetCast on one machine: 3 origin nodes, 3 rooms x 4 machines, 2 gateways,
-# 1 validator and the dashboard (19 containers), plus optional profiles:
+# 1 validator, the dashboard, the post-release monitor and the Telegram bot
+# (21 containers), plus optional profiles:
 #   tools -> `cli`   (python -m fleetcast <command> inside the cluster network)
 #   llm   -> `llama` (llama.cpp server; set LLAMA_URL=http://llama:8080 to use it)
 # The live demo (real model, short eval set, operator console) adds deploy/compose.demo.yml:
@@ -8,16 +9,21 @@
 #
 # Run from the fleetcast/ directory (docs: README.md "Chạy bằng Docker"):
 #   python -m fleetcast keygen --key-dir deploy/keys --spec deploy/cluster.json
-#   (writes origin.key, operator.key, validator.key; git ignores deploy/keys/)
+#   (writes origin.key, operator.key, validator.key, rollback.key; git ignores deploy/keys/;
+#   on an older setup add only the bot's key: keygen --only rollback with the same flags)
 #   put the Claude API key in deploy/keys/anthropic_api_key (an empty file is fine
-#   with FLEETCAST_JUDGE=rules), then:
+#   with FLEETCAST_JUDGE=rules), and the Telegram bot's token and allowed ids in
+#   deploy/keys/telegram_token and deploy/keys/telegram_chats (empty files = the bot
+#   stays idle; docs/demo-live.md), then:
 #   docker compose -f deploy/compose.yml up -d --build
 #
 # Service names equal the host names in deploy/cluster.json (lower case, port 7000).
 # Keys travel as Docker secrets (files under /run/secrets), not environment
 # variables, so `docker inspect` does not show them (design review, minor item).
 # Each role gets only its own key: origin nodes the origin key, the validator its
-# own key and the API key, the operator tools (cli, dashboard) the operator key.
+# own key and the API key, the operator tools (cli, dashboard) the operator key, the
+# Telegram bot the rollback key (a rollback to a recent good version or one machine's
+# quarantine, nothing else) and its token.
 name: fleetcast
 
 x-node: &node
@@ -286,6 +292,42 @@ services:
       timeout: 5s
       retries: 6
 
+  # post-release monitor (outside the core): one probe question from its own bank to each
+  # app host through a gateway every FLEETCAST_MONITOR_INTERVAL s, marked as a probe (never
+  # counted as a customer), graded by hard checks and the judge; alerts are log events
+  # (bug_alert) for the Telegram bot and the dashboard. It holds no key.
+  monitor:
+    <<: *node
+    hostname: monitor
+    command: ["monitor", "--spec", "/app/deploy/cluster.json", "--logs", "/logs"]
+    environment:
+      FLEETCAST_JUDGE: ${FLEETCAST_MONITOR_JUDGE:-rules}  # rules | claude (probes only)
+      ANTHROPIC_API_KEY_FILE: /run/secrets/anthropic_api_key
+      FLEETCAST_MONITOR_INTERVAL: ${FLEETCAST_MONITOR_INTERVAL:-60}  # s between probe rounds
+      FLEETCAST_MONITOR_WINDOW: ${FLEETCAST_MONITOR_WINDOW:-10}  # latest probes of the version
+      FLEETCAST_MONITOR_THRESHOLD: ${FLEETCAST_MONITOR_THRESHOLD:-3}  # wrong ones that alert
+    secrets: [anthropic_api_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+
+  # Telegram bot (outside the core, never on the data path): long polling, alerts with
+  # buttons to the allowed ids, a press = a Raft rollback / quarantine signed with the
+  # rollback key. An empty token file: one log line, then it idles.
+  telebot:
+    <<: *node
+    hostname: telebot
+    command: ["telebot", "--spec", "/app/deploy/cluster.json", "--logs", "/logs"]
+    environment:
+      FLEETCAST_TELEGRAM_TOKEN_FILE: /run/secrets/telegram_token
+      FLEETCAST_TELEGRAM_CHATS_FILE: /run/secrets/telegram_chats
+      FLEETCAST_ROLLBACK_KEY_FILE: /run/secrets/rollback_key
+      FLEETCAST_TELEGRAM_API: ${FLEETCAST_TELEGRAM_API:-}  # empty = https://api.telegram.org
+    secrets: [telegram_token, telegram_chats, rollback_key]
+    volumes:
+      - ./cluster.json:/app/deploy/cluster.json:ro
+      - logs:/logs
+
   # One-off commands inside the cluster network (the spec's host names only
   # resolve here), e.g.
   #   docker compose -f deploy/compose.yml --profile tools run --rm cli status --spec /app/deploy/cluster.json
@@ -335,6 +377,12 @@ secrets:
     file: ./keys/validator.key
   anthropic_api_key:
     file: ./keys/anthropic_api_key
+  rollback_key:
+    file: ./keys/rollback.key
+  telegram_token:
+    file: ./keys/telegram_token
+  telegram_chats:
+    file: ./keys/telegram_chats
 
 volumes:
   logs:

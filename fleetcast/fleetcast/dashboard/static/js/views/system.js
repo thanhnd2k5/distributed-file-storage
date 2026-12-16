@@ -26,6 +26,8 @@
  *             the judge, "Sự cố", and "Duyệt tay" / "Thu hồi" for the release in flight
  *   package   after an upload a small card shows the package being cut and sent to the origins (split.js, mini)
  *             that hides once written to Raft
+ *   watch     "Giám sát sau phát hành" (watch.js): wrong probes by version and machine, customer reports, and a
+ *             pending alert with "Duyệt thay trên màn hình"; an alert takes the slot first (after an upload)
  */
 import { el, icon, setText, injectCSS, versionColor, VERSION_OTHER, prefersReducedMotion } from "../core.js";
 import { STORY, pullStory, topologyFromFrame, kindWord } from "./demo/model.js";
@@ -35,6 +37,7 @@ import { createChunkPanel } from "./live/chunks.js";
 import { createValidation, createVerdictCard } from "./live/validation.js";
 import { createToolbar } from "./live/toolbar.js";
 import { createSplit } from "./live/split.js";
+import { createWatchCard } from "./live/watch.js";
 
 injectCSS("system", `
 .v-system { max-width: none; height: 100%; min-height: 0; gap: 10px; padding: 12px 16px 12px; }
@@ -514,7 +517,9 @@ export function mount(container, ctx = {}) {
   });
   // one small card at a time in the diagram's free slot (under "Kiểm định"): the package being uploaded, else
   // the judge while it judges, else the chunks while they spread; where the layout has no slot, below the diagram
-  const dockStack = el("div", { class: "sy-dock", "aria-label": "Gói, kiểm định và khối" }, split.root, verdictCard.root, chunkPanel.root);
+  const watchCard = createWatchCard();
+  const dockStack = el("div", { class: "sy-dock", "aria-label": "Gói, kiểm định, khối và giám sát" },
+    split.root, watchCard.root, verdictCard.root, chunkPanel.root);
   diagram.dock(dockStack, (docked) => {
     cardDocked = docked;
     if (!docked) {
@@ -934,20 +939,26 @@ export function mount(container, ctx = {}) {
     let wantPkg = split.active && !split.collapsed;
     let wantVal = valWanted(f) && verdictCard.update(f);
     let wantChunks = chunksWanted(f);
+    const watch = watchCard.update(f);
+    let wantWatch = watch.show;
     if (cardDocked) {
-      // the slot holds one card: the chunks while they spread, the judge's once answers come in (or it holds)
+      // the slot holds one card: the package, else an alert waiting for a person, else the chunks while they
+      // spread, the judge's once answers come in (or it holds), else the post-release watch
       const val = f.validation || {};
       const answered = !!val.verdict || (val.items || []).some((it) => it.state === "answered" || it.state === "judged");
       const judging = !!wantVal && (!!holdOf(f).waiting || answered || !chunkPanel.moving);
-      if (wantPkg) { wantVal = false; wantChunks = false; }
-      else if (judging) wantChunks = false;
-      else if (wantChunks) wantVal = false;
+      if (wantPkg) { wantVal = false; wantChunks = false; wantWatch = false; }
+      else if (watch.urgent) { wantVal = false; wantChunks = false; }
+      else if (judging) { wantChunks = false; wantWatch = false; }
+      else if (wantChunks) { wantVal = false; wantWatch = false; }
+      else if (wantVal) wantWatch = false;
     }
     show(split.root, wantPkg);
+    show(watchCard.root, wantWatch);
     show(verdictCard.root, !!wantVal);
     show(chunkPanel.root, wantChunks);
     if (drawerId === "@validation") valView.update(f);
-    show(dockStack, wantPkg || wantChunks || !!wantVal);
+    show(dockStack, wantPkg || wantChunks || !!wantVal || wantWatch);
     const held = !!holdOf(f).waiting;
     show(goBtn, held);
     // relay between rooms: from the frame when it says so, else once a chunk went from one room to another
@@ -1314,6 +1325,7 @@ export function mount(container, ctx = {}) {
       if (STORY.onChange === onStory) STORY.onChange = null;
       diagram.destroy();
       chunkPanel.destroy();
+      watchCard.destroy();
       toolbar.destroy();
     },
   };

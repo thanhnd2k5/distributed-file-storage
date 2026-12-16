@@ -8,6 +8,10 @@ import json
 import time
 from typing import Any
 
+# Request ids of the post-release monitor's probe questions (fleetcast/monitor.py). The gateway
+# logs their answers as ``probe_reply`` (never ``user_reply``): probes are not customers.
+PROBE_PREFIX = "probe-"
+
 
 def canonical_json(obj: Any) -> str:
     """The exact text that is hashed or signed: sorted keys, no spaces, UTF-8 safe."""

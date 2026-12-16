@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -158,6 +159,33 @@ async def rollback(
     return PublishResult(version=version, sent_chunks=0, sent_bytes=0,
                          skipped_chunks=len(manifest["chunks"]),
                          raft_index=result.get("raft_index", 0))
+
+
+async def signed_rollback(client: OriginClient, signer: Signer, source: int, target: int,
+                          request_id: str, by: Any = None, name: str = "", alert_id: str = "",
+                          at: int | None = None, expires: int | None = None) -> dict[str, Any]:
+    """A person's rollback (Telegram button, the console's "Duyệt thay"): one Raft ``rollback``
+    command, signed with the rollback key (or the operator key). Raft creates version latest+1
+    with the files of ``target`` (``FleetState._apply_rollback``); the same ``request_id`` twice
+    is applied once. ``expires`` (epoch ms): the leader refuses the command after it."""
+    doc = {"from": int(source), "to": int(target), "request_id": str(request_id),
+           "alert_id": str(alert_id or request_id), "by": by, "name": str(name or ""),
+           "at": int(at if at is not None else time.time() * 1000)}
+    if expires:
+        doc["expires"] = int(expires)
+    return await client.submit_signed(signer.sign("rollback", doc))
+
+
+async def signed_quarantine(client: OriginClient, signer: Signer, node: str, request_id: str,
+                            by: Any = None, name: str = "", alert_id: str = "", reason: str = "",
+                            at: int | None = None, expires: int | None = None) -> dict[str, Any]:
+    """Take one machine out of service (Raft ``quarantine``), signed like ``signed_rollback``."""
+    doc = {"node": str(node), "request_id": str(request_id), "alert_id": str(alert_id or request_id),
+           "by": by, "name": str(name or ""), "reason": str(reason or ""),
+           "at": int(at if at is not None else time.time() * 1000)}
+    if expires:
+        doc["expires"] = int(expires)
+    return await client.submit_signed(signer.sign("quarantine", doc))
 
 
 async def read_package_file(net: Network, me: str, origins: list[str], timing: Timing,

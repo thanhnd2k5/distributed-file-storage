@@ -151,6 +151,12 @@ class RaftView:
                     self.death_index.setdefault(result["version"], entry["index"])
             elif cmd == "revoke":
                 self.death_index.setdefault(result["version"], entry["index"])
+            elif cmd == "rollback":
+                # A person's rollback: the new version carries an earlier current version's
+                # files and is approved by the same entry that creates it.
+                self.approval_index.setdefault(result["version"], entry["index"])
+            elif cmd == "quarantine":
+                self.quarantined.add(result.get("node"))
             elif cmd == "tpc_start":
                 self.tpc_starts.append(entry)
             elif cmd == "tpc_decide":

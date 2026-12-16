@@ -72,7 +72,7 @@ from fleetcast.review import (
     spec_digest,
 )
 from fleetcast.review import package_kind as read_kind
-from fleetcast.state import parse_summary
+from fleetcast.state import effective_manifest, parse_summary
 from fleetcast.util import raise_if_cancelled, sha256_hex, wait_event
 
 EVAL_FILE = "eval/cases.json"
@@ -96,7 +96,8 @@ def manifest_of(view: dict[str, Any], version: int) -> dict[str, Any] | None:
         return None
     signed = info["manifest"]
     body = signed.get("body", signed) if isinstance(signed, dict) else signed
-    return json.loads(body) if isinstance(body, str) else body
+    manifest = json.loads(body) if isinstance(body, str) else body
+    return effective_manifest(version, info, manifest)
 
 
 def trial_target(view: dict[str, Any]) -> tuple[int, int, dict[str, Any], str] | None:
