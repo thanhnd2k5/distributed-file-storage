@@ -248,8 +248,9 @@ const TOAST_MAX = 4;
 /**
  * Show a short message bottom-right. kind: "info" | "good" | "warning" | "serious" | "critical"
  * (aliases ok/success/warn/error/bad). Identical visible toasts are merged. Returns a dismiss function.
+ * opts.life: how long it stays, in ms (default 4.5 s, 7 s for "critical"); hovering pauses it.
  */
-export function toast(msg, kind = "info") {
+export function toast(msg, kind = "info", opts = {}) {
   kind = TOAST_ALIASES[kind] || (kind in TOAST_KINDS ? kind : "info");
   const text = String(msg ?? "");
   let host = document.getElementById("toasts");
@@ -271,7 +272,7 @@ export function toast(msg, kind = "info") {
     el("span", { class: "toast-icon", "aria-hidden": "true" }, icon(TOAST_KINDS[kind], 18)),
     el("div", { class: "toast-msg" }, text, count),
     close);
-  const life = kind === "critical" ? 7000 : 4500;
+  const life = opts && opts.life > 0 ? opts.life : kind === "critical" ? 7000 : 4500;
   let timer = 0;
   let times = 1;
   const dismiss = () => {

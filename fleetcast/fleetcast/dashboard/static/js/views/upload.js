@@ -823,7 +823,7 @@ export function mount(container, ctx = {}) {
       draft.notes = "";
       draft.desc = {};
       notesBox.value = "";
-      toast(`Đã phát hành ${fmt.ver(rec.version)}: đang chờ giám khảo`, "good");
+      toast(`Đã nhận ${fmt.ver(rec.version)}. Đang thử, có kết quả sẽ báo.`, "good");
       if (alive) {
         if (last) paintResult(last);
         resCard.scrollIntoView({ block: "nearest", behavior: reduced() ? "auto" : "smooth" });

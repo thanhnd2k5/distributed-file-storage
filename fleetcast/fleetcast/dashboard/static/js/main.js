@@ -10,6 +10,7 @@
  * "Đang xây dựng" instead of breaking the app.
  */
 import { start, subscribe, getFrame, connection, versionColor, setText, el, icon, flash, toast } from "./core.js";
+import { watchOutcomes } from "./views/live/outcome.js";
 
 const ROUTES = new Map([
   ["system", "Hệ thống"],
@@ -265,6 +266,11 @@ function updateConnection(state) {
 
 function onFrame(frame) {
   updateTopbar(frame);
+  try {
+    watchOutcomes(frame);
+  } catch (err) {
+    console.error("[fleetcast] release outcome toast failed:", err);
+  }
   deliver(frame);
 }
 

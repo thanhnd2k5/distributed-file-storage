@@ -417,7 +417,7 @@ export function createToolbar(opts = {}) {
         remember(v, { notes: d.notes || body.notes || (meta ? meta.title : ""), kind: d.kind || "", variant }, Number(d.raft_index) || 0);
         memory.notes = "";
         notesInput.value = "";
-        toast(v ? `Đã phát hành v${v}` : "Đã phát hành", "good");
+        toast(`Đã nhận ${v ? `v${v}` : "bản mới"}. Đang thử ở phòng ${(live && live.trial_group) || "A"}, có kết quả sẽ báo.`, "good");
         if (alive) setMenu("");
       } else if (r.status === 404 || r.status === 405) {
         toast("Máy chủ chưa có bản dựng sẵn (POST /api/release/demo). Hãy tải gói .zip.", "warning");
@@ -449,8 +449,9 @@ export function createToolbar(opts = {}) {
       notesInput.value = "";
       if (opts.onPackage) opts.onPackage({ name: file.name, reply: d });
       if (split) { split.result(d); if (live) split.update(live); }
-      const extra = Number.isFinite(Number(d.new_chunks)) ? `: ${d.new_chunks} khối mới, ${fmt.bytes(Number(d.new_bytes))}` : "";
-      toast(v ? `Đã phát hành v${v}${extra}` : "Đã phát hành gói", "good");
+      const extra = Number.isFinite(Number(d.new_chunks)) ? ` (${d.new_chunks} khối mới, ${fmt.bytes(Number(d.new_bytes))})` : "";
+      const room = (live && live.trial_group) || "A";
+      toast(`Đã nhận ${v ? `v${v}` : "gói"}${extra}. Đang thử ở phòng ${room}, có kết quả sẽ báo.`, "good");
     } else {
       if (split) split.fail(r.error);
       toast(r.error, "critical");
