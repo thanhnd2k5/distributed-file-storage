@@ -3,6 +3,12 @@
     python scripts/make_demo_package.py --pro 300000 --weights-mb 64 -o v2.zip
     python scripts/make_demo_package.py --pro 300000 --weights-mb 0 -o price-only.zip
     python scripts/make_demo_package.py --offline --full -o first.zip
+    python scripts/make_demo_package.py --variant bad -o ban-loi.zip
+
+``--variant good|price|bad|leaky`` builds the same files as the console's "bản dựng sẵn" of that
+name (``chatbot.build_release`` on the current version, numbered as the next one), as a .zip to
+upload instead. ``eval/cases.json`` stays out, so the release is judged on the fleet's current
+question set, as the built-in one is (the server picks that set; this script cannot see it).
 
 Online (default), it reads the running fleet's current version through the dashboard
 (``GET /api/release/current``; DASHBOARD_URL, default http://127.0.0.1:8080) and changes it:
@@ -88,6 +94,13 @@ def write_zip(path: Path, files: dict[str, bytes]) -> None:
             archive.writestr(name, data, compress_type=method)
 
 
+def latest_version(url: str) -> int:
+    """The highest version the fleet has seen (revoked ones too): the next release is this + 1."""
+    with urllib.request.urlopen(url + "/api/state", timeout=60) as response:
+        frame = json.loads(response.read().decode("utf-8"))
+    return max([int(v.get("version") or 0) for v in (frame.get("raft") or {}).get("versions") or []] + [0])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("-o", "--output", default="demo-package.zip")
@@ -101,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="chunk size (default: the fleet's, else 8 MiB)")
     parser.add_argument("--full", action="store_true", help="also put prompt.txt and eval/cases.json in")
     parser.add_argument("--offline", action="store_true", help="start from the defaults, not the fleet")
+    parser.add_argument("--variant", choices=chatbot.VARIANTS,
+                        help="the console's built-in release of that name, as a .zip (prints its notes)")
     parser.add_argument("--url", default=URL)
     args = parser.parse_args(argv)
 
@@ -130,6 +145,23 @@ def main(argv: list[str] | None = None) -> int:
     if online_current and weights_size and sizes.get("model/weights.bin") not in (None, weights_size):
         print(f"note: the current weights.bin is {sizes['model/weights.bin'] / MIB:g} MB; a different size "
               "moves every layer, so no weights chunk will be reused")
+    if args.variant:
+        if args.offline:
+            print("--variant builds on the running fleet: drop --offline")
+            return 1
+        version = latest_version(args.url) + 1
+        files, notes, summary = chatbot.build_release(args.variant, version, state, weights_size, chunk_size,
+                                                      "full")
+        files.pop("eval/cases.json", None)  # judged on the current question set
+        out = Path(args.output)
+        write_zip(out, files)
+        print(f"{out}: {out.stat().st_size / MIB:.1f} MB, variant {args.variant} as v{version}, "
+              f"built on v{release.get('version')} (expected verdict: {summary['expect']})")
+        for name, data in sorted(files.items()):
+            print(f"  {name:<20} {len(data):>12,} bytes")
+        print("changes: " + ("; ".join(summary["changes"]) or "none"))
+        print("notes: " + notes)
+        return 0
     prices = dict(state["prices"])
     for plan in ("basic", "pro", "team"):
         value = getattr(args, plan)
