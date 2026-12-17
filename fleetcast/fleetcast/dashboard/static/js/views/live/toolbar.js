@@ -35,8 +35,10 @@ injectCSS("live-toolbar", `
 .tl { position: relative; z-index: 12; flex: none; display: flex; align-items: center; flex-wrap: wrap; row-gap: 8px; min-height: 32px; }
 .tl-g { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 0 12px; min-height: 32px; border-left: 1px solid var(--border); }
 .tl-g:first-child { padding-left: 0; border-left: 0; }
-.tl-g--flight { margin-left: auto; gap: 6px; padding-right: 0; border-left: 0; }
-.tl-g--flight:empty { display: none; }
+/* The slot keeps one size whether a release is in flight or not: the toolbar never gains or loses a row,
+   so the diagram below is never laid out again (and its moving chunks never cut) when a release starts. */
+.tl-g--flight { margin-left: auto; gap: 6px; padding-right: 0; border-left: 0; min-width: 240px; justify-content: flex-end; }
+.tl-fl--idle { color: var(--text-3); }
 .tl-anchor { position: relative; display: inline-flex; }
 .tl-trig .tl-caret { width: 14px; height: 14px; margin: 0 -2px 0 0; transition: transform var(--dur) var(--ease); }
 .tl-trig[aria-expanded="true"] .tl-caret { transform: rotate(180deg); }
@@ -675,7 +677,7 @@ export function createToolbar(opts = {}) {
     const k = r ? JSON.stringify([r.v, r.index, r.stage, !!r.decided, r.manual, arming.key, arming.busy]) : "";
     if (flight._k === k) return;
     flight._k = k;
-    if (!r) { flight.replaceChildren(); return; }
+    if (!r) { flight.replaceChildren(el("span", { class: "tl-fl tl-fl--idle" }, "Không có bản đang phát hành")); return; }
     const kids = [el("span", { class: "tl-fl", title: `${r.label} đang phát hành` }, el("b", { style: { "--c": versionColor(r.v) } }, el("i", { "aria-hidden": "true" }), r.label))];
     // while "Thu hồi" waits for its confirmation it is the only action here (the row keeps its width)
     if (!r.decided && !r.manual && ["uploaded", "trial", "judging"].includes(r.stage) && arming.key !== `revoke:${r.v}`) {

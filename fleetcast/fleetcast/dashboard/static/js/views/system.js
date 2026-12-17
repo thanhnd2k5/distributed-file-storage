@@ -62,7 +62,7 @@ injectCSS("system", `
 .v-system .sy-head { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; min-height: 36px; }
 .v-system .sy-head h1 { font-size: var(--fs-xl); line-height: var(--lh-xl); font-weight: 600; letter-spacing: -0.012em; }
 .v-system .sy-banner {
-  flex: 1 1 360px; min-width: 0; display: flex; align-items: center; gap: 10px;
+  flex: 1 1 360px; min-width: 0; min-height: 30px; display: flex; align-items: center; gap: 10px;
   font-size: 16px; line-height: 24px; font-weight: 500; color: var(--text);
 }
 .v-system .sy-banner .status-dot { flex: none; width: 10px; height: 10px; }
