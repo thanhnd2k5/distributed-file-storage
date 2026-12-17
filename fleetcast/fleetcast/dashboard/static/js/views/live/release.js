@@ -168,6 +168,7 @@ export function releases(f) {
       trialIndex: trialIndexOf(raft, v, row.index || 0, stage),
       eval: ev, decided: dec, death, tx, manual, ready,
       notes: info.notes, variant: info.variant, at: seenAt(v, row.index || 0),
+      publishedAt: Number(row.published_at) || 0,  // when the dashboard saw it in Raft; 0: before it started
       judge: dec ? dec.judge || "" : "",
       checks: (dec && Array.isArray(dec.checks) && dec.checks.length ? dec.checks : ev && Array.isArray(ev.checks) ? ev.checks : []) || [],
       reason: dec ? String(dec.reason || "") : death ? String(death.reason || "") : "",

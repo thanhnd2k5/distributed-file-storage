@@ -209,7 +209,7 @@ export function mount(container, ctx = {}) {
     const r = item.r;
     tr._key = item.key;
     const open = memory.open === item.key;
-    const k = JSON.stringify([r.v, r.stage, r.decided && [r.decided.verdict, r.decided.passed, r.decided.judge], r.eval && r.eval.answered, r.notes, r.kind, open, arming.key, arming.busy, Math.floor((Date.now() - r.at) / 30000)]);
+    const k = JSON.stringify([r.v, r.stage, r.decided && [r.decided.verdict, r.decided.passed, r.decided.judge], r.eval && r.eval.answered, r.notes, r.kind, open, arming.key, arming.busy, r.publishedAt, r.index]);
     if (tr._k === k) return;
     tr._k = k;
     tr.classList.toggle("is-open", open);
@@ -221,7 +221,9 @@ export function mount(container, ctx = {}) {
       el("td", { class: "vs-col-notes" }, el("div", { class: "vs-notes" }, r.notes || el("span", { class: "faint" }, "—"))),
       el("td", null, outcomeCell(r)),
       el("td", { class: "vs-col-judge" }, judgeCell(r)),
-      el("td", { class: "vs-col-time num" }, el("span", { class: "vs-time", title: new Date(r.at).toLocaleString("vi-VN") }, ago(r.at))),
+      el("td", { class: "vs-col-time num" }, r.publishedAt
+        ? el("span", { class: "vs-time", title: `Ghi vào Raft lúc ${new Date(r.publishedAt).toLocaleString("vi-VN")} (${ago(r.publishedAt)})` }, clock(r.publishedAt))
+        : el("span", { class: "vs-time faint", title: "Bản này có từ trước khi bảng điều khiển khởi động, nên không biết giờ phát hành" }, r.index ? `Raft #${r.index}` : "—")),
       el("td", null, el("div", { class: "vs-acts" }, rowActions(r))));
   }
 
@@ -298,6 +300,14 @@ export function mount(container, ctx = {}) {
       if (raf) cancelAnimationFrame(raf);
     },
   };
+}
+
+/** "07:34:20" today, "07:34 16/12" on another day: the wall-clock time a release entered Raft. */
+function clock(ms) {
+  const d = new Date(ms);
+  const t = d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? t
+    : `${t.slice(0, 5)} ${d.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" })}`;
 }
 
 function ago(ms) {

@@ -266,7 +266,8 @@ def raft_block(view: dict[str, Any], leader: str | None, term: int,
     """The Raft part of a frame, from a state summary (``FleetState.summary()`` shape).
 
     ``manifests`` (version -> manifest body) adds each version's release ``notes``; ``seen``
-    (version -> epoch ms) its ``published_at``: when this dashboard first saw it in Raft.
+    (version -> epoch ms) its ``published_at``: when this dashboard first saw it in Raft, or None
+    for a version already there when the dashboard started (its time is not known).
     """
     infos = view.get("versions") or {}
     lifecycle = view.get("lifecycle") or {v: info.get("state") for v, info in infos.items()}
@@ -281,7 +282,7 @@ def raft_block(view: dict[str, Any], leader: str | None, term: int,
                          "state_index": info.get("state_index"), "index": info.get("index"),
                          "kind": info.get("kind") or _kind_of(info.get("manifest")),
                          "notes": str(body.get("notes") or ""),
-                         "published_at": seen.get(int(key))})
+                         "published_at": seen.get(int(key)) or None})
     versions.sort(key=lambda v: -v["version"])
     tpc = view.get("tpc") or {}
     txs = [{"txid": txid, "version": tx.get("version"), "state": tx.get("state"),
@@ -454,7 +455,8 @@ class Backend:
         self.demo_meta: dict[int, dict[str, Any]] = {}  # version -> {variant, expect} (console)
         self.chatbot_info: dict[str, Any] = chatbot.info()
         self.chatbot_version = -1
-        self.seen_at: dict[int, float] = {}  # version -> epoch ms this dashboard first saw it
+        self.seen_at: dict[int, float] = {}  # version -> epoch ms first seen here (0: before start)
+        self.seen_primed = False  # the first view's versions were published before this dashboard ran
         self.pace_limit: int | None = None  # "pace": every machine's upload cap (bytes/s), None = off
         self.hold_on = False  # "Dừng sau giám khảo" as this console last set it
         self.hold_set = False  # set by this console (live: then pushed again to a restarted validator)
@@ -463,8 +465,13 @@ class Backend:
         self._reset_metrics()
 
     def note_seen(self, view: dict[str, Any]) -> None:
-        for key in view.get("lifecycle") or {}:
-            self.seen_at.setdefault(int(key), round(time.time() * 1000))
+        keys = [int(key) for key in view.get("lifecycle") or {}]
+        # Versions already in Raft when this dashboard starts get 0, not "now": the console would
+        # otherwise show every old release as published the moment the dashboard came up.
+        now = 0 if not self.seen_primed and keys else round(time.time() * 1000)
+        self.seen_primed = self.seen_primed or bool(keys)
+        for key in keys:
+            self.seen_at.setdefault(key, now)
 
     # ------------------------------------------------------------ chat --
     def _chat_net(self) -> tuple[Any, list[str], str, float]:

@@ -109,8 +109,10 @@ injectCSS("components", `
 .v-components .cp-twrap { max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: var(--r-ctl); }
 .v-components .cp-twrap .table th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
 .v-components .cp-twrap .table td { padding: 6px 12px; vertical-align: middle; }
-.v-components .cp-ver { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-weight: 600; }
-.v-components .cp-file { color: var(--text-2); overflow-wrap: anywhere; }
+.v-components .cp-ver { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0 6px; white-space: nowrap; font-weight: 600; }
+.v-components .cp-ver .cp-also { flex-basis: 100%; }
+/* a path stays on one line (never broken letter by letter); the table scrolls sideways if it must */
+.v-components .cp-file { color: var(--text-2); white-space: nowrap; }
 .v-components .cp-home { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .v-components .cp-home svg { width: 14px; height: 14px; }
 .v-components .cp-home.is-yes { color: var(--good); }
